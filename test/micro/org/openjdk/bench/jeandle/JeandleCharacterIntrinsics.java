@@ -54,7 +54,7 @@ public class JeandleCharacterIntrinsics {
 
     @State(Scope.Thread)
     public static class Encoding {
-        @Param({"7", "16", "80", "1024"}) public int length;
+        @Param({"1", "2", "7", "8", "16", "80", "1024"}) public int length;
         @Param({"CLEAN", "FIRST", "LAST"}) public String failure;
         char[][] shortChars;
         byte[][] shortBytes;
@@ -86,7 +86,7 @@ public class JeandleCharacterIntrinsics {
                 int shortBad = failure.equals("FIRST") ? 0 : failure.equals("LAST") ? 6 : -1;
                 if (shortBad >= 0) { shortChars[variant][shortBad] = '\u0100'; shortBytes[variant][shortBad] = -1; }
                 Arrays.fill(offsetChars[variant], (char) ('a' + variant));
-                int offsetBad = failure.equals("FIRST") ? 1 : failure.equals("LAST") ? length - 1 : -1;
+                int offsetBad = length <= 1 ? -1 : failure.equals("FIRST") ? 1 : failure.equals("LAST") ? length - 1 : -1;
                 if (offsetBad >= 0) offsetChars[variant][offsetBad] = '\u0100';
                 Arrays.fill(chars[variant], (char) ('a' + variant));
                 Arrays.fill(bytes[variant], (byte) ('a' + variant));
@@ -115,9 +115,9 @@ public class JeandleCharacterIntrinsics {
                         || (int) ISO_BYTES.invokeExact(utf16[variant], 0, destination, 0, length) != expected) {
                     throw new AssertionError("encoding fixture");
                 }
-                int offsetPrefix = failure.equals("CLEAN") ? length - 1
+                int offsetPrefix = length <= 1 ? 0 : failure.equals("CLEAN") ? length - 1
                         : failure.equals("FIRST") ? 0 : length - 2;
-                int aliasPrefix = failure.equals("CLEAN") ? length / 2
+                int aliasPrefix = length / 2 == 0 ? 0 : failure.equals("CLEAN") ? length / 2
                         : failure.equals("FIRST") ? 0 : length / 2 - 1;
                 if ((int) ASCII.invokeExact(offsetChars[variant], 1, destination, 1, length - 1) != offsetPrefix) {
                     throw new AssertionError("offset encoding fixture");

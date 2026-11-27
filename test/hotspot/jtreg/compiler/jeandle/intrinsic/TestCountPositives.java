@@ -108,21 +108,26 @@ public class TestCountPositives {
                     throw new AssertionError("Missing Jeandle scan compilation: " + dumps);
                 }
                 boolean early = false;
+                boolean parsed = false;
                 boolean stub = false;
                 try (var files = Files.list(dumps)) {
-                    for (Path file : files.filter(p -> p.toString().endsWith("_optimized.ll")
+                    for (Path file : files.filter(p -> p.toString().endsWith(".ll")
                             && p.getFileName().toString().startsWith("java_lang_JeandleCharacterIntrinsicCaller_countPositives_")).toList()) {
                         String ir = Files.readString(file);
-                        int start = ir.indexOf("define hotspotcc");
+                        int start = ir.indexOf("define hotspotcc i32 @\"java_lang_JeandleCharacterIntrinsicCaller_countPositives");
                         String body = ir.substring(start, ir.indexOf("\n}", start));
-                        if (body.contains("@count_positives_stub(")) {
-                            stub = true;
+                        if (file.toString().endsWith("_optimized.ll")) {
+                            stub |= body.contains("@count_positives_stub(");
+                        } else if (body.contains("@jeandle.count_positives(")) {
+                            // The frontend profile controls this check. Late
+                            // short-loop lowering also reads individual bytes.
+                            parsed = true;
                             early |= body.contains("load atomic i8") && body.contains("icmp slt i8");
                         }
                     }
                 }
                 boolean expectedEarly = !profile.equals("clean");
-                if (!stub || early != expectedEarly) {
+                if (!parsed || !stub || early != expectedEarly) {
                     throw new AssertionError("Unexpected first-byte scan check for " + profile + ": " + dumps);
                 }
                 System.out.println(profile + "/" + mode + " evidence: " + dumps);

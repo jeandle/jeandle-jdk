@@ -55,6 +55,19 @@ final class StringIntrinsicBridge {
                 char[].class, int.class, byte[].class, int.class, int.class);
         add(writer, "encodeByteISO", "StringCoding", "implEncodeISOArray", int.class,
                 byte[].class, int.class, byte[].class, int.class, int.class);
+        MethodVisitor alias = writer.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "encodeByteISOAlias", "([BIII)I", null, null);
+        alias.visitCode();
+        alias.visitVarInsn(Opcodes.ALOAD, 0);
+        alias.visitVarInsn(Opcodes.ILOAD, 1);
+        alias.visitVarInsn(Opcodes.ALOAD, 0);
+        alias.visitVarInsn(Opcodes.ILOAD, 2);
+        alias.visitVarInsn(Opcodes.ILOAD, 3);
+        alias.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/StringCoding", "implEncodeISOArray",
+                "([BI[BII)I", false);
+        alias.visitInsn(Opcodes.IRETURN);
+        alias.visitMaxs(0, 0);
+        alias.visitEnd();
         add(writer, "countPositives", "StringCoding", "countPositives", int.class,
                 byte[].class, int.class, int.class);
         for (String predicate : new String[] {"isDigit", "isLowerCase", "isUpperCase", "isWhitespace"}) {

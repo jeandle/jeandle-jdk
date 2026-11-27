@@ -279,8 +279,20 @@ bool JeandleIntrinsicLowering::lower_character_intrinsic(vmIntrinsics::ID id) {
     if (!scan) {
       range(array_length(args[2], false), args[3]);
       if (src_bytes) {
-        // Width-changing forward copies may read their own earlier stores.
-        guard(b.CreateICmpEQ(args[0], args[2]));
+        // Keep the generic alias guard small for surrounding loop optimizations.
+        // Known same-array copies can use the intrinsic when their byte ranges
+        // are disjoint; overlapping width-changing copies must execute in order.
+        if (args[0] != args[2]) {
+          guard(b.CreateICmpEQ(args[0], args[2]));
+        } else {
+          llvm::Value* src_begin = b.CreateShl(b.CreateZExt(args[1], b.getInt64Ty()), 1);
+          llvm::Value* src_end = b.CreateAdd(src_begin, b.CreateShl(b.CreateZExt(count, b.getInt64Ty()), 1));
+          llvm::Value* dst_begin = b.CreateZExt(args[3], b.getInt64Ty());
+          llvm::Value* dst_end = b.CreateAdd(dst_begin, b.CreateZExt(count, b.getInt64Ty()));
+          llvm::Value* overlap = b.CreateAnd(b.CreateICmpULT(src_begin, dst_end),
+                                           b.CreateICmpULT(dst_begin, src_end));
+          guard(overlap);
+        }
       }
       args.push_back(b.getInt1(src_bytes));
       args.push_back(b.getInt1(id == vmIntrinsics::_encodeAsciiArray));
