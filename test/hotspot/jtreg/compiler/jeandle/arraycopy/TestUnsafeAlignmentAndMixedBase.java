@@ -115,9 +115,9 @@ public class TestUnsafeAlignmentAndMixedBase {
 
     public static void main(String[] args) throws Exception {
         mixedBaseRoundTrips();
-        volatileUnprovenAlignmentFallsBackAtRuntime();
+        volatileUnprovenAlignmentUsesRuntimeGuard();
         checkPlainIR();
-        checkStrongOrderingFallbackIR();
+        checkStrongOrderingGuardIR();
         System.out.println("TestUnsafeAlignmentAndMixedBase PASSED");
     }
 
@@ -212,19 +212,19 @@ public class TestUnsafeAlignmentAndMixedBase {
                 "native double at delta " + delta);
     }
 
-    private static void volatileUnprovenAlignmentFallsBackAtRuntime() {
+    private static void volatileUnprovenAlignmentUsesRuntimeGuard() {
         byte[] heap = new byte[64];
         long heapOffset = BYTE_ARRAY_BASE;
         U.putInt(heap, heapOffset, INT_VALUE);
         U.putDouble(heap, BYTE_ARRAY_BASE + 8, DOUBLE_VALUE);
 
         Asserts.assertEquals(getVolatileInt(heap, heapOffset), INT_VALUE,
-                "volatile int fallback");
+                "volatile int runtime guard");
         Asserts.assertTrue(
                 Double.doubleToLongBits(
                         getVolatileDouble(heap, BYTE_ARRAY_BASE + 8)) ==
                         Double.doubleToLongBits(DOUBLE_VALUE),
-                "volatile double fallback");
+                "volatile double runtime guard");
     }
 
     private static void checkPlainIR() throws Exception {
@@ -273,20 +273,21 @@ public class TestUnsafeAlignmentAndMixedBase {
                 method + " must not use libatomic");
     }
 
-    private static void checkStrongOrderingFallbackIR() throws Exception {
-        checkFallbackIR("getVolatileInt", "Unsafe_getIntVolatile");
-        checkFallbackIR("getVolatileDouble", "Unsafe_getDoubleVolatile");
+    private static void checkStrongOrderingGuardIR() throws Exception {
+        checkGuardedVolatile("getVolatileInt", "i32", 4);
+        checkGuardedVolatile("getVolatileDouble", "double", 8);
     }
 
-    private static void checkFallbackIR(String method, String callee)
-            throws Exception {
+    private static void checkGuardedVolatile(String method, String type,
+                                             int align) throws Exception {
         String dump = dumpFor(method);
-        assertFound(dump, "(call|invoke).*" + callee + "\\(",
-                method + " unproven-alignment fallback");
-        Asserts.assertFalse(Pattern.compile(
-                "(load|store) atomic (i32|i64|float|double), .*%unsafe_addr.*")
-                        .matcher(dump).find(),
-                method + " must not emit an unproven aligned atomic access");
+        assertFound(dump, "unsafe_alignment_guard_fail",
+                method + " runtime alignment guard");
+        assertFound(dump,
+                "load atomic " + type + ", ptr addrspace\\(1\\) %unsafe_addr.*seq_cst, align " + align,
+                method + " direct volatile access");
+        Asserts.assertFalse(dump.contains("jdk_internal_misc_Unsafe_"),
+                method + " must not use a native fallback");
     }
 
     private static String dumpFor(String method) throws Exception {

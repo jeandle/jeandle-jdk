@@ -42,10 +42,12 @@ import org.openjdk.jmh.infra.Blackhole;
  * so the JIT cannot fold the access away.
  *
  * These are not all intrinsic-path scores. With unproven alignment, Jeandle
- * uses offset-aware decomposition for plain primitive accesses and calls the
- * Unsafe implementation for volatile/acquire/release accesses. The
- * intrinsic-path reference uses static-final non-null state for an aligned
- * plain int load; TestUnsafeMemoryAccessIR is the path oracle.
+ * uses offset-aware decomposition for plain primitive accesses and runtime
+ * guards for volatile/acquire/release accesses. The guards keep the direct
+ * atomic fast path when the offset is aligned and deoptimize only on the cold
+ * unsupported path. The intrinsic-path reference uses static-final non-null
+ * state for an aligned plain int load; TestUnsafeMemoryAccessIR is the path
+ * oracle.
  *
  * Primitive accesses cover both a Java-heap payload and a null-base native
  * address. Reference accesses intentionally use only the Java-heap payload:

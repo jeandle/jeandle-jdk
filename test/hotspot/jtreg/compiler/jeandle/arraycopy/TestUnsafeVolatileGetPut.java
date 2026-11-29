@@ -28,7 +28,7 @@
  * @run main/othervm -XX:+UseCompressedOops -Xcomp -XX:-TieredCompilation
  *      -XX:+UseJeandleCompiler -XX:+JeandleDumpIR
  *      -XX:CompileCommand=compileonly,*TestUnsafeVolatileGetPut*::*
- *      -XX:CompileCommand=dontinline,*TestUnsafeVolatileGetPut*::getReferenceVolatileRawFallback
+ *      -XX:CompileCommand=dontinline,*TestUnsafeVolatileGetPut*::getReferenceVolatileNullableBase
  *      compiler.jeandle.intrinsic.TestUnsafeVolatileGetPut
  */
 
@@ -55,7 +55,6 @@ public class TestUnsafeVolatileGetPut {
     private static final int FINAL_VALUE = 0x76543210;
     private static final long VOLATILE_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis((long) Math.ceil(
             20 * Double.parseDouble(System.getProperty("test.timeout.factor", "1"))));
-    private static volatile boolean executeReferenceVolatileFallback = false;
 
     static class Payload {
         boolean z;
@@ -149,17 +148,14 @@ public class TestUnsafeVolatileGetPut {
         Asserts.assertSame(nonNull.o, v, "volatile reference store");
     }
 
-    public static Object getReferenceVolatileRawFallback(long addr, boolean execute) {
-        if (execute) {
-            return U.getReferenceVolatile(null, addr);
-        }
-        return null;
+    public static Object getReferenceVolatileNullableBase(Object base, long off) {
+        return U.getReferenceVolatile(base, off);
     }
 
     public static void main(String[] args) throws Exception {
         roundtrip();
         crossThreadVisibility();
-        referenceVolatileNullBaseFallsBack();
+        referenceVolatileNullBaseUsesRuntimeGuard();
         checkIR();
         System.out.println("TestUnsafeVolatileGetPut PASSED");
     }
@@ -237,17 +233,16 @@ public class TestUnsafeVolatileGetPut {
         }
     }
 
-    // A null-base reference access must stay on the ordinary Java fallback
-    // path rather than becoming a raw pointer load.
-    private static void referenceVolatileNullBaseFallsBack() {
-        long addr = U.allocateMemory(8);
-        try {
-            Asserts.assertNull(
-                    getReferenceVolatileRawFallback(addr, executeReferenceVolatileFallback),
-                    "guarded null-base getReferenceVolatile wrapper");
-        } finally {
-            U.freeMemory(addr);
-        }
+    // A nullable reference base uses a runtime null guard. The null edge
+    // deoptimizes to the Java implementation rather than becoming a raw load.
+    private static void referenceVolatileNullBaseUsesRuntimeGuard() throws Exception {
+        Payload p = new Payload();
+        long off = fieldOffset(Payload.class, "o");
+        Object expected = new Object();
+        p.o = expected;
+        Asserts.assertSame(
+                getReferenceVolatileNullableBase(p, off), expected,
+                "nullable-base getReferenceVolatile wrapper");
     }
 
     private static void checkIR() throws Exception {
@@ -259,26 +254,28 @@ public class TestUnsafeVolatileGetPut {
         assertVolatileStore(allDumps, "i8", 1, "boolean");
         assertVolatileLoad(allDumps, "i8", 1, "byte");
         assertVolatileStore(allDumps, "i8", 1, "byte");
-        assertVolatileFallback(allDumps, "getShortVolatile");
-        assertVolatileFallback(allDumps, "putShortVolatile");
-        assertVolatileFallback(allDumps, "getCharVolatile");
-        assertVolatileFallback(allDumps, "putCharVolatile");
-        assertVolatileFallback(allDumps, "getIntVolatile");
-        assertVolatileFallback(allDumps, "putIntVolatile");
-        assertVolatileFallback(allDumps, "getLongVolatile");
-        assertVolatileFallback(allDumps, "putLongVolatile");
-        assertVolatileFallback(allDumps, "getFloatVolatile");
-        assertVolatileFallback(allDumps, "putFloatVolatile");
-        assertVolatileFallback(allDumps, "getDoubleVolatile");
-        assertVolatileFallback(allDumps, "putDoubleVolatile");
+        assertVolatileLoad(allDumps, "i16", 2, "short");
+        assertVolatileStore(allDumps, "i16", 2, "short");
+        assertVolatileLoad(allDumps, "i16", 2, "char");
+        assertVolatileStore(allDumps, "i16", 2, "char");
+        assertVolatileLoad(allDumps, "i32", 4, "int");
+        assertVolatileStore(allDumps, "i32", 4, "int");
+        assertVolatileLoad(allDumps, "i64", 8, "long");
+        assertVolatileStore(allDumps, "i64", 8, "long");
+        assertVolatileLoad(allDumps, "float", 4, "float");
+        assertVolatileStore(allDumps, "float", 4, "float");
+        assertVolatileLoad(allDumps, "double", 8, "double");
+        assertVolatileStore(allDumps, "double", 8, "double");
         assertVolatileLoad(allDumps, "ptr addrspace\\(3\\)", 4, "reference");
         assertVolatileStore(allDumps, "ptr addrspace\\(3\\)", 4, "reference");
+        assertFound(allDumps, "unsafe_alignment_guard_fail",
+                "volatile runtime alignment guard");
 
-        String fallbackDump = dumpFor("getReferenceVolatileRawFallback");
-        assertFound(fallbackDump, "jdk_internal_misc_Unsafe_getReferenceVolatile\\(",
-                "null-base reference volatile fallback");
-        Asserts.assertFalse(fallbackDump.contains("unsafe_raw_addr"),
-                "null-base reference volatile access must not become a raw pointer load");
+        String nullableDump = dumpFor("getReferenceVolatileNullableBase");
+        assertFound(nullableDump, "unsafe_reference_null_guard_fail",
+                "nullable reference volatile runtime guard");
+        Asserts.assertFalse(nullableDump.contains("unsafe_raw_addr"),
+                "nullable reference volatile access must not become a raw pointer load");
 
         checkOnlyExpectedNativeFallbacks();
     }
@@ -289,13 +286,13 @@ public class TestUnsafeVolatileGetPut {
     }
 
     private static void assertVolatileStore(String dumps, String type, int align, String what) {
-        assertFound(dumps, "store atomic " + type + " .*unsafe_addr.*seq_cst, align " + align,
+        String ordering = type.startsWith("ptr addrspace") ? "seq_cst" : "release";
+        assertFound(dumps, "store atomic " + type + " .*unsafe_addr.*" + ordering + ", align " + align,
                 what + " volatile store");
-    }
-
-    private static void assertVolatileFallback(String dumps, String method) {
-        assertFound(dumps, "jdk_internal_misc_Unsafe_" + method + "\\(",
-                method + " unproven-alignment fallback");
+        if (!type.startsWith("ptr addrspace")) {
+            assertFound(dumps, "fence seq_cst",
+                    what + " volatile store fence");
+        }
     }
 
     private static String dumpAllIR() throws Exception {
@@ -332,23 +329,8 @@ public class TestUnsafeVolatileGetPut {
                 fallbackDumps.add(dump.getFileName().toString());
             }
         }
-        Asserts.assertFalse(fallbackDumps.isEmpty(),
-                "expected reference and unproven-alignment volatile fallback calls");
-        for (String dump : fallbackDumps) {
-            Asserts.assertTrue(
-                    dump.contains("getReferenceVolatileRawFallback") ||
-                    isUnprovenAlignmentVolatileWrapper(dump),
-                    "unexpected volatile Unsafe native fallback in " + dump);
-        }
-    }
-
-    private static boolean isUnprovenAlignmentVolatileWrapper(String dump) {
-        return dump.contains("ShortVolatileField") ||
-               dump.contains("CharVolatileField") ||
-               dump.contains("IntVolatileField") ||
-               dump.contains("LongVolatileField") ||
-               dump.contains("FloatVolatileField") ||
-               dump.contains("DoubleVolatileField");
+        Asserts.assertTrue(fallbackDumps.isEmpty(),
+                "unexpected volatile Unsafe native fallbacks: " + fallbackDumps);
     }
 
     private static String dumpFor(String methodName) throws Exception {

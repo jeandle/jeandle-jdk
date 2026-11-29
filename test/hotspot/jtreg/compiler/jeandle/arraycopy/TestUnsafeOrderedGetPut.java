@@ -438,7 +438,7 @@ public class TestUnsafeOrderedGetPut {
     private static void checkIR() throws Exception {
         checkAlignedAcquireReleaseOrdering();
         checkAlignedOpaqueOrdering();
-        checkUnprovenAlignmentFallbacks();
+        checkUnprovenAlignmentGuards();
     }
 
     private static void checkAlignedAcquireReleaseOrdering() throws Exception {
@@ -519,54 +519,45 @@ public class TestUnsafeOrderedGetPut {
         assertNotStrongerOrdering(dumps, what + " opaque store");
     }
 
-    private static void checkUnprovenAlignmentFallbacks() throws Exception {
-        assertOrderedFallback("getShortAcquireField", "getShortAcquire");
-        assertOrderedFallback("putShortReleaseField", "putShortRelease");
-        assertOrderedFallback("getShortOpaqueField", "getShortOpaque");
-        assertOrderedFallback("putShortOpaqueField", "putShortOpaque");
-
-        assertOrderedFallback("getCharAcquireField", "getCharAcquire");
-        assertOrderedFallback("putCharReleaseField", "putCharRelease");
-        assertOrderedFallback("getCharOpaqueField", "getCharOpaque");
-        assertOrderedFallback("putCharOpaqueField", "putCharOpaque");
-
-        assertOrderedFallback("getIntAcquireField", "getIntAcquire");
-        assertOrderedFallback("putIntReleaseField", "putIntRelease");
-        assertOrderedFallback("getIntOpaqueField", "getIntOpaque");
-        assertOrderedFallback("putIntOpaqueField", "putIntOpaque");
-
-        assertOrderedFallback("getLongAcquireField", "getLongAcquire");
-        assertOrderedFallback("putLongReleaseField", "putLongRelease");
-        assertOrderedFallback("getLongOpaqueField", "getLongOpaque");
-        assertOrderedFallback("putLongOpaqueField", "putLongOpaque");
-
-        assertOrderedFallback("getFloatAcquireField", "getFloatAcquire");
-        assertOrderedFallback("putFloatReleaseField", "putFloatRelease");
-        assertOrderedFallback("getFloatOpaqueField", "getFloatOpaque");
-        assertOrderedFallback("putFloatOpaqueField", "putFloatOpaque");
-
-        assertOrderedFallback("getDoubleAcquireField", "getDoubleAcquire");
-        assertOrderedFallback("putDoubleReleaseField", "putDoubleRelease");
-        assertOrderedFallback("getDoubleOpaqueField", "getDoubleOpaque");
-        assertOrderedFallback("putDoubleOpaqueField", "putDoubleOpaque");
-
-        assertOrderedFallback("getReferenceAcquireField", "getReferenceAcquire");
-        assertOrderedFallback("putReferenceReleaseField", "putReferenceRelease");
-        assertOrderedFallback("getReferenceOpaqueField", "getReferenceOpaque");
-        assertOrderedFallback("putReferenceOpaqueField", "putReferenceOpaque");
+    private static void checkUnprovenAlignmentGuards() throws Exception {
+        for (String wrapper : new String[] {
+                "getShortAcquireField", "putShortReleaseField",
+                "getShortOpaqueField", "putShortOpaqueField",
+                "getCharAcquireField", "putCharReleaseField",
+                "getCharOpaqueField", "putCharOpaqueField",
+                "getIntAcquireField", "putIntReleaseField",
+                "getIntOpaqueField", "putIntOpaqueField",
+                "getLongAcquireField", "putLongReleaseField",
+                "getLongOpaqueField", "putLongOpaqueField",
+                "getFloatAcquireField", "putFloatReleaseField",
+                "getFloatOpaqueField", "putFloatOpaqueField",
+                "getDoubleAcquireField", "putDoubleReleaseField",
+                "getDoubleOpaqueField", "putDoubleOpaqueField",
+                "getReferenceAcquireField", "putReferenceReleaseField",
+                "getReferenceOpaqueField", "putReferenceOpaqueField"}) {
+            assertOrderedGuard(wrapper);
+        }
     }
 
-    private static void assertOrderedFallback(String wrapper, String method)
-            throws Exception {
+    private static void assertOrderedGuard(String wrapper) throws Exception {
         String dump = dumpFor(wrapper);
-        assertFound(dump, "jdk_internal_misc_Unsafe_" + method + "\\(",
-                wrapper + " unproven-alignment fallback");
-        Asserts.assertFalse(Pattern.compile(
-                "%unsafe_addr = getelementptr").matcher(dump).find(),
-                wrapper + " must not compute an Unsafe LLVM address");
-        Asserts.assertFalse(Pattern.compile(
-                "(load|store) atomic .*%unsafe_addr").matcher(dump).find(),
-                wrapper + " must not emit an Unsafe LLVM access");
+        String guard = wrapper.contains("Reference")
+                ? "unsafe_reference_null_guard_fail"
+                : "unsafe_alignment_guard_fail";
+        assertFound(dump, guard, wrapper + " runtime guard");
+
+        String ordering;
+        if (wrapper.contains("Acquire")) {
+            ordering = "acquire";
+        } else if (wrapper.contains("Release")) {
+            ordering = "release";
+        } else {
+            ordering = "monotonic";
+        }
+        assertFound(dump, "(load|store) atomic .*%unsafe_addr.*" + ordering,
+                wrapper + " direct ordered access");
+        Asserts.assertFalse(dump.contains("jdk_internal_misc_Unsafe_"),
+                wrapper + " must not use a native fallback");
     }
 
     private static void assertNotStrongerOrdering(String dump, String what) {

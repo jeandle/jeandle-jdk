@@ -52,7 +52,6 @@ public class TestUnsafeReferenceGetPut {
 
     private static final Unsafe U = Unsafe.getUnsafe();
     private static final WhiteBox WB = WhiteBox.getWhiteBox();
-    private static final boolean EXECUTE_NULL_REFERENCE_ACCESS = false;
     private static Object holderKeepAlive;
 
     static class Payload {
@@ -92,57 +91,37 @@ public class TestUnsafeReferenceGetPut {
     }
 
     // Nullable-argument wrappers intentionally expose a statically unknown base.
-    // Each guarded call must remain an ordinary Unsafe invoke.
-    public static Object getReferenceNullableBase(Object base, long off, boolean execute) {
-        if (execute) {
-            return U.getReference(base, off);
-        }
-        return null;
+    // Each guarded call uses a runtime null guard and direct reference access.
+    public static Object getReferenceNullableBase(Object base, long off) {
+        return U.getReference(base, off);
     }
 
-    public static void putReferenceNullableBase(Object base, long off, Object value, boolean execute) {
-        if (execute) {
-            U.putReference(base, off, value);
-        }
+    public static void putReferenceNullableBase(Object base, long off, Object value) {
+        U.putReference(base, off, value);
     }
 
-    public static Object getReferenceVolatileNullableBase(Object base, long off, boolean execute) {
-        if (execute) {
-            return U.getReferenceVolatile(base, off);
-        }
-        return null;
+    public static Object getReferenceVolatileNullableBase(Object base, long off) {
+        return U.getReferenceVolatile(base, off);
     }
 
-    public static void putReferenceVolatileNullableBase(Object base, long off, Object value, boolean execute) {
-        if (execute) {
-            U.putReferenceVolatile(base, off, value);
-        }
+    public static void putReferenceVolatileNullableBase(Object base, long off, Object value) {
+        U.putReferenceVolatile(base, off, value);
     }
 
-    public static Object getReferenceAcquireNullableBase(Object base, long off, boolean execute) {
-        if (execute) {
-            return U.getReferenceAcquire(base, off);
-        }
-        return null;
+    public static Object getReferenceAcquireNullableBase(Object base, long off) {
+        return U.getReferenceAcquire(base, off);
     }
 
-    public static void putReferenceReleaseNullableBase(Object base, long off, Object value, boolean execute) {
-        if (execute) {
-            U.putReferenceRelease(base, off, value);
-        }
+    public static void putReferenceReleaseNullableBase(Object base, long off, Object value) {
+        U.putReferenceRelease(base, off, value);
     }
 
-    public static Object getReferenceOpaqueNullableBase(Object base, long off, boolean execute) {
-        if (execute) {
-            return U.getReferenceOpaque(base, off);
-        }
-        return null;
+    public static Object getReferenceOpaqueNullableBase(Object base, long off) {
+        return U.getReferenceOpaque(base, off);
     }
 
-    public static void putReferenceOpaqueNullableBase(Object base, long off, Object value, boolean execute) {
-        if (execute) {
-            U.putReferenceOpaque(base, off, value);
-        }
+    public static void putReferenceOpaqueNullableBase(Object base, long off, Object value) {
+        U.putReferenceOpaque(base, off, value);
     }
 
     public static void main(String[] args) throws Exception {
@@ -203,7 +182,7 @@ public class TestUnsafeReferenceGetPut {
         staticFieldRoundTrip();
         arrayElementRoundTrip();
         nullReferenceStoreRoundTrip();
-        referenceNullableBaseFallsBack();
+        referenceNullableBaseUsesRuntimeGuard();
         referenceSurvivesRepeatedYoungGc();
         System.out.println("CHILD PASSED " + mode);
     }
@@ -245,29 +224,26 @@ public class TestUnsafeReferenceGetPut {
                 "ordinary field read after Unsafe null reference store");
     }
 
-    private static void referenceNullableBaseFallsBack() {
-        long off = 0;
-        Object value = null;
+    private static void referenceNullableBaseUsesRuntimeGuard() throws Exception {
+        Payload base = new Payload();
+        long off = fieldOffset(Payload.class, "o");
+        Object expected = new Object();
 
-        Asserts.assertNull(
-                getReferenceNullableBase(null, off, EXECUTE_NULL_REFERENCE_ACCESS),
-                "guarded nullable getReference");
-        putReferenceNullableBase(null, off, value, EXECUTE_NULL_REFERENCE_ACCESS);
+        putReferenceNullableBase(base, off, expected);
+        Asserts.assertSame(getReferenceNullableBase(base, off), expected,
+                "nullable getReference");
 
-        Asserts.assertNull(
-                getReferenceVolatileNullableBase(null, off, EXECUTE_NULL_REFERENCE_ACCESS),
-                "guarded nullable getReferenceVolatile");
-        putReferenceVolatileNullableBase(null, off, value, EXECUTE_NULL_REFERENCE_ACCESS);
+        putReferenceVolatileNullableBase(base, off, expected);
+        Asserts.assertSame(getReferenceVolatileNullableBase(base, off), expected,
+                "nullable getReferenceVolatile");
 
-        Asserts.assertNull(
-                getReferenceAcquireNullableBase(null, off, EXECUTE_NULL_REFERENCE_ACCESS),
-                "guarded nullable getReferenceAcquire");
-        putReferenceReleaseNullableBase(null, off, value, EXECUTE_NULL_REFERENCE_ACCESS);
+        putReferenceReleaseNullableBase(base, off, expected);
+        Asserts.assertSame(getReferenceAcquireNullableBase(base, off), expected,
+                "nullable getReferenceAcquire");
 
-        Asserts.assertNull(
-                getReferenceOpaqueNullableBase(null, off, EXECUTE_NULL_REFERENCE_ACCESS),
-                "guarded nullable getReferenceOpaque");
-        putReferenceOpaqueNullableBase(null, off, value, EXECUTE_NULL_REFERENCE_ACCESS);
+        putReferenceOpaqueNullableBase(base, off, expected);
+        Asserts.assertSame(getReferenceOpaqueNullableBase(base, off), expected,
+                "nullable getReferenceOpaque");
     }
 
     // The holder is old and the payload is young. The only root to the payload
@@ -314,22 +290,14 @@ public class TestUnsafeReferenceGetPut {
         checkRoundTripIR(dumpDir, "releaseAcquireReferenceRoundTrip", oopType, "release", "acquire", align);
         checkRoundTripIR(dumpDir, "opaqueReferenceRoundTrip", oopType, "monotonic", align);
 
-        checkNullableFallback(dumpDir, "getReferenceNullableBase",
-                "jdk_internal_misc_Unsafe_getReference\\(");
-        checkNullableFallback(dumpDir, "putReferenceNullableBase",
-                "jdk_internal_misc_Unsafe_putReference\\(");
-        checkNullableFallback(dumpDir, "getReferenceVolatileNullableBase",
-                "jdk_internal_misc_Unsafe_getReferenceVolatile\\(");
-        checkNullableFallback(dumpDir, "putReferenceVolatileNullableBase",
-                "jdk_internal_misc_Unsafe_putReferenceVolatile\\(");
-        checkNullableFallback(dumpDir, "getReferenceAcquireNullableBase",
-                "jdk_internal_misc_Unsafe_getReferenceAcquire\\(");
-        checkNullableFallback(dumpDir, "putReferenceReleaseNullableBase",
-                "jdk_internal_misc_Unsafe_putReferenceRelease\\(");
-        checkNullableFallback(dumpDir, "getReferenceOpaqueNullableBase",
-                "jdk_internal_misc_Unsafe_getReferenceOpaque\\(");
-        checkNullableFallback(dumpDir, "putReferenceOpaqueNullableBase",
-                "jdk_internal_misc_Unsafe_putReferenceOpaque\\(");
+        checkNullableGuard(dumpDir, "getReferenceNullableBase", false, "unordered");
+        checkNullableGuard(dumpDir, "putReferenceNullableBase", true, "unordered");
+        checkNullableGuard(dumpDir, "getReferenceVolatileNullableBase", false, "seq_cst");
+        checkNullableGuard(dumpDir, "putReferenceVolatileNullableBase", true, "seq_cst");
+        checkNullableGuard(dumpDir, "getReferenceAcquireNullableBase", false, "acquire");
+        checkNullableGuard(dumpDir, "putReferenceReleaseNullableBase", true, "release");
+        checkNullableGuard(dumpDir, "getReferenceOpaqueNullableBase", false, "monotonic");
+        checkNullableGuard(dumpDir, "putReferenceOpaqueNullableBase", true, "monotonic");
 
         checkNoUnexpectedNativeFallbacks(dumpDir);
 
@@ -369,15 +337,25 @@ public class TestUnsafeReferenceGetPut {
                 methodName + " card-table barrier");
     }
 
-    private static void checkNullableFallback(Path dumpDir, String methodName,
-                                                String unsafeCallRegex)
+    private static void checkNullableGuard(Path dumpDir, String methodName,
+                                            boolean isStore, String ordering)
             throws Exception {
         String dump = dumpFor(dumpDir, methodName, false);
-        assertFound(dump, unsafeCallRegex, methodName + " ordinary Unsafe invoke");
+        assertFound(dump, "unsafe_reference_null_guard_fail",
+                methodName + " runtime null guard");
         Asserts.assertFalse(dump.contains("unsafe_raw_addr"),
                 methodName + " must not become a raw pointer access");
-        Asserts.assertFalse(dump.contains("%unsafe_addr"),
-                methodName + " must not emit a reference memory access");
+        assertFound(dump, "%unsafe_addr",
+                methodName + " Java-heap address");
+        if (isStore) {
+            assertFound(dump, "store atomic .*" + ordering,
+                    methodName + " direct reference store");
+        } else {
+            assertFound(dump, "load atomic .*" + ordering,
+                    methodName + " direct reference load");
+        }
+        Asserts.assertFalse(dump.contains("jdk_internal_misc_Unsafe_"),
+                methodName + " must not use a native fallback");
     }
 
     private static void assertReferenceStore(String text, String oopType,
@@ -404,16 +382,8 @@ public class TestUnsafeReferenceGetPut {
             }
         }
 
-        Asserts.assertFalse(fallbackDumps.isEmpty(),
-                "expected nullable-base reference fallback calls");
-        for (String dump : fallbackDumps) {
-            Asserts.assertTrue(
-                    dump.contains("NullableBase") ||
-                    dump.contains("staticFieldRoundTrip") ||
-                    dump.contains("arrayElementRoundTrip") ||
-                    dump.contains("referenceSurvivesRepeatedYoungGc"),
-                    "unexpected reference native fallback in " + dump);
-        }
+        Asserts.assertTrue(fallbackDumps.isEmpty(),
+                "unexpected reference native fallbacks: " + fallbackDumps);
     }
 
     private static String readDumps(Path dumpDir, boolean optimized) throws Exception {

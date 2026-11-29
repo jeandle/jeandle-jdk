@@ -1966,11 +1966,6 @@ static void store_unsafe_primitive_to_address(
 
 llvm::Value* JeandleIntrinsicLowering::compute_unsafe_address(
     llvm::Value* base, llvm::Value* offset, const UnsafeAccessDesc& desc) {
-  if (desc.type == T_OBJECT &&
-      base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
-    return nullptr;
-  }
-
   llvm::IRBuilder<>& builder = _interp->_ir_builder;
   llvm::LLVMContext& context = *_interp->_context;
   llvm::Type* byte_type = llvm::Type::getInt8Ty(context);
@@ -1985,6 +1980,36 @@ llvm::Value* JeandleIntrinsicLowering::compute_unsafe_address(
   // A non-inbounds GEP keeps an invalid Unsafe offset recoverable as an
   // implicit-exception/deoptimization site instead of introducing poison.
   return builder.CreateGEP(byte_type, base, long_offset, "unsafe_addr");
+}
+
+bool JeandleIntrinsicLowering::guard_unsafe_condition(
+    llvm::Value* condition, const char* name) {
+  if (llvm::ConstantInt* constant = llvm::dyn_cast<llvm::ConstantInt>(condition)) {
+    if (constant->isZero()) {
+      return true;
+    }
+    return false;
+  }
+
+  if (_interp->too_many_traps(_interp->_method,
+                              _interp->_bytecodes.cur_bci(),
+                              Deoptimization::Reason_intrinsic)) {
+    return false;
+  }
+
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Function* function = builder.GetInsertBlock()->getParent();
+  llvm::BasicBlock* fail_block = llvm::BasicBlock::Create(
+      context, llvm::Twine(name) + "_fail", function);
+
+  _interp->uncommon_trap(Deoptimization::Reason_intrinsic,
+                         Deoptimization::Action_maybe_recompile,
+                         fail_block);
+  generate_slow_guard(condition, fail_block);
+  _interp->_block->set_tail_llvm_block(
+      _interp->_ir_builder.GetInsertBlock());
+  return true;
 }
 
 void JeandleIntrinsicLowering::lower_unsafe_mixed_primitive_access(
@@ -2075,27 +2100,44 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
   // compilation's unsafe-memory semantics.
   JeandleCompilation::current()->set_has_unsafe_access(true);
 
-  if (desc.type == T_OBJECT &&
-      base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
-    return false;
-  }
-
   const bool is_primitive = desc.type != T_OBJECT;
   const llvm::AtomicOrdering ordering = llvm_ordering_for(desc.kind);
-  const uint64_t alignment = is_primitive
+  uint64_t alignment = is_primitive
       ? unsafe_proven_alignment(base, offset, desc.type,
                                 _interp->_module.getDataLayout())
       : 0;
 
+  if (desc.type == T_OBJECT &&
+      base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
+    llvm::IRBuilder<>& builder = _interp->_ir_builder;
+    llvm::PointerType* base_type =
+        llvm::cast<llvm::PointerType>(base->getType());
+    llvm::Value* null_base = llvm::ConstantPointerNull::get(base_type);
+    llvm::Value* is_null = builder.CreateICmpEQ(
+        base, null_base, "unsafe_reference_base_null");
+    if (!guard_unsafe_condition(is_null, "unsafe_reference_null_guard")) {
+      return false;
+    }
+  }
+
   // Offset decomposition is safe for plain accesses, but it does not preserve
   // acquire/release/volatile/coherence semantics as one memory operation.
-  // Keep those accesses on the Java Unsafe implementation when LLVM alignment
-  // cannot be proven rather than emitting an over-aligned atomic access or
-  // depending on a target-specific libatomic fallback.
+  // Use a runtime alignment guard when the offset is not statically known to
+  // be aligned: the fast path emits the direct atomic access, while the cold
+  // path deoptimizes and re-executes the Java Unsafe implementation.
   if (is_primitive && !desc.unaligned &&
       ordering != llvm::AtomicOrdering::Unordered &&
       alignment < unsafe_natural_alignment(desc.type)) {
-    return false;
+    const uint64_t mask = unsafe_natural_alignment(desc.type) - 1;
+    llvm::Value* aligned = offset_is_aligned(
+        _interp->_ir_builder, offset, mask,
+        "unsafe_alignment_remainder", "unsafe_alignment_guard");
+    llvm::Value* unaligned = _interp->_ir_builder.CreateNot(
+        aligned, "unsafe_alignment_unaligned");
+    if (!guard_unsafe_condition(unaligned, "unsafe_alignment_guard")) {
+      return false;
+    }
+    alignment = unsafe_natural_alignment(desc.type);
   }
 
   llvm::Value* value = desc.is_store ? _interp->_jvm->pop(desc.type) : nullptr;

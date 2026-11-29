@@ -119,11 +119,6 @@ public class TestUnsafeMemoryAccessIR {
                 continue;
             }
 
-            if (usesUnprovenAlignmentFallback(access)) {
-                checkUnprovenAlignmentFallbackIR(dumpDir, access);
-                continue;
-            }
-
             if (usesPlainDecomposition(access)) {
                 checkPlainDecomposedIR(dumpDir, access);
                 continue;
@@ -132,6 +127,14 @@ public class TestUnsafeMemoryAccessIR {
             FileCheck check = new FileCheck(dumpDir.toString(),
                     access.method(), false);
             check.checkPattern(expectedAccessPattern(access));
+            if (!access.load() && !access.type().name().equals("Reference") &&
+                    access.ordering().equals("seq_cst")) {
+                check.checkPatternAnywhere("fence seq_cst");
+            }
+            if (isMultiBytePrimitive(access) &&
+                    !access.ordering().equals("unordered")) {
+                check.checkPatternAnywhere("unsafe_alignment_guard_fail");
+            }
             check.checkNotPattern(NATIVE_UNSAFE_CALL);
         }
     }
@@ -172,8 +175,10 @@ public class TestUnsafeMemoryAccessIR {
                     ordering + ", align " + access.type().align();
         }
 
+        String storeOrdering = ordering.equals("seq_cst") &&
+                !access.type().name().equals("Reference") ? "release" : ordering;
         return "store atomic " + type + " .*ptr addrspace\\(1\\) %unsafe_addr.*" +
-                ordering +
+                storeOrdering +
                 ", align " + access.type().align();
     }
 
@@ -182,26 +187,9 @@ public class TestUnsafeMemoryAccessIR {
                 access.type().align() > 1;
     }
 
-    private static boolean usesUnprovenAlignmentFallback(AccessCase access) {
-        return isMultiBytePrimitive(access) && !access.unaligned() &&
-                !access.ordering().equals("unordered");
-    }
-
     private static boolean usesPlainDecomposition(AccessCase access) {
         return isMultiBytePrimitive(access) && !access.unaligned() &&
                 access.ordering().equals("unordered");
-    }
-
-    private static void checkUnprovenAlignmentFallbackIR(
-            Path dumpDir, AccessCase access) throws Exception {
-        FileCheck check = new FileCheck(dumpDir.toString(),
-                access.method(), false);
-        check.checkPattern("(call|invoke).*jdk_internal_misc_Unsafe_" +
-                access.unsafeMethod() + "\\(");
-        check.checkNotPattern("%unsafe_addr = getelementptr");
-        check.checkNotPattern("%unsafe_raw_addr = inttoptr");
-        check.checkNotPattern("load atomic .*%unsafe_addr");
-        check.checkNotPattern("store atomic .*%unsafe_addr");
     }
 
     private static void checkPlainDecomposedIR(Path dumpDir,

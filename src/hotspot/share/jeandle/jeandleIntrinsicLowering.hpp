@@ -191,6 +191,12 @@ class JeandleIntrinsicLowering : public StackObj {
                                       llvm::Value* offset,
                                       const UnsafeAccessDesc& desc);
 
+  // Emit a runtime guard for an Unsafe condition that cannot be proven at
+  // compile time. The failing edge deoptimizes with Reason_intrinsic; the
+  // caller continues on the passing edge. Returns false when the condition is
+  // statically failing or this call site has already trapped too often.
+  bool guard_unsafe_condition(llvm::Value* condition, const char* name);
+
   // Lower a primitive access whose base may be either null (native memory)
   // or a non-null Java object. The runtime branch keeps each provenance in
   // its own address space instead of collapsing both into a generic pointer.
