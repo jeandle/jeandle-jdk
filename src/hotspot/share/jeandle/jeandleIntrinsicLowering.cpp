@@ -1960,8 +1960,17 @@ static void store_unsafe_primitive_to_address(
   }
 
   llvm::StoreInst* store = builder.CreateStore(value, address);
-  store->setAtomic(ordering);
+  // LLVM lowers a seq_cst store to xchg on x86, which is a read-modify-write
+  // on the destination. C2 uses a release store plus a shared StoreLoad
+  // barrier. Use the equivalent release-store + seq_cst-fence form so the
+  // backend can use the cheaper barrier shape.
+  store->setAtomic(ordering == llvm::AtomicOrdering::SequentiallyConsistent
+                       ? llvm::AtomicOrdering::Release
+                       : ordering);
   store->setAlignment(llvm::Align(alignment));
+  if (ordering == llvm::AtomicOrdering::SequentiallyConsistent) {
+    builder.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+  }
 }
 
 llvm::Value* JeandleIntrinsicLowering::compute_unsafe_address(

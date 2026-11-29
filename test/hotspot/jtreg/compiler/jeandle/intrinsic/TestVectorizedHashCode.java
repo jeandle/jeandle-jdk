@@ -43,6 +43,7 @@ import jdk.test.whitebox.WhiteBox;
  *                   -XX:CompileCommand=compileonly,compiler.jeandle.intrinsic.TestVectorizedHashCode::hash*
  *                   -XX:CompileCommand=compileonly,java.lang.String*::hashCode
  *                   -XX:CompileCommand=dontinline,compiler.jeandle.intrinsic.TestVectorizedHashCode::observeMaterialized
+ *                   -XX:DisableIntrinsic=_putIntVolatile
  *                   -XX:+UseJeandleCompiler -XX:CompileThreshold=1000 -Xbatch -XX:-TieredCompilation
  *                    compiler.jeandle.intrinsic.TestVectorizedHashCode
  */
@@ -840,6 +841,7 @@ public class TestVectorizedHashCode {
                 "-XX:CompileCommand=compileonly,compiler.jeandle.intrinsic.TestVectorizedHashCode::hash*",
                 "-XX:CompileCommand=compileonly,java.lang.String*::hashCode",
                 "-XX:CompileCommand=dontinline,compiler.jeandle.intrinsic.TestVectorizedHashCode::observeMaterialized",
+                "-XX:DisableIntrinsic=_putIntVolatile",
                 TestVectorizedHashCode.class.getName(), "functional");
         jdk.test.lib.process.OutputAnalyzer output = jdk.test.lib.process.ProcessTools.executeCommand(
                 jdk.test.lib.process.ProcessTools.createLimitedTestJavaProcessBuilder(
