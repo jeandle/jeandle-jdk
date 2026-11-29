@@ -1874,7 +1874,8 @@ static llvm::Value* load_unsafe_primitive_from_address(
     llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
     BasicType type, llvm::AtomicOrdering ordering, uint64_t alignment,
     llvm::LLVMContext& context) {
-  if (alignment < unsafe_natural_alignment(type)) {
+  if (alignment < unsafe_natural_alignment(type) &&
+      ordering != llvm::AtomicOrdering::NotAtomic) {
     assert(ordering == llvm::AtomicOrdering::Unordered,
            "unaligned Unsafe accesses stronger than plain use fallback");
     return load_unaligned_from_address(
@@ -1928,7 +1929,8 @@ static void store_unsafe_primitive_to_address(
     llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
     llvm::Value* value, BasicType type, llvm::AtomicOrdering ordering,
     uint64_t alignment, llvm::LLVMContext& context) {
-  if (alignment < unsafe_natural_alignment(type)) {
+  if (alignment < unsafe_natural_alignment(type) &&
+      ordering != llvm::AtomicOrdering::NotAtomic) {
     assert(ordering == llvm::AtomicOrdering::Unordered,
            "unaligned Unsafe accesses stronger than plain use fallback");
     store_unaligned_to_address(
@@ -2023,7 +2025,8 @@ bool JeandleIntrinsicLowering::guard_unsafe_condition(
 
 void JeandleIntrinsicLowering::lower_unsafe_mixed_primitive_access(
     llvm::Value* base, llvm::Value* offset, llvm::Value* value,
-    const UnsafeAccessDesc& desc, uint64_t alignment) {
+    const UnsafeAccessDesc& desc, uint64_t alignment,
+    llvm::AtomicOrdering ordering) {
   llvm::IRBuilder<>& builder = _interp->_ir_builder;
   llvm::LLVMContext& context = *_interp->_context;
   llvm::Function* function = builder.GetInsertBlock()->getParent();
@@ -2045,7 +2048,6 @@ void JeandleIntrinsicLowering::lower_unsafe_mixed_primitive_access(
       context, "unsafe_base_merge", function);
   builder.CreateCondBr(is_null, native_bb, heap_bb);
 
-  const llvm::AtomicOrdering ordering = llvm_ordering_for(desc.kind);
   llvm::Value* native_result = nullptr;
   llvm::Value* heap_result = nullptr;
 
@@ -2110,7 +2112,13 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
   JeandleCompilation::current()->set_has_unsafe_access(true);
 
   const bool is_primitive = desc.type != T_OBJECT;
-  const llvm::AtomicOrdering ordering = llvm_ordering_for(desc.kind);
+  // Unsafe unaligned access is plain, not atomic.  Using a non-atomic load
+  // lets LLVM emit one unaligned primitive access on targets that support it;
+  // an atomic load with alignment 1 would otherwise lower to libatomic.
+  const llvm::AtomicOrdering ordering =
+      desc.unaligned && desc.kind == UnsafeAccessKind::Relaxed
+          ? llvm::AtomicOrdering::NotAtomic
+          : llvm_ordering_for(desc.kind);
   uint64_t alignment = is_primitive
       ? unsafe_proven_alignment(base, offset, desc.type,
                                 _interp->_module.getDataLayout())
@@ -2157,7 +2165,7 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
   if (is_primitive && !base_is_null_or_unknown(base) &&
       base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
     lower_unsafe_mixed_primitive_access(
-        base, offset, value, desc, alignment);
+        base, offset, value, desc, alignment, ordering);
     return true;
   }
 

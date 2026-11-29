@@ -41,7 +41,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -264,21 +263,36 @@ public class TestUnsafeUnalignedGetPut {
         String suffix = heap ? "Unaligned" : "UnalignedRaw";
         String loadDump = dumpFor("get" + name + suffix, false);
         String storeDump = dumpFor("put" + name + suffix, false);
+        String type = switch (name) {
+            case "Short", "Char" -> "i16";
+            case "Int" -> "i32";
+            case "Long" -> "i64";
+            default -> throw new AssertionError("unknown unaligned type " + name);
+        };
 
         if (heap) {
             assertFound(loadDump, "%unsafe_addr = getelementptr i8, ptr addrspace\\(1\\)",
                     name.toLowerCase() + " heap load address");
             assertFound(storeDump, "%unsafe_addr = getelementptr i8, ptr addrspace\\(1\\)",
                     name.toLowerCase() + " heap store address");
+            assertFound(loadDump, "load " + type +
+                    ", ptr addrspace\\(1\\) %unsafe_addr, align 1",
+                    name.toLowerCase() + " heap load");
+            assertFound(storeDump, "store " + type +
+                    " .*ptr addrspace\\(1\\) %unsafe_addr, align 1",
+                    name.toLowerCase() + " heap store");
         } else {
             assertFound(loadDump, "%unsafe_raw_addr = inttoptr i64",
                     name.toLowerCase() + " raw load address");
             assertFound(storeDump, "%unsafe_raw_addr = inttoptr i64",
                     name.toLowerCase() + " raw store address");
+            assertFound(loadDump, "load " + type +
+                    ", ptr %unsafe_raw_addr, align 1",
+                    name.toLowerCase() + " raw load");
+            assertFound(storeDump, "store " + type +
+                    " .*ptr %unsafe_raw_addr, align 1",
+                    name.toLowerCase() + " raw store");
         }
-
-        assertOffsetDecomposition(loadDump, name, "load", heap ? 2 : 1);
-        assertOffsetDecomposition(storeDump, name, "store", heap ? 2 : 1);
 
         if (extension != null) {
             assertFound(loadDump, extension + " i16 .* to i32",
@@ -287,103 +301,12 @@ public class TestUnsafeUnalignedGetPut {
                     name.toLowerCase() + " truncating store operand");
         }
 
-        assertNoWrongComponentAlignment(loadDump, name.toLowerCase() + " load");
-        assertNoWrongComponentAlignment(storeDump, name.toLowerCase() + " store");
+        Asserts.assertFalse(loadDump.contains("unsafe_unaligned_"),
+                name.toLowerCase() + " load must not decompose");
+        Asserts.assertFalse(storeDump.contains("unsafe_unaligned_"),
+                name.toLowerCase() + " store must not decompose");
         assertNoInboundsGep(loadDump, name.toLowerCase() + " load");
         assertNoInboundsGep(storeDump, name.toLowerCase() + " store");
-    }
-
-    private static void assertCount(String text, String regex, int expected,
-                                    String what) {
-        Matcher matcher = Pattern.compile(regex).matcher(text);
-        int count = 0;
-        while (matcher.find()) {
-            count++;
-        }
-        Asserts.assertEquals(count, expected, what);
-    }
-
-    private static void assertOffsetDecomposition(String dump, String name,
-                                                  String direction,
-                                                  int copies) {
-        String lowerName = name.toLowerCase();
-        switch (name) {
-            case "Short":
-            case "Char":
-                assertFound(dump, "unsafe_unaligned_short_offset_even = and i64 .* 1",
-                        lowerName + " " + direction + " even-offset branch");
-                assertCount(dump,
-                        "(load|store) atomic i16[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align 2",
-                        copies, lowerName + " " + direction + " 2-byte component");
-                assertCount(dump,
-                        "(load|store) atomic i8[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align 1",
-                        2 * copies,
-                        lowerName + " " + direction + " 1-byte components");
-                break;
-            case "Int":
-                assertFound(dump, "unsafe_unaligned_int_offset_aligned4 = and i64 .* 3",
-                        lowerName + " " + direction + " divisible-by-4 branch");
-                assertFound(dump, "unsafe_unaligned_int_offset_even = and i64 .* 1",
-                        lowerName + " " + direction + " even-offset branch");
-                assertCount(dump,
-                        "(load|store) atomic i32[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align 4",
-                        copies,
-                        lowerName + " " + direction + " 4-byte component");
-                assertCount(dump,
-                        "(load|store) atomic i16[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align 2",
-                        2 * copies,
-                        lowerName + " " + direction + " 2-byte components");
-                assertCount(dump,
-                        "(load|store) atomic i8[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align 1",
-                        4 * copies,
-                        lowerName + " " + direction + " 1-byte components");
-                break;
-            case "Long":
-                assertFound(dump, "unsafe_unaligned_long_offset_aligned8 = and i64 .* 7",
-                        lowerName + " " + direction + " divisible-by-8 branch");
-                assertFound(dump, "unsafe_unaligned_long_offset_aligned4 = and i64 .* 3",
-                        lowerName + " " + direction + " divisible-by-4 branch");
-                assertFound(dump, "unsafe_unaligned_long_offset_even = and i64 .* 1",
-                        lowerName + " " + direction + " even-offset branch");
-                assertCount(dump,
-                        "(load|store) atomic i64[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align 8",
-                        copies,
-                        lowerName + " " + direction + " 8-byte component");
-                assertCount(dump,
-                        "(load|store) atomic i32[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align 4",
-                        2 * copies,
-                        lowerName + " " + direction + " 4-byte components");
-                assertCount(dump,
-                        "(load|store) atomic i16[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align 2",
-                        4 * copies,
-                        lowerName + " " + direction + " 2-byte components");
-                assertCount(dump,
-                        "(load|store) atomic i8[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align 1",
-                        8 * copies,
-                        lowerName + " " + direction + " 1-byte components");
-                break;
-            default:
-                throw new AssertionError("unknown unaligned type " + name);
-        }
-    }
-
-    private static void assertNoWrongComponentAlignment(String dump, String what) {
-        Pattern wrongAlignment = Pattern.compile(
-                "(load|store) atomic i8[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align (2|4|8)");
-        Asserts.assertFalse(wrongAlignment.matcher(dump).find(),
-                what + " has an over-aligned byte component");
-        wrongAlignment = Pattern.compile(
-                "(load|store) atomic i16[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align (1|4|8)");
-        Asserts.assertFalse(wrongAlignment.matcher(dump).find(),
-                what + " has a misaligned 2-byte component");
-        wrongAlignment = Pattern.compile(
-                "(load|store) atomic i32[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align (1|2|8)");
-        Asserts.assertFalse(wrongAlignment.matcher(dump).find(),
-                what + " has a misaligned 4-byte component");
-        wrongAlignment = Pattern.compile(
-                "(load|store) atomic i64[ ,].*%(unsafe_addr|unsafe_raw_addr|unsafe_unaligned_component_addr[0-9]*).*align (1|2|4)");
-        Asserts.assertFalse(wrongAlignment.matcher(dump).find(),
-                what + " has a misaligned 8-byte component");
     }
 
     private static void assertNoInboundsGep(String dump, String what) {
@@ -399,8 +322,6 @@ public class TestUnsafeUnalignedGetPut {
             String storeDump = dumpFor("put" + name + "Unaligned", true);
             assertNoAtomicRuntimeCall(loadDump, name.toLowerCase() + " optimized load");
             assertNoAtomicRuntimeCall(storeDump, name.toLowerCase() + " optimized store");
-            assertNoWrongComponentAlignment(loadDump, name.toLowerCase() + " optimized load");
-            assertNoWrongComponentAlignment(storeDump, name.toLowerCase() + " optimized store");
         }
     }
 

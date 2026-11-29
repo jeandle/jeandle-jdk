@@ -42,7 +42,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -245,109 +244,19 @@ public class TestUnsafeMemoryAccessIR {
             throws Exception {
         FileCheck check = new FileCheck(dumpDir.toString(),
                 access.method(), false);
-        String dump = dumpText(dumpDir, access.method());
         String name = access.type().name();
-        String direction = access.load() ? "load" : "store";
+        String type = access.type().llvmType();
+        String operation = access.load() ? "load" : "store";
 
         check.checkPatternAnywhere(
                 "%unsafe_addr = getelementptr i8, ptr addrspace\\(1\\)");
-
-        if (name.equals("Short")) {
-            check.checkPatternAnywhere(
-                    "unsafe_unaligned_short_offset_even = and i64 .* 1");
-            if (access.load()) {
-                check.checkPatternAnywhere("sext i16 .* to i32");
-            } else {
-                check.checkPatternAnywhere("trunc i32 .* to i16");
-            }
-        } else if (name.equals("Char")) {
-            check.checkPatternAnywhere(
-                    "unsafe_unaligned_short_offset_even = and i64 .* 1");
-            if (access.load()) {
-                check.checkPatternAnywhere("zext i16 .* to i32");
-            } else {
-                check.checkPatternAnywhere("trunc i32 .* to i16");
-            }
-        } else if (name.equals("Int")) {
-            check.checkPatternAnywhere(
-                    "unsafe_unaligned_int_offset_aligned4 = and i64 .* 3");
-            check.checkPatternAnywhere(
-                    "unsafe_unaligned_int_offset_even = and i64 .* 1");
-        } else if (name.equals("Long")) {
-            check.checkPatternAnywhere(
-                    "unsafe_unaligned_long_offset_aligned8 = and i64 .* 7");
-            check.checkPatternAnywhere(
-                    "unsafe_unaligned_long_offset_aligned4 = and i64 .* 3");
-            check.checkPatternAnywhere(
-                    "unsafe_unaligned_long_offset_even = and i64 .* 1");
-        } else {
-            throw new AssertionError("unknown unaligned type " + name);
-        }
-
-        switch (name) {
-            case "Short":
-            case "Char":
-                assertCount(dump, componentPattern(direction, "i16", 2), 1,
-                        name + " " + direction + " 2-byte component");
-                assertCount(dump, componentPattern(direction, "i8", 1), 2,
-                        name + " " + direction + " 1-byte components");
-                break;
-            case "Int":
-                assertCount(dump, componentPattern(direction, "i32", 4), 1,
-                        name + " " + direction + " 4-byte component");
-                assertCount(dump, componentPattern(direction, "i16", 2), 2,
-                        name + " " + direction + " 2-byte components");
-                assertCount(dump, componentPattern(direction, "i8", 1), 4,
-                        name + " " + direction + " 1-byte components");
-                break;
-            case "Long":
-                assertCount(dump, componentPattern(direction, "i64", 8), 1,
-                        name + " " + direction + " 8-byte component");
-                assertCount(dump, componentPattern(direction, "i32", 4), 2,
-                        name + " " + direction + " 4-byte components");
-                assertCount(dump, componentPattern(direction, "i16", 2), 4,
-                        name + " " + direction + " 2-byte components");
-                assertCount(dump, componentPattern(direction, "i8", 1), 8,
-                        name + " " + direction + " 1-byte components");
-                break;
-            default:
-                throw new AssertionError("unknown unaligned type " + name);
-        }
-
-        assertNoWrongComponentAlignment(dump, name + " " + direction);
-        assertNoInboundsGep(dump, name + " " + direction);
+        check.checkPatternAnywhere(operation + " " + type +
+                (access.load() ? ", ptr" : " .*ptr") +
+                " addrspace\\(1\\) %unsafe_addr, align 1");
+        check.checkNotPattern("unsafe_unaligned_");
+        assertNoInboundsGep(dumpText(dumpDir, access.method()),
+                name + " " + operation);
         check.checkNotPattern(NATIVE_UNSAFE_CALL);
-    }
-
-    private static String componentPattern(String direction, String type,
-                                           int align) {
-        return direction + " atomic " + type + "[ ,].*ptr addrspace\\(1\\) " +
-                "%(unsafe_addr|unsafe_unaligned_component_addr[0-9]*).*align " + align;
-    }
-
-    private static void assertCount(String text, String regex, int expected,
-                                    String what) {
-        Matcher matcher = Pattern.compile(regex).matcher(text);
-        int count = 0;
-        while (matcher.find()) {
-            count++;
-        }
-        Asserts.assertEquals(count, expected, what);
-    }
-
-    private static void assertNoWrongComponentAlignment(String dump, String what) {
-        assertNotPattern(dump,
-                "(load|store) atomic i8[ ,].*%(unsafe_addr|unsafe_unaligned_component_addr[0-9]*).*align (2|4|8)",
-                what + " has an over-aligned byte component");
-        assertNotPattern(dump,
-                "(load|store) atomic i16[ ,].*%(unsafe_addr|unsafe_unaligned_component_addr[0-9]*).*align (1|4|8)",
-                what + " has a misaligned 2-byte component");
-        assertNotPattern(dump,
-                "(load|store) atomic i32[ ,].*%(unsafe_addr|unsafe_unaligned_component_addr[0-9]*).*align (1|2|8)",
-                what + " has a misaligned 4-byte component");
-        assertNotPattern(dump,
-                "(load|store) atomic i64[ ,].*%(unsafe_addr|unsafe_unaligned_component_addr[0-9]*).*align (1|2|4)",
-                what + " has a misaligned 8-byte component");
     }
 
     private static void assertNoInboundsGep(String dump, String what) {
