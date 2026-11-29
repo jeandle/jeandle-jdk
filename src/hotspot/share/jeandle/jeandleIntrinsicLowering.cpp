@@ -22,6 +22,7 @@
 #include "jeandle/__llvmHeadersBegin__.hpp"
 #include "llvm/ADT/FloatingPointMode.h"
 #include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/GCStrategy.h"
@@ -31,6 +32,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/ModRef.h"
 
 #include "jeandle/jeandleAbstractInterpreter.hpp"
@@ -308,6 +310,92 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     // Unsafe.allocateInstance
     case vmIntrinsics::_allocateInstance:
 
+    // Unsafe plain, volatile, ordered, and unaligned memory access
+    case vmIntrinsics::_getReference:
+    case vmIntrinsics::_getBoolean:
+    case vmIntrinsics::_getByte:
+    case vmIntrinsics::_getShort:
+    case vmIntrinsics::_getChar:
+    case vmIntrinsics::_getInt:
+    case vmIntrinsics::_getLong:
+    case vmIntrinsics::_getFloat:
+    case vmIntrinsics::_getDouble:
+    case vmIntrinsics::_putReference:
+    case vmIntrinsics::_putBoolean:
+    case vmIntrinsics::_putByte:
+    case vmIntrinsics::_putShort:
+    case vmIntrinsics::_putChar:
+    case vmIntrinsics::_putInt:
+    case vmIntrinsics::_putLong:
+    case vmIntrinsics::_putFloat:
+    case vmIntrinsics::_putDouble:
+
+    case vmIntrinsics::_getShortUnaligned:
+    case vmIntrinsics::_getCharUnaligned:
+    case vmIntrinsics::_getIntUnaligned:
+    case vmIntrinsics::_getLongUnaligned:
+    case vmIntrinsics::_putShortUnaligned:
+    case vmIntrinsics::_putCharUnaligned:
+    case vmIntrinsics::_putIntUnaligned:
+    case vmIntrinsics::_putLongUnaligned:
+
+    case vmIntrinsics::_getReferenceVolatile:
+    case vmIntrinsics::_getBooleanVolatile:
+    case vmIntrinsics::_getByteVolatile:
+    case vmIntrinsics::_getShortVolatile:
+    case vmIntrinsics::_getCharVolatile:
+    case vmIntrinsics::_getIntVolatile:
+    case vmIntrinsics::_getLongVolatile:
+    case vmIntrinsics::_getFloatVolatile:
+    case vmIntrinsics::_getDoubleVolatile:
+    case vmIntrinsics::_putReferenceVolatile:
+    case vmIntrinsics::_putBooleanVolatile:
+    case vmIntrinsics::_putByteVolatile:
+    case vmIntrinsics::_putShortVolatile:
+    case vmIntrinsics::_putCharVolatile:
+    case vmIntrinsics::_putIntVolatile:
+    case vmIntrinsics::_putLongVolatile:
+    case vmIntrinsics::_putFloatVolatile:
+    case vmIntrinsics::_putDoubleVolatile:
+
+    case vmIntrinsics::_getReferenceAcquire:
+    case vmIntrinsics::_getBooleanAcquire:
+    case vmIntrinsics::_getByteAcquire:
+    case vmIntrinsics::_getShortAcquire:
+    case vmIntrinsics::_getCharAcquire:
+    case vmIntrinsics::_getIntAcquire:
+    case vmIntrinsics::_getLongAcquire:
+    case vmIntrinsics::_getFloatAcquire:
+    case vmIntrinsics::_getDoubleAcquire:
+    case vmIntrinsics::_putReferenceRelease:
+    case vmIntrinsics::_putBooleanRelease:
+    case vmIntrinsics::_putByteRelease:
+    case vmIntrinsics::_putShortRelease:
+    case vmIntrinsics::_putCharRelease:
+    case vmIntrinsics::_putIntRelease:
+    case vmIntrinsics::_putLongRelease:
+    case vmIntrinsics::_putFloatRelease:
+    case vmIntrinsics::_putDoubleRelease:
+
+    case vmIntrinsics::_getReferenceOpaque:
+    case vmIntrinsics::_getBooleanOpaque:
+    case vmIntrinsics::_getByteOpaque:
+    case vmIntrinsics::_getShortOpaque:
+    case vmIntrinsics::_getCharOpaque:
+    case vmIntrinsics::_getIntOpaque:
+    case vmIntrinsics::_getLongOpaque:
+    case vmIntrinsics::_getFloatOpaque:
+    case vmIntrinsics::_getDoubleOpaque:
+    case vmIntrinsics::_putReferenceOpaque:
+    case vmIntrinsics::_putBooleanOpaque:
+    case vmIntrinsics::_putByteOpaque:
+    case vmIntrinsics::_putShortOpaque:
+    case vmIntrinsics::_putCharOpaque:
+    case vmIntrinsics::_putIntOpaque:
+    case vmIntrinsics::_putLongOpaque:
+    case vmIntrinsics::_putFloatOpaque:
+    case vmIntrinsics::_putDoubleOpaque:
+
     // Object monitor notifications.
     case vmIntrinsics::_notify:
     case vmIntrinsics::_notifyAll:
@@ -466,6 +554,264 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     // StringUTF16 trusted single-code-unit access
     case vmIntrinsics::_getCharStringU:
     case vmIntrinsics::_putCharStringU:
+      return true;
+
+    default:
+      return false;
+  }
+}
+
+bool JeandleIntrinsicLowering::classify_unsafe_memory_access(
+    vmIntrinsics::ID id, UnsafeAccessDesc& desc) {
+  switch (id) {
+    case vmIntrinsics::_getReference:
+      desc = {T_OBJECT, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getBoolean:
+      desc = {T_BOOLEAN, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getByte:
+      desc = {T_BYTE, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getShort:
+      desc = {T_SHORT, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getChar:
+      desc = {T_CHAR, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getInt:
+      desc = {T_INT, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getLong:
+      desc = {T_LONG, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getFloat:
+      desc = {T_FLOAT, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getDouble:
+      desc = {T_DOUBLE, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+
+    case vmIntrinsics::_putReference:
+      desc = {T_OBJECT, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putBoolean:
+      desc = {T_BOOLEAN, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putByte:
+      desc = {T_BYTE, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putShort:
+      desc = {T_SHORT, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putChar:
+      desc = {T_CHAR, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putInt:
+      desc = {T_INT, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putLong:
+      desc = {T_LONG, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putFloat:
+      desc = {T_FLOAT, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putDouble:
+      desc = {T_DOUBLE, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+
+    case vmIntrinsics::_getShortUnaligned:
+      desc = {T_SHORT, false, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_getCharUnaligned:
+      desc = {T_CHAR, false, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_getIntUnaligned:
+      desc = {T_INT, false, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_getLongUnaligned:
+      desc = {T_LONG, false, UnsafeAccessKind::Relaxed, true};
+      return true;
+
+    case vmIntrinsics::_putShortUnaligned:
+      desc = {T_SHORT, true, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_putCharUnaligned:
+      desc = {T_CHAR, true, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_putIntUnaligned:
+      desc = {T_INT, true, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_putLongUnaligned:
+      desc = {T_LONG, true, UnsafeAccessKind::Relaxed, true};
+      return true;
+
+    case vmIntrinsics::_getReferenceVolatile:
+      desc = {T_OBJECT, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getBooleanVolatile:
+      desc = {T_BOOLEAN, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getByteVolatile:
+      desc = {T_BYTE, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getShortVolatile:
+      desc = {T_SHORT, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getCharVolatile:
+      desc = {T_CHAR, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getIntVolatile:
+      desc = {T_INT, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getLongVolatile:
+      desc = {T_LONG, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getFloatVolatile:
+      desc = {T_FLOAT, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getDoubleVolatile:
+      desc = {T_DOUBLE, false, UnsafeAccessKind::Volatile, false};
+      return true;
+
+    case vmIntrinsics::_putReferenceVolatile:
+      desc = {T_OBJECT, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putBooleanVolatile:
+      desc = {T_BOOLEAN, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putByteVolatile:
+      desc = {T_BYTE, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putShortVolatile:
+      desc = {T_SHORT, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putCharVolatile:
+      desc = {T_CHAR, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putIntVolatile:
+      desc = {T_INT, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putLongVolatile:
+      desc = {T_LONG, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putFloatVolatile:
+      desc = {T_FLOAT, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putDoubleVolatile:
+      desc = {T_DOUBLE, true, UnsafeAccessKind::Volatile, false};
+      return true;
+
+    case vmIntrinsics::_getReferenceAcquire:
+      desc = {T_OBJECT, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getBooleanAcquire:
+      desc = {T_BOOLEAN, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getByteAcquire:
+      desc = {T_BYTE, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getShortAcquire:
+      desc = {T_SHORT, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getCharAcquire:
+      desc = {T_CHAR, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getIntAcquire:
+      desc = {T_INT, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getLongAcquire:
+      desc = {T_LONG, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getFloatAcquire:
+      desc = {T_FLOAT, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getDoubleAcquire:
+      desc = {T_DOUBLE, false, UnsafeAccessKind::Acquire, false};
+      return true;
+
+    case vmIntrinsics::_putReferenceRelease:
+      desc = {T_OBJECT, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putBooleanRelease:
+      desc = {T_BOOLEAN, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putByteRelease:
+      desc = {T_BYTE, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putShortRelease:
+      desc = {T_SHORT, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putCharRelease:
+      desc = {T_CHAR, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putIntRelease:
+      desc = {T_INT, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putLongRelease:
+      desc = {T_LONG, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putFloatRelease:
+      desc = {T_FLOAT, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putDoubleRelease:
+      desc = {T_DOUBLE, true, UnsafeAccessKind::Release, false};
+      return true;
+
+    case vmIntrinsics::_getReferenceOpaque:
+      desc = {T_OBJECT, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getBooleanOpaque:
+      desc = {T_BOOLEAN, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getByteOpaque:
+      desc = {T_BYTE, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getShortOpaque:
+      desc = {T_SHORT, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getCharOpaque:
+      desc = {T_CHAR, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getIntOpaque:
+      desc = {T_INT, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getLongOpaque:
+      desc = {T_LONG, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getFloatOpaque:
+      desc = {T_FLOAT, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getDoubleOpaque:
+      desc = {T_DOUBLE, false, UnsafeAccessKind::Opaque, false};
+      return true;
+
+    case vmIntrinsics::_putReferenceOpaque:
+      desc = {T_OBJECT, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putBooleanOpaque:
+      desc = {T_BOOLEAN, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putByteOpaque:
+      desc = {T_BYTE, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putShortOpaque:
+      desc = {T_SHORT, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putCharOpaque:
+      desc = {T_CHAR, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putIntOpaque:
+      desc = {T_INT, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putLongOpaque:
+      desc = {T_LONG, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putFloatOpaque:
+      desc = {T_FLOAT, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putDoubleOpaque:
+      desc = {T_DOUBLE, true, UnsafeAccessKind::Opaque, false};
       return true;
 
     default:
@@ -721,6 +1067,91 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     case vmIntrinsics::_allocateInstance:
       return lower_unsafe_allocate_instance();
 
+    // Unsafe plain, volatile, ordered, and unaligned memory access
+    case vmIntrinsics::_getReference:
+    case vmIntrinsics::_getBoolean:
+    case vmIntrinsics::_getByte:
+    case vmIntrinsics::_getShort:
+    case vmIntrinsics::_getChar:
+    case vmIntrinsics::_getInt:
+    case vmIntrinsics::_getLong:
+    case vmIntrinsics::_getFloat:
+    case vmIntrinsics::_getDouble:
+    case vmIntrinsics::_putReference:
+    case vmIntrinsics::_putBoolean:
+    case vmIntrinsics::_putByte:
+    case vmIntrinsics::_putShort:
+    case vmIntrinsics::_putChar:
+    case vmIntrinsics::_putInt:
+    case vmIntrinsics::_putLong:
+    case vmIntrinsics::_putFloat:
+    case vmIntrinsics::_putDouble:
+
+    case vmIntrinsics::_getShortUnaligned:
+    case vmIntrinsics::_getCharUnaligned:
+    case vmIntrinsics::_getIntUnaligned:
+    case vmIntrinsics::_getLongUnaligned:
+    case vmIntrinsics::_putShortUnaligned:
+    case vmIntrinsics::_putCharUnaligned:
+    case vmIntrinsics::_putIntUnaligned:
+    case vmIntrinsics::_putLongUnaligned:
+
+    case vmIntrinsics::_getReferenceVolatile:
+    case vmIntrinsics::_getBooleanVolatile:
+    case vmIntrinsics::_getByteVolatile:
+    case vmIntrinsics::_getShortVolatile:
+    case vmIntrinsics::_getCharVolatile:
+    case vmIntrinsics::_getIntVolatile:
+    case vmIntrinsics::_getLongVolatile:
+    case vmIntrinsics::_getFloatVolatile:
+    case vmIntrinsics::_getDoubleVolatile:
+    case vmIntrinsics::_putReferenceVolatile:
+    case vmIntrinsics::_putBooleanVolatile:
+    case vmIntrinsics::_putByteVolatile:
+    case vmIntrinsics::_putShortVolatile:
+    case vmIntrinsics::_putCharVolatile:
+    case vmIntrinsics::_putIntVolatile:
+    case vmIntrinsics::_putLongVolatile:
+    case vmIntrinsics::_putFloatVolatile:
+    case vmIntrinsics::_putDoubleVolatile:
+    case vmIntrinsics::_getReferenceAcquire:
+    case vmIntrinsics::_getBooleanAcquire:
+    case vmIntrinsics::_getByteAcquire:
+    case vmIntrinsics::_getShortAcquire:
+    case vmIntrinsics::_getCharAcquire:
+    case vmIntrinsics::_getIntAcquire:
+    case vmIntrinsics::_getLongAcquire:
+    case vmIntrinsics::_getFloatAcquire:
+    case vmIntrinsics::_getDoubleAcquire:
+    case vmIntrinsics::_putReferenceRelease:
+    case vmIntrinsics::_putBooleanRelease:
+    case vmIntrinsics::_putByteRelease:
+    case vmIntrinsics::_putShortRelease:
+    case vmIntrinsics::_putCharRelease:
+    case vmIntrinsics::_putIntRelease:
+    case vmIntrinsics::_putLongRelease:
+    case vmIntrinsics::_putFloatRelease:
+    case vmIntrinsics::_putDoubleRelease:
+    case vmIntrinsics::_getReferenceOpaque:
+    case vmIntrinsics::_getBooleanOpaque:
+    case vmIntrinsics::_getByteOpaque:
+    case vmIntrinsics::_getShortOpaque:
+    case vmIntrinsics::_getCharOpaque:
+    case vmIntrinsics::_getIntOpaque:
+    case vmIntrinsics::_getLongOpaque:
+    case vmIntrinsics::_getFloatOpaque:
+    case vmIntrinsics::_getDoubleOpaque:
+    case vmIntrinsics::_putReferenceOpaque:
+    case vmIntrinsics::_putBooleanOpaque:
+    case vmIntrinsics::_putByteOpaque:
+    case vmIntrinsics::_putShortOpaque:
+    case vmIntrinsics::_putCharOpaque:
+    case vmIntrinsics::_putIntOpaque:
+    case vmIntrinsics::_putLongOpaque:
+    case vmIntrinsics::_putFloatOpaque:
+    case vmIntrinsics::_putDoubleOpaque:
+      return lower_unsafe_memory_access(id);
+
     case vmIntrinsics::_notify:
     case vmIntrinsics::_notifyAll:
       return lower_object_notify(id);
@@ -911,6 +1342,820 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     default:
       return false;
   }
+}
+
+// =============================================================================
+// Unsafe memory access
+// =============================================================================
+
+static bool base_is_null_or_unknown(llvm::Value* base) {
+  return llvm::isa<llvm::ConstantPointerNull>(base) ||
+         llvm::isa<llvm::UndefValue>(base);
+}
+
+static bool base_is_statically_nullable(
+    const llvm::Value* base, const llvm::DataLayout& data_layout) {
+  // PoisonValue is a subclass of UndefValue, so this also rejects poison.
+  if (llvm::isa<llvm::ConstantPointerNull>(base) ||
+      llvm::isa<llvm::UndefValue>(base)) {
+    return true;
+  }
+
+  llvm::SimplifyQuery query(data_layout);
+  return !llvm::isKnownNonZero(base, query);
+}
+
+static llvm::AtomicOrdering llvm_ordering_for(UnsafeAccessKind kind) {
+  switch (kind) {
+    case UnsafeAccessKind::Relaxed:
+      return llvm::AtomicOrdering::Unordered;
+    case UnsafeAccessKind::Opaque:
+      return llvm::AtomicOrdering::Monotonic;
+    case UnsafeAccessKind::Acquire:
+      return llvm::AtomicOrdering::Acquire;
+    case UnsafeAccessKind::Release:
+      return llvm::AtomicOrdering::Release;
+    case UnsafeAccessKind::Volatile:
+      return llvm::AtomicOrdering::SequentiallyConsistent;
+  }
+  return llvm::AtomicOrdering::Unordered;
+}
+
+static llvm::Type* unsafe_unaligned_combine_type(
+    BasicType type, llvm::LLVMContext& context) {
+  switch (type) {
+    case T_SHORT:
+    case T_CHAR:
+      return llvm::Type::getInt16Ty(context);
+    case T_FLOAT:
+    case T_INT:
+      return llvm::Type::getInt32Ty(context);
+    case T_DOUBLE:
+    case T_LONG:
+      return llvm::Type::getInt64Ty(context);
+    default:
+      ShouldNotReachHere();
+      return nullptr;
+  }
+}
+
+static uint64_t unsafe_natural_alignment(BasicType type) {
+  switch (type) {
+    case T_BOOLEAN:
+    case T_BYTE:
+      return 1;
+    case T_SHORT:
+    case T_CHAR:
+      return 2;
+    case T_INT:
+    case T_FLOAT:
+      return 4;
+    case T_LONG:
+    case T_DOUBLE:
+      return 8;
+    default:
+      ShouldNotReachHere();
+      return 1;
+  }
+}
+
+static unsigned int unsafe_known_trailing_zero_bits(
+    llvm::Value* value, const llvm::DataLayout& data_layout) {
+  if (!llvm::isa<llvm::IntegerType>(value->getType())) {
+    return 0;
+  }
+
+  const llvm::KnownBits known = llvm::computeKnownBits(value, data_layout);
+  return known.Zero.countTrailingOnes();
+}
+
+static uint64_t unsafe_proven_alignment(
+    llvm::Value* base, llvm::Value* offset, BasicType type,
+    const llvm::DataLayout& data_layout) {
+  const uint64_t required = unsafe_natural_alignment(type);
+  // Natural Unsafe accesses need at most 8-byte alignment; cap the shift to
+  // avoid undefined behavior for a known-zero i64.
+  const unsigned int trailing_zeros =
+      MIN2(unsafe_known_trailing_zero_bits(offset, data_layout), 6U);
+  const uint64_t offset_alignment =
+      uint64_t(1) << trailing_zeros;
+
+  // A null primitive base denotes a native address, so its alignment is the
+  // alignment of the offset. A mixed base must also support the native case;
+  // Java object alignment cannot improve that address.
+  if (base_is_null_or_unknown(base)) {
+    return MIN2(required, offset_alignment);
+  }
+  return MIN2(required,
+              MIN2((uint64_t) MinObjAlignmentInBytes, offset_alignment));
+}
+
+static uint64_t unsafe_component_shift(unsigned int component_index,
+                                       unsigned int component_count,
+                                       unsigned int component_size) {
+#ifdef VM_LITTLE_ENDIAN
+  return (uint64_t) component_index * component_size * 8;
+#else
+  return (uint64_t) (component_count - 1 - component_index) *
+         component_size * 8;
+#endif
+}
+
+static llvm::Value* offset_is_aligned(llvm::IRBuilder<>& builder,
+                                      llvm::Value* offset,
+                                      uint64_t mask,
+                                      const char* remainder_name,
+                                      const char* predicate_name) {
+  llvm::Value* remainder = builder.CreateAnd(
+      offset, builder.getInt64(mask), remainder_name);
+  return builder.CreateICmpEQ(
+      remainder, builder.getInt64(0), predicate_name);
+}
+
+static llvm::Value* load_unaligned_components(
+    llvm::IRBuilder<>& builder, llvm::Value* address,
+    llvm::Type* component_type, unsigned int component_count,
+    llvm::Type* combine_type, llvm::AtomicOrdering ordering,
+    llvm::LLVMContext& context) {
+  const unsigned int component_size =
+      component_type->getIntegerBitWidth() / 8;
+
+  if (component_count == 1 && component_type == combine_type) {
+    llvm::LoadInst* load = builder.CreateLoad(
+        component_type, address, "unsafe_unaligned_component_load");
+    load->setAtomic(ordering);
+    load->setAlignment(llvm::Align(component_size));
+    return load;
+  }
+
+  llvm::Type* byte_type = llvm::Type::getInt8Ty(context);
+  llvm::Value* result = llvm::ConstantInt::get(combine_type, 0);
+  for (unsigned int i = 0; i < component_count; i++) {
+    llvm::Value* component_address = builder.CreateGEP(
+        byte_type, address, builder.getInt64(i * component_size),
+        "unsafe_unaligned_component_addr");
+    llvm::LoadInst* load = builder.CreateLoad(
+        component_type, component_address, "unsafe_unaligned_component_load");
+    load->setAtomic(ordering);
+    load->setAlignment(llvm::Align(component_size));
+
+    llvm::Value* component_value = load;
+    if (component_type != combine_type) {
+      component_value = builder.CreateZExt(
+          load, combine_type, "unsafe_unaligned_component_value");
+    }
+    llvm::Value* shifted_value = builder.CreateShl(
+        component_value,
+        llvm::ConstantInt::get(
+            combine_type,
+            unsafe_component_shift(i, component_count, component_size)),
+        "unsafe_unaligned_component_shift");
+    result = builder.CreateOr(
+        result, shifted_value, "unsafe_unaligned_component_result");
+  }
+  return result;
+}
+
+static void store_unaligned_components(
+    llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* value,
+    llvm::Type* component_type, unsigned int component_count,
+    llvm::AtomicOrdering ordering, llvm::LLVMContext& context) {
+  const unsigned int component_size =
+      component_type->getIntegerBitWidth() / 8;
+
+  if (component_count == 1 && value->getType() == component_type) {
+    llvm::StoreInst* store = builder.CreateStore(value, address);
+    store->setAtomic(ordering);
+    store->setAlignment(llvm::Align(component_size));
+    return;
+  }
+
+  llvm::Type* byte_type = llvm::Type::getInt8Ty(context);
+  for (unsigned int i = 0; i < component_count; i++) {
+    llvm::Value* shifted_value = builder.CreateLShr(
+        value,
+        llvm::ConstantInt::get(
+            value->getType(),
+            unsafe_component_shift(i, component_count, component_size)),
+        "unsafe_unaligned_component_shift");
+    llvm::Value* component_value = builder.CreateTrunc(
+        shifted_value, component_type, "unsafe_unaligned_component_value");
+    llvm::Value* component_address = builder.CreateGEP(
+        byte_type, address, builder.getInt64(i * component_size),
+        "unsafe_unaligned_component_addr");
+    llvm::StoreInst* store = builder.CreateStore(
+        component_value, component_address);
+    store->setAtomic(ordering);
+    store->setAlignment(llvm::Align(component_size));
+  }
+}
+
+static llvm::Value* load_unaligned_from_address(
+    llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
+    BasicType type, llvm::AtomicOrdering ordering,
+    llvm::LLVMContext& context) {
+  llvm::Function* function = builder.GetInsertBlock()->getParent();
+  llvm::BasicBlock* entry = builder.GetInsertBlock();
+  llvm::Type* combine_type = unsafe_unaligned_combine_type(type, context);
+  llvm::Type* i16 = llvm::Type::getInt16Ty(context);
+  llvm::Type* i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type* i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type* i8 = llvm::Type::getInt8Ty(context);
+
+  llvm::Value* result = nullptr;
+  if (type == T_SHORT || type == T_CHAR) {
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_short_offset_even",
+        "unsafe_unaligned_short_even");
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_merge", function);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(even_bb);
+    llvm::Value* even_result = load_unaligned_components(
+        builder, address, i16, 1, combine_type, ordering, context);
+    llvm::BasicBlock* even_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    llvm::Value* odd_result = load_unaligned_components(
+        builder, address, i8, 2, combine_type, ordering, context);
+    llvm::BasicBlock* odd_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+    llvm::PHINode* phi = builder.CreatePHI(
+        combine_type, 2, "unsafe_unaligned_short_value");
+    phi->addIncoming(even_result, even_end);
+    phi->addIncoming(odd_result, odd_end);
+    result = phi;
+  } else if (type == T_INT || type == T_FLOAT) {
+    llvm::Value* aligned4 = offset_is_aligned(
+        builder, offset, 3, "unsafe_unaligned_int_offset_aligned4",
+        "unsafe_unaligned_int_aligned4");
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_int_offset_even",
+        "unsafe_unaligned_int_even");
+    llvm::BasicBlock* aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_aligned4", function);
+    llvm::BasicBlock* check_even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_check_even", function);
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_merge", function);
+    builder.CreateCondBr(aligned4, aligned4_bb, check_even_bb);
+    builder.SetInsertPoint(check_even_bb);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(aligned4_bb);
+    llvm::Value* aligned4_result = load_unaligned_components(
+        builder, address, i32, 1, combine_type, ordering, context);
+    llvm::BasicBlock* aligned4_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(even_bb);
+    llvm::Value* even_result = load_unaligned_components(
+        builder, address, i16, 2, combine_type, ordering, context);
+    llvm::BasicBlock* even_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    llvm::Value* odd_result = load_unaligned_components(
+        builder, address, i8, 4, combine_type, ordering, context);
+    llvm::BasicBlock* odd_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+    llvm::PHINode* phi = builder.CreatePHI(
+        combine_type, 3, "unsafe_unaligned_int_value");
+    phi->addIncoming(aligned4_result, aligned4_end);
+    phi->addIncoming(even_result, even_end);
+    phi->addIncoming(odd_result, odd_end);
+    result = phi;
+  } else if (type == T_LONG || type == T_DOUBLE) {
+    llvm::Value* aligned8 = offset_is_aligned(
+        builder, offset, 7, "unsafe_unaligned_long_offset_aligned8",
+        "unsafe_unaligned_long_aligned8");
+    llvm::Value* aligned4 = offset_is_aligned(
+        builder, offset, 3, "unsafe_unaligned_long_offset_aligned4",
+        "unsafe_unaligned_long_aligned4");
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_long_offset_even",
+        "unsafe_unaligned_long_even");
+    llvm::BasicBlock* aligned8_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_aligned8", function);
+    llvm::BasicBlock* check_aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_check_aligned4", function);
+    llvm::BasicBlock* aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_aligned4", function);
+    llvm::BasicBlock* check_even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_check_even", function);
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_merge", function);
+    builder.CreateCondBr(aligned8, aligned8_bb, check_aligned4_bb);
+
+    builder.SetInsertPoint(aligned8_bb);
+    llvm::Value* aligned8_result = load_unaligned_components(
+        builder, address, i64, 1, combine_type, ordering, context);
+    llvm::BasicBlock* aligned8_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(check_aligned4_bb);
+    builder.CreateCondBr(aligned4, aligned4_bb, check_even_bb);
+
+    builder.SetInsertPoint(aligned4_bb);
+    llvm::Value* aligned4_result = load_unaligned_components(
+        builder, address, i32, 2, combine_type, ordering, context);
+    llvm::BasicBlock* aligned4_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(check_even_bb);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(even_bb);
+    llvm::Value* even_result = load_unaligned_components(
+        builder, address, i16, 4, combine_type, ordering, context);
+    llvm::BasicBlock* even_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    llvm::Value* odd_result = load_unaligned_components(
+        builder, address, i8, 8, combine_type, ordering, context);
+    llvm::BasicBlock* odd_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+    llvm::PHINode* phi = builder.CreatePHI(
+        combine_type, 4, "unsafe_unaligned_long_value");
+    phi->addIncoming(aligned8_result, aligned8_end);
+    phi->addIncoming(aligned4_result, aligned4_end);
+    phi->addIncoming(even_result, even_end);
+    phi->addIncoming(odd_result, odd_end);
+    result = phi;
+  } else {
+    ShouldNotReachHere();
+    return nullptr;
+  }
+
+  switch (type) {
+    case T_SHORT:
+      return builder.CreateSExt(
+          result, JeandleType::java2llvm(type, context),
+          "unsafe_unaligned_get");
+    case T_CHAR:
+      return builder.CreateZExt(
+          result, JeandleType::java2llvm(type, context),
+          "unsafe_unaligned_get");
+    case T_INT:
+    case T_LONG:
+      return result;
+    case T_FLOAT:
+      return builder.CreateBitCast(result,
+                                   llvm::Type::getFloatTy(context),
+                                   "unsafe_unaligned_get");
+    case T_DOUBLE:
+      return builder.CreateBitCast(result,
+                                   llvm::Type::getDoubleTy(context),
+                                   "unsafe_unaligned_get");
+    default:
+      ShouldNotReachHere();
+      return nullptr;
+  }
+}
+
+static void store_unaligned_to_address(
+    llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
+    llvm::Value* value, BasicType type, llvm::AtomicOrdering ordering,
+    llvm::LLVMContext& context) {
+  llvm::Function* function = builder.GetInsertBlock()->getParent();
+  llvm::Type* combine_type = unsafe_unaligned_combine_type(type, context);
+  llvm::Type* i16 = llvm::Type::getInt16Ty(context);
+  llvm::Type* i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type* i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type* i8 = llvm::Type::getInt8Ty(context);
+
+  if (type == T_SHORT || type == T_CHAR) {
+    value = builder.CreateTrunc(value, combine_type, "unsafe_unaligned_value");
+  } else if (type == T_FLOAT || type == T_DOUBLE) {
+    value = builder.CreateBitCast(value, combine_type,
+                                  "unsafe_unaligned_value");
+  }
+
+  if (type == T_SHORT || type == T_CHAR) {
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_short_offset_even",
+        "unsafe_unaligned_short_even");
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_merge", function);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(even_bb);
+    store_unaligned_components(
+        builder, address, value, i16, 1, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    store_unaligned_components(
+        builder, address, value, i8, 2, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+  } else if (type == T_INT || type == T_FLOAT) {
+    llvm::Value* aligned4 = offset_is_aligned(
+        builder, offset, 3, "unsafe_unaligned_int_offset_aligned4",
+        "unsafe_unaligned_int_aligned4");
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_int_offset_even",
+        "unsafe_unaligned_int_even");
+    llvm::BasicBlock* aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_aligned4", function);
+    llvm::BasicBlock* check_even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_check_even", function);
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_merge", function);
+    builder.CreateCondBr(aligned4, aligned4_bb, check_even_bb);
+    builder.SetInsertPoint(check_even_bb);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(aligned4_bb);
+    store_unaligned_components(
+        builder, address, value, i32, 1, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(even_bb);
+    store_unaligned_components(
+        builder, address, value, i16, 2, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    store_unaligned_components(
+        builder, address, value, i8, 4, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+  } else if (type == T_LONG || type == T_DOUBLE) {
+    llvm::Value* aligned8 = offset_is_aligned(
+        builder, offset, 7, "unsafe_unaligned_long_offset_aligned8",
+        "unsafe_unaligned_long_aligned8");
+    llvm::Value* aligned4 = offset_is_aligned(
+        builder, offset, 3, "unsafe_unaligned_long_offset_aligned4",
+        "unsafe_unaligned_long_aligned4");
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_long_offset_even",
+        "unsafe_unaligned_long_even");
+    llvm::BasicBlock* aligned8_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_aligned8", function);
+    llvm::BasicBlock* check_aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_check_aligned4", function);
+    llvm::BasicBlock* aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_aligned4", function);
+    llvm::BasicBlock* check_even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_check_even", function);
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_merge", function);
+    builder.CreateCondBr(aligned8, aligned8_bb, check_aligned4_bb);
+
+    builder.SetInsertPoint(aligned8_bb);
+    store_unaligned_components(
+        builder, address, value, i64, 1, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(check_aligned4_bb);
+    builder.CreateCondBr(aligned4, aligned4_bb, check_even_bb);
+
+    builder.SetInsertPoint(aligned4_bb);
+    store_unaligned_components(
+        builder, address, value, i32, 2, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(check_even_bb);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(even_bb);
+    store_unaligned_components(
+        builder, address, value, i16, 4, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    store_unaligned_components(
+        builder, address, value, i8, 8, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+  } else {
+    ShouldNotReachHere();
+  }
+}
+
+static llvm::Value* load_unsafe_primitive_from_address(
+    llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
+    BasicType type, llvm::AtomicOrdering ordering, uint64_t alignment,
+    llvm::LLVMContext& context) {
+  if (alignment < unsafe_natural_alignment(type)) {
+    assert(ordering == llvm::AtomicOrdering::Unordered,
+           "unaligned Unsafe accesses stronger than plain use fallback");
+    return load_unaligned_from_address(
+        builder, address, offset, type, ordering, context);
+  }
+
+  llvm::Type* raw_type;
+  const char* name;
+  switch (type) {
+    case T_BOOLEAN:
+    case T_BYTE:
+      raw_type = llvm::Type::getInt8Ty(context);
+      name = type == T_BOOLEAN ? "unsafe_get_boolean_raw" : "unsafe_get";
+      break;
+    case T_SHORT:
+    case T_CHAR:
+      raw_type = llvm::Type::getInt16Ty(context);
+      name = "unsafe_get";
+      break;
+    default:
+      raw_type = JeandleType::java2llvm(type, context);
+      name = "unsafe_get";
+      break;
+  }
+
+  llvm::LoadInst* load = builder.CreateLoad(raw_type, address, name);
+  load->setAtomic(ordering);
+  load->setAlignment(llvm::Align(alignment));
+
+  switch (type) {
+    case T_BOOLEAN:
+      return builder.CreateZExt(
+          builder.CreateICmpNE(load, builder.getInt8(0),
+                               "unsafe_get_boolean_nonzero"),
+          JeandleType::java2llvm(type, context), "unsafe_get_boolean");
+    case T_BYTE:
+      return builder.CreateSExt(
+          load, JeandleType::java2llvm(type, context), "unsafe_get");
+    case T_CHAR:
+      return builder.CreateZExt(
+          load, JeandleType::java2llvm(type, context), "unsafe_get");
+    case T_SHORT:
+      return builder.CreateSExt(
+          load, JeandleType::java2llvm(type, context), "unsafe_get");
+    default:
+      return load;
+  }
+}
+
+static void store_unsafe_primitive_to_address(
+    llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
+    llvm::Value* value, BasicType type, llvm::AtomicOrdering ordering,
+    uint64_t alignment, llvm::LLVMContext& context) {
+  if (alignment < unsafe_natural_alignment(type)) {
+    assert(ordering == llvm::AtomicOrdering::Unordered,
+           "unaligned Unsafe accesses stronger than plain use fallback");
+    store_unaligned_to_address(
+        builder, address, offset, value, type, ordering, context);
+    return;
+  }
+
+  switch (type) {
+    case T_BOOLEAN: {
+      value = builder.CreateTrunc(
+          value, llvm::Type::getInt8Ty(context), "unsafe_put_boolean");
+      value = builder.CreateAnd(value, builder.getInt8(1),
+                                "unsafe_put_boolean_normalized");
+      break;
+    }
+    case T_BYTE: {
+      value = builder.CreateTrunc(
+          value, llvm::Type::getInt8Ty(context), "unsafe_put");
+      break;
+    }
+    case T_SHORT:
+    case T_CHAR: {
+      value = builder.CreateTrunc(
+          value, llvm::Type::getInt16Ty(context), "unsafe_put");
+      break;
+    }
+    default:
+      break;
+  }
+
+  llvm::StoreInst* store = builder.CreateStore(value, address);
+  store->setAtomic(ordering);
+  store->setAlignment(llvm::Align(alignment));
+}
+
+llvm::Value* JeandleIntrinsicLowering::compute_unsafe_address(
+    llvm::Value* base, llvm::Value* offset, const UnsafeAccessDesc& desc) {
+  if (desc.type == T_OBJECT &&
+      base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
+    return nullptr;
+  }
+
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Type* byte_type = llvm::Type::getInt8Ty(context);
+  llvm::Value* long_offset = builder.CreateIntCast(
+      offset, llvm::Type::getInt64Ty(context), /*isSigned=*/true);
+
+  if (base_is_null_or_unknown(base)) {
+    return builder.CreateIntToPtr(
+        long_offset, llvm::PointerType::get(context, 0), "unsafe_raw_addr");
+  }
+
+  // A non-inbounds GEP keeps an invalid Unsafe offset recoverable as an
+  // implicit-exception/deoptimization site instead of introducing poison.
+  return builder.CreateGEP(byte_type, base, long_offset, "unsafe_addr");
+}
+
+void JeandleIntrinsicLowering::lower_unsafe_mixed_primitive_access(
+    llvm::Value* base, llvm::Value* offset, llvm::Value* value,
+    const UnsafeAccessDesc& desc, uint64_t alignment) {
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Function* function = builder.GetInsertBlock()->getParent();
+  llvm::Type* byte_type = llvm::Type::getInt8Ty(context);
+  llvm::Value* long_offset = builder.CreateIntCast(
+      offset, llvm::Type::getInt64Ty(context), /*isSigned=*/true);
+
+  llvm::PointerType* base_type =
+      llvm::cast<llvm::PointerType>(base->getType());
+  llvm::Value* null_base = llvm::ConstantPointerNull::get(base_type);
+  llvm::Value* is_null = builder.CreateICmpEQ(
+      base, null_base, "unsafe_base_null");
+
+  llvm::BasicBlock* native_bb = llvm::BasicBlock::Create(
+      context, "unsafe_native_base", function);
+  llvm::BasicBlock* heap_bb = llvm::BasicBlock::Create(
+      context, "unsafe_java_heap_base", function);
+  llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+      context, "unsafe_base_merge", function);
+  builder.CreateCondBr(is_null, native_bb, heap_bb);
+
+  const llvm::AtomicOrdering ordering = llvm_ordering_for(desc.kind);
+  llvm::Value* native_result = nullptr;
+  llvm::Value* heap_result = nullptr;
+
+  builder.SetInsertPoint(native_bb);
+  llvm::Value* native_address = builder.CreateIntToPtr(
+      long_offset, llvm::PointerType::get(context, 0), "unsafe_raw_addr");
+  if (desc.is_store) {
+    store_unsafe_primitive_to_address(
+        builder, native_address, offset, value, desc.type, ordering,
+        alignment, context);
+  } else {
+    native_result = load_unsafe_primitive_from_address(
+        builder, native_address, offset, desc.type, ordering, alignment,
+        context);
+  }
+  llvm::BasicBlock* native_end = builder.GetInsertBlock();
+  builder.CreateBr(merge_bb);
+
+  builder.SetInsertPoint(heap_bb);
+  llvm::Value* heap_address = builder.CreateGEP(
+      byte_type, base, long_offset, "unsafe_addr");
+  if (desc.is_store) {
+    store_unsafe_primitive_to_address(
+        builder, heap_address, offset, value, desc.type, ordering,
+        alignment, context);
+  } else {
+    heap_result = load_unsafe_primitive_from_address(
+        builder, heap_address, offset, desc.type, ordering, alignment,
+        context);
+  }
+  llvm::BasicBlock* heap_end = builder.GetInsertBlock();
+  builder.CreateBr(merge_bb);
+
+  builder.SetInsertPoint(merge_bb);
+  if (!desc.is_store) {
+    llvm::PHINode* result = builder.CreatePHI(
+        JeandleType::java2llvm(desc.type, context), 2, "unsafe_mixed_value");
+    result->addIncoming(native_result, native_end);
+    result->addIncoming(heap_result, heap_end);
+    _interp->_jvm->push(desc.type, result);
+  }
+
+  _interp->_block->set_tail_llvm_block(merge_bb);
+}
+
+bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
+    vmIntrinsics::ID id) {
+  UnsafeAccessDesc desc;
+  if (!classify_unsafe_memory_access(id, desc)) {
+    return false;
+  }
+
+  // Peek before popping so a reference access with a null base can return to
+  // the ordinary Java call without reconstructing the operand stack.
+  const size_t base_depth = desc.is_store ? 2 : 1;
+  llvm::Value* base = _interp->_jvm->peek_value(base_depth).value();
+  llvm::Value* offset = _interp->_jvm->peek_value(desc.is_store ? 1 : 0).value();
+
+  // Mark the compilation before deciding whether this call must fall back.
+  // Even the fallback invoke is an Unsafe access and must preserve the
+  // compilation's unsafe-memory semantics.
+  JeandleCompilation::current()->set_has_unsafe_access(true);
+
+  if (desc.type == T_OBJECT &&
+      base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
+    return false;
+  }
+
+  const bool is_primitive = desc.type != T_OBJECT;
+  const llvm::AtomicOrdering ordering = llvm_ordering_for(desc.kind);
+  const uint64_t alignment = is_primitive
+      ? unsafe_proven_alignment(base, offset, desc.type,
+                                _interp->_module.getDataLayout())
+      : 0;
+
+  // Offset decomposition is safe for plain accesses, but it does not preserve
+  // acquire/release/volatile/coherence semantics as one memory operation.
+  // Keep those accesses on the Java Unsafe implementation when LLVM alignment
+  // cannot be proven rather than emitting an over-aligned atomic access or
+  // depending on a target-specific libatomic fallback.
+  if (is_primitive && !desc.unaligned &&
+      ordering != llvm::AtomicOrdering::Unordered &&
+      alignment < unsafe_natural_alignment(desc.type)) {
+    return false;
+  }
+
+  llvm::Value* value = desc.is_store ? _interp->_jvm->pop(desc.type) : nullptr;
+  offset = _interp->_jvm->lpop();
+  base = _interp->_jvm->apop();
+  _interp->_jvm->apop(); // Unsafe receiver
+
+  if (is_primitive && !base_is_null_or_unknown(base) &&
+      base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
+    lower_unsafe_mixed_primitive_access(
+        base, offset, value, desc, alignment);
+    return true;
+  }
+
+  llvm::Value* address = compute_unsafe_address(base, offset, desc);
+  assert(address != nullptr, "reference null base was rejected before popping");
+
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Type* result_type = JeandleType::java2llvm(desc.type, context);
+
+  if (is_primitive) {
+    if (desc.is_store) {
+      store_unsafe_primitive_to_address(
+          builder, address, offset, value, desc.type, ordering, alignment,
+          context);
+    } else {
+      _interp->_jvm->push(desc.type, load_unsafe_primitive_from_address(
+          builder, address, offset, desc.type, ordering, alignment, context));
+    }
+    _interp->_block->set_tail_llvm_block(builder.GetInsertBlock());
+    return true;
+  }
+
+  if (desc.is_store) {
+    BasicType memory_type = desc.type;
+    if (UseCompressedOops) {
+      memory_type = T_NARROWOOP;
+      value = builder.CreateAddrSpaceCast(
+          value, JeandleType::java2llvm(memory_type, context));
+    }
+    _interp->store_to_address(address, value, memory_type, ordering);
+  } else {
+    BasicType memory_type = desc.type;
+    if (UseCompressedOops) {
+      memory_type = T_NARROWOOP;
+    }
+    llvm::Value* result = _interp->load_from_address(
+        address, memory_type, ordering);
+    if (llvm::Instruction* load = llvm::dyn_cast<llvm::Instruction>(result)) {
+      load->setName("unsafe_get_ref_raw");
+    }
+    if (memory_type == T_NARROWOOP) {
+      result = builder.CreateAddrSpaceCast(
+          result, result_type, "unsafe_get_ref");
+    }
+    _interp->_jvm->push(desc.type, result);
+  }
+
+  return true;
 }
 
 // =============================================================================
@@ -1161,7 +2406,8 @@ bool JeandleIntrinsicLowering::lower_digestBase_implCompress(vmIntrinsics::ID id
     llvm::Value* block_size_addr = _interp->compute_instance_field_address(
         receiver, block_size_field->offset_in_bytes());
     llvm::Value* block_size = _interp->load_from_address(block_size_addr,
-                                                         T_INT, false);
+                                                         T_INT,
+                                                         llvm::AtomicOrdering::Unordered);
     llvm::IRBuilder<>& builder = _interp->_ir_builder;
     block_size = builder.CreateZExtOrTrunc(
         block_size, native_word_type(*_interp->_context));
@@ -1263,7 +2509,8 @@ llvm::Value* JeandleIntrinsicLowering::load_instance_object_field(
   if (UseCompressedOops && is_reference_type(ref_type)) {
     ref_type = T_NARROWOOP;
   }
-  llvm::Value* value = _interp->load_from_address(field_addr, ref_type, false);
+  llvm::Value* value = _interp->load_from_address(
+      field_addr, ref_type, llvm::AtomicOrdering::Unordered);
   if (ref_type == T_NARROWOOP) {
     value = builder.CreateAddrSpaceCast(
         value, JeandleType::java2llvm(T_OBJECT, *_interp->_context), name);
@@ -1459,8 +2706,8 @@ bool JeandleIntrinsicLowering::lower_digestBase_implCompressMB() {
     } else {
       llvm::Value* block_size_addr = _interp->compute_instance_field_address(
           receiver, branch.block_size_field->offset_in_bytes());
-      llvm::Value* block_size =
-          _interp->load_from_address(block_size_addr, T_INT, false);
+      llvm::Value* block_size = _interp->load_from_address(
+          block_size_addr, T_INT, llvm::AtomicOrdering::Unordered);
       block_size = builder.CreateZExtOrTrunc(block_size, word_type);
       call = emit_crypto_stub(branch.spec->callee,
                            {src_start, state_base, block_size, stub_ofs, stub_limit});
@@ -3384,6 +4631,9 @@ bool JeandleIntrinsicLowering::lower_unsafe_allocate_instance() {
   llvm::CallBase* result = emit_callsite(
       new_instance_op, llvm::CallingConv::Hotspot_JIT,
       {klass, size_in_bytes, needs_slow_path}, allocation_attrs);
+  // A successful Java allocation is never null. Preserve that fact for
+  // consumers such as conservative Unsafe reference-base nullability checks.
+  result->addRetAttr(llvm::Attribute::NonNull);
 
   _interp->_jvm->apush(result);
   return true;

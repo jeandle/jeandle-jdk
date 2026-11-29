@@ -104,6 +104,25 @@ struct CallSiteAttributeMetadata {
 };
 
 // =============================================================================
+// Unsafe memory access facts shared by the plain, volatile, ordered, and
+// unaligned families.
+// =============================================================================
+enum class UnsafeAccessKind {
+  Relaxed,
+  Opaque,
+  Acquire,
+  Release,
+  Volatile
+};
+
+struct UnsafeAccessDesc {
+  BasicType type;
+  bool is_store;
+  UnsafeAccessKind kind;
+  bool unaligned;
+};
+
+// =============================================================================
 // JeandleRuntimeCalleeFn — function pointer type for runtime stub resolvers.
 // Each resolver materializes the stub/SharedRuntime FunctionCallee in the
 // given LLVM module.
@@ -137,6 +156,11 @@ class JeandleIntrinsicLowering : public StackObj {
   // Is this intrinsic ID one that Jeandle knows how to lower?
   static bool is_supported(vmIntrinsics::ID id);
 
+  // Populate desc for an Unsafe memory access intrinsic. Returns false for IDs
+  // that are not currently classified.
+  static bool classify_unsafe_memory_access(vmIntrinsics::ID id,
+                                            UnsafeAccessDesc& desc);
+
  private:
   JeandleAbstractInterpreter* _interp;
   const ciMethod* _target;
@@ -156,6 +180,25 @@ class JeandleIntrinsicLowering : public StackObj {
   // ========================================================================
   // Shared emit helpers
   // ========================================================================
+
+  // Lower one Unsafe memory access after classification. Returns false when
+  // the call must use the ordinary Java fallback.
+  bool lower_unsafe_memory_access(vmIntrinsics::ID id);
+
+  // Compute the address for an Unsafe base/offset pair. Object bases produce
+  // a Java-heap GEP; a null primitive base produces a native pointer.
+  llvm::Value* compute_unsafe_address(llvm::Value* base,
+                                      llvm::Value* offset,
+                                      const UnsafeAccessDesc& desc);
+
+  // Lower a primitive access whose base may be either null (native memory)
+  // or a non-null Java object. The runtime branch keeps each provenance in
+  // its own address space instead of collapsing both into a generic pointer.
+  void lower_unsafe_mixed_primitive_access(llvm::Value* base,
+                                           llvm::Value* offset,
+                                           llvm::Value* value,
+                                           const UnsafeAccessDesc& desc,
+                                           uint64_t alignment);
 
   bool lower_native_time_func(llvm::FunctionCallee callee);
 
