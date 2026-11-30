@@ -269,11 +269,27 @@ public class TestUnsafeMemoryAccessIR {
                 check.checkPatternAnywhere("trunc i32 .* to i16");
             }
         } else if (name.equals("Int")) {
+            if (access.load()) {
+                check.checkPatternAnywhere(
+                        "unsafe_unaligned_whole_load[0-9]* = load volatile i32[ ,].*%unsafe_addr.*align 1");
+                check.checkNotPattern("unsafe_unaligned_component_(addr|load)");
+                check.checkNotPattern("unsafe_unaligned_int_offset_");
+                check.checkNotPattern(NATIVE_UNSAFE_CALL);
+                return;
+            }
             check.checkPatternAnywhere(
                     "unsafe_unaligned_int_offset_aligned4 = and i64 .* 3");
             check.checkPatternAnywhere(
                     "unsafe_unaligned_int_offset_even = and i64 .* 1");
         } else if (name.equals("Long")) {
+            if (access.load()) {
+                check.checkPatternAnywhere(
+                        "unsafe_unaligned_whole_load[0-9]* = load volatile i64[ ,].*%unsafe_addr.*align 1");
+                check.checkNotPattern("unsafe_unaligned_component_(addr|load)");
+                check.checkNotPattern("unsafe_unaligned_long_offset_");
+                check.checkNotPattern(NATIVE_UNSAFE_CALL);
+                return;
+            }
             check.checkPatternAnywhere(
                     "unsafe_unaligned_long_offset_aligned8 = and i64 .* 7");
             check.checkPatternAnywhere(

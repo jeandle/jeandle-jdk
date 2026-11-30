@@ -1552,8 +1552,28 @@ static void store_unaligned_components(
 
 static llvm::Value* load_unaligned_from_address(
     llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
-    BasicType type, llvm::AtomicOrdering ordering,
+    BasicType type, llvm::AtomicOrdering ordering, bool is_unaligned,
     llvm::LLVMContext& context) {
+  // On 64-bit targets that support unaligned accesses, one scalar load also
+  // preserves the API's component atomicity. Hardware may split an unaligned
+  // access only at a power-of-two cache-line or page boundary. If the offset
+  // is aligned to the required component size, that boundary is aligned to the
+  // same component size, so no component straddles the split.
+#ifdef _LP64
+  if (is_unaligned && UseUnalignedAccesses &&
+      (type == T_INT || type == T_LONG)) {
+    llvm::Type* whole_type = unsafe_unaligned_combine_type(type, context);
+    llvm::LoadInst* load = builder.CreateLoad(
+        whole_type, address, "unsafe_unaligned_whole_load");
+    // LLVM must keep this as one target memory operation; without volatile it
+    // may narrow the load to the bits used by later instructions. This does
+    // not add Java volatile ordering.
+    load->setVolatile(true);
+    load->setAlignment(llvm::Align(1));
+    return load;
+  }
+#endif
+
   llvm::Function* function = builder.GetInsertBlock()->getParent();
   llvm::BasicBlock* entry = builder.GetInsertBlock();
   llvm::Type* combine_type = unsafe_unaligned_combine_type(type, context);
@@ -1873,12 +1893,13 @@ static void store_unaligned_to_address(
 static llvm::Value* load_unsafe_primitive_from_address(
     llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
     BasicType type, llvm::AtomicOrdering ordering, uint64_t alignment,
+    bool is_unaligned,
     llvm::LLVMContext& context) {
   if (alignment < unsafe_natural_alignment(type)) {
     assert(ordering == llvm::AtomicOrdering::Unordered,
            "unaligned Unsafe accesses stronger than plain use fallback");
     return load_unaligned_from_address(
-        builder, address, offset, type, ordering, context);
+        builder, address, offset, type, ordering, is_unaligned, context);
   }
 
   llvm::Type* raw_type;
@@ -2059,7 +2080,7 @@ void JeandleIntrinsicLowering::lower_unsafe_mixed_primitive_access(
   } else {
     native_result = load_unsafe_primitive_from_address(
         builder, native_address, offset, desc.type, ordering, alignment,
-        context);
+        desc.unaligned, context);
   }
   llvm::BasicBlock* native_end = builder.GetInsertBlock();
   builder.CreateBr(merge_bb);
@@ -2074,7 +2095,7 @@ void JeandleIntrinsicLowering::lower_unsafe_mixed_primitive_access(
   } else {
     heap_result = load_unsafe_primitive_from_address(
         builder, heap_address, offset, desc.type, ordering, alignment,
-        context);
+        desc.unaligned, context);
   }
   llvm::BasicBlock* heap_end = builder.GetInsertBlock();
   builder.CreateBr(merge_bb);
@@ -2202,7 +2223,8 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
           context);
     } else {
       _interp->_jvm->push(desc.type, load_unsafe_primitive_from_address(
-          builder, address, offset, desc.type, ordering, alignment, context));
+          builder, address, offset, desc.type, ordering, alignment,
+          desc.unaligned, context));
     }
     _interp->_block->set_tail_llvm_block(builder.GetInsertBlock());
     return true;

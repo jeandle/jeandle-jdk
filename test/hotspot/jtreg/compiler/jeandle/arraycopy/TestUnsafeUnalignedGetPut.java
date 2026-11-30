@@ -129,6 +129,8 @@ public class TestUnsafeUnalignedGetPut {
         roundTripAtAllOffsets();
         rawNullBaseRoundTrip();
         crossThreadEvenOffsetTearing();
+        crossThreadCacheLineComponentTearing(4);
+        crossThreadCacheLineComponentTearing(8);
         checkIR();
         System.out.println("TestUnsafeUnalignedGetPut PASSED");
     }
@@ -246,6 +248,82 @@ public class TestUnsafeUnalignedGetPut {
                 "cross-thread even-offset 16-bit component tearing");
     }
 
+    private static void crossThreadCacheLineComponentTearing(int size)
+            throws Exception {
+        long base = U.allocateMemory(256);
+        try {
+            // Start size/2 bytes before a 64-byte boundary. The component
+            // size required by the API is size/2, and the access crosses that
+            // boundary, so a legal whole-value load must still keep every
+            // size/2-byte component intact.
+            long address = base + Math.floorMod(-base - size / 2, 64L);
+            AtomicBoolean running = new AtomicBoolean(true);
+            AtomicLong violations = new AtomicLong();
+            AtomicLong reads = new AtomicLong();
+
+            Thread writer = new Thread(() -> {
+                long phase = 0;
+                while (running.get()) {
+                    if (size == 4) {
+                        U.putIntUnaligned(null, address,
+                                (phase & 1) == 0 ? 0 : -1);
+                    } else {
+                        U.putLongUnaligned(null, address,
+                                (phase & 1) == 0 ? 0L : -1L);
+                    }
+                    phase++;
+                }
+            }, "UnsafeUnalignedCacheLineWriter" + size);
+
+            Thread reader = new Thread(() -> {
+                long torn = 0;
+                long count = 0;
+                while (running.get()) {
+                    if (size == 4) {
+                        int value = U.getIntUnaligned(null, address);
+                        int low = value & 0xFFFF;
+                        int high = (value >>> 16) & 0xFFFF;
+                        if (!isAllZeroOrAllOne16(low) ||
+                                !isAllZeroOrAllOne16(high)) {
+                            torn++;
+                        }
+                    } else {
+                        long value = U.getLongUnaligned(null, address);
+                        int low = (int) value;
+                        int high = (int) (value >>> 32);
+                        if (low != 0 && low != -1) {
+                            torn++;
+                        }
+                        if (high != 0 && high != -1) {
+                            torn++;
+                        }
+                    }
+                    count++;
+                }
+                violations.set(torn);
+                reads.set(count);
+            }, "UnsafeUnalignedCacheLineReader" + size);
+
+            writer.start();
+            reader.start();
+            Thread.sleep(500);
+            running.set(false);
+            writer.join();
+            reader.join();
+
+            Asserts.assertTrue(reads.get() > 0,
+                    "cache-line reader made no reads for size " + size);
+            Asserts.assertEquals(violations.get(), 0L,
+                    "cache-line component tearing for size " + size);
+        } finally {
+            U.freeMemory(base);
+        }
+    }
+
+    private static boolean isAllZeroOrAllOne16(int value) {
+        return value == 0 || value == 0xFFFF;
+    }
+
     private static void checkIR() throws Exception {
         checkUnalignedAccess("Short", "sext", true);
         checkUnalignedAccess("Char", "zext", true);
@@ -277,7 +355,22 @@ public class TestUnsafeUnalignedGetPut {
                     name.toLowerCase() + " raw store address");
         }
 
-        assertOffsetDecomposition(loadDump, name, "load", heap ? 2 : 1);
+        if (name.equals("Int") || name.equals("Long")) {
+            String wholeType = name.equals("Int") ? "i32" : "i64";
+            assertFound(loadDump,
+                    "unsafe_unaligned_whole_load = load volatile " + wholeType +
+                    "[ ,].*%(unsafe_addr|unsafe_raw_addr).*align 1",
+                    name.toLowerCase() + " whole-value unaligned load");
+            Asserts.assertFalse(
+                    loadDump.contains("unsafe_unaligned_component_"),
+                    name.toLowerCase() + " load must not decompose");
+            Asserts.assertFalse(
+                    loadDump.contains("unsafe_unaligned_" +
+                                      name.toLowerCase() + "_offset_"),
+                    name.toLowerCase() + " load must not branch on alignment");
+        } else {
+            assertOffsetDecomposition(loadDump, name, "load", heap ? 2 : 1);
+        }
         assertOffsetDecomposition(storeDump, name, "store", heap ? 2 : 1);
 
         if (extension != null) {
