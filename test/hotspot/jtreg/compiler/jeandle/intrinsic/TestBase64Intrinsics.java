@@ -152,6 +152,7 @@ public class TestBase64Intrinsics {
                 ChecksumBase64TestSupport.executed(callers);
             }
             internalPadding(decoders, callers.get(1), compiled);
+            destinationBounds(decoders, callers.get(1), compiled);
             for (Base64.Decoder decoder : decoders) {
                 for (String invalid : new String[]{"A", "=AAA", "A===", "AA=A", "Zm9vYg=A"}) {
                     ChecksumBase64TestSupport.throwsType(IllegalArgumentException.class, () -> decoder.decode(invalid));
@@ -229,6 +230,78 @@ public class TestBase64Intrinsics {
                     }
                 }
             }
+        }
+
+        // The kernel may stop inside its final vector block on padding or on
+        // a MIME separator. The destination of decode(byte[]) is sized by
+        // allocated() and nothing may be written at or beyond that index,
+        // whether the call returns or rejects the input.
+        private static void destinationBounds(Base64.Decoder[] decoders, Method caller, boolean compiled) {
+            int[] lines = {30, 31, 32, 33, 34, 36, 62, 63, 64, 65, 66, 67, 92, 94, 95, 96,
+                    97, 98, 99, 127, 128, 129, 130, 131, 132};
+            for (int mode = 0; mode < decoders.length; mode++) {
+                Base64.Decoder decoder = decoders[mode];
+                for (int line : lines) {
+                    for (int padding : new int[]{0, 1, 2, 3}) {
+                        // A separator after the line, followed by 0, a few or
+                        // a full vector of characters.
+                        for (int follow : new int[]{0, 2, 16, 30, 46}) {
+                            byte[] input = ("A".repeat(line - padding) + "=".repeat(padding)
+                                    + (follow > 0 ? "\r\n" + "A".repeat(follow) : ""))
+                                    .getBytes(StandardCharsets.US_ASCII);
+                            int required = allocated(mode == 2, input);
+                            byte[] output = new byte[required + 64];
+                            Arrays.fill(output, (byte) 0x5a);
+                            if (compiled) {
+                                // A rejection may deoptimize the caller before the next case.
+                                WhiteBox wb = WhiteBox.getWhiteBox();
+                                if (!wb.isMethodCompiled(caller)) {
+                                    ChecksumBase64TestSupport.compile(List.of(caller));
+                                }
+                                Asserts.assertTrue(wb.isMethodCompiled(caller), "compiled bounds caller");
+                            }
+                            int line_ = line, padding_ = padding, follow_ = follow;
+                            try {
+                                int written = decoder.decode(input, output);
+                                Asserts.assertTrue(written <= required, "written " + written);
+                            } catch (IllegalArgumentException e) {
+                                // Padding and separators that do not form valid atoms are rejected.
+                            }
+                            for (int i = required; i < output.length; i++) {
+                                Asserts.assertEQ(output[i], (byte) 0x5a, "write past the destination: mode=" + mode
+                                        + " line=" + line_ + " padding=" + padding_ + " follow=" + follow_ + " index=" + i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // The size Base64.Decoder.decode(byte[]) allocates for an input of
+        // 'A', '=' and line separators (Base64.Decoder.decodedOutLength): MIME
+        // drops the separators and everything from the padding on, the other
+        // schemes count every character.
+        private static int allocated(boolean mime, byte[] input) {
+            int length = input.length;
+            int paddings = 0;
+            if (mime) {
+                int valid = 0;
+                for (byte b : input) {
+                    if (b == '=') {
+                        break;
+                    }
+                    if (b == 'A') {
+                        valid++;
+                    }
+                }
+                length = valid;
+            } else if (input[length - 1] == '=') {
+                paddings = input[length - 2] == '=' ? 2 : 1;
+            }
+            if (paddings == 0 && (length & 3) != 0) {
+                paddings = 4 - (length & 3);
+            }
+            return 3 * ((length + 3) / 4) - paddings;
         }
 
         private static void consume(byte[] bytes) {

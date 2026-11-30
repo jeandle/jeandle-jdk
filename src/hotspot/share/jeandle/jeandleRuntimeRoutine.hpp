@@ -1005,10 +1005,11 @@ class JeandleRuntimeRoutine : public AllStatic {
 
   ALL_JEANDLE_ASSEMBLY_ROUTINES(DEF_ASSEMBLY_ROUTINE_NAME);
 
-  // Base64 decode kernel owned by Jeandle. It has the ABI of
-  // StubRoutines::base64_decodeBlock and, for valid input, never stores more
-  // bytes than it reports. Only x86 registers it, and only where the shared
-  // stub would run its AVX2 loop; callers fall back to
+  // Base64 decode kernel owned by Jeandle. It has the ABI and the contract
+  // of StubRoutines::base64_decodeBlock and never stores outside the
+  // destination Java allocates for the result. x86 registers it whenever
+  // UseBASE64Intrinsics is on and the CPU has AVX2 (an AVX-512 VBMI decoder
+  // or an AVX2 loop); elsewhere callers fall back to
   // StubRoutines_base64_decodeBlock_callee.
   static llvm::FunctionCallee base64_decode_stub_callee(llvm::Module& target_module) {
     llvm::LLVMContext& context = target_module.getContext();
@@ -1080,6 +1081,11 @@ class JeandleRuntimeRoutine : public AllStatic {
   static void generate_##name();
 
   ALL_JEANDLE_ASSEMBLY_ROUTINES(DEF_GENERATE_ASSEMBLY_ROUTINE);
+
+  // Whether generate_base64_decode_stub() registers a Jeandle kernel that
+  // replaces the shared StubRoutines::base64_decodeBlock. When it returns
+  // false no entry is registered and Base64 lowering calls the shared stub.
+  static bool base64_decode_stub_selected();
 };
 
 #endif // SHARE_JEANDLE_RUNTIME_ROUTINE_HPP

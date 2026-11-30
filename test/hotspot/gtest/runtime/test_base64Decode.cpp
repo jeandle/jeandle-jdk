@@ -23,9 +23,10 @@
 #endif
 
 #ifdef JEANDLE
-// Jeandle's Base64 decode kernel is generated on the compiler thread once the
-// Jeandle compiler is initialized, and only where it replaces
-// StubRoutines::base64_decodeBlock. On CPUs with AVX-512 VBMI pass -XX:UseAVX=2:
+// Jeandle's Base64 decode kernels are generated on the compiler thread once the
+// Jeandle compiler is initialized, wherever they replace
+// StubRoutines::base64_decodeBlock: the AVX-512 VBMI kernel by default and,
+// with -XX:UseAVX=2, the AVX2 kernel:
 //   GTEST="VM_OPTIONS=-XX:UseAVX=2"
 // jeandleRuntimeRoutine.hpp pulls LLVM headers after precompiled.hpp, as
 // compileBroker.cpp does with jeandleCompiler.hpp.
@@ -52,10 +53,8 @@ TEST_VM(JeandleRuntimeRoutine, base64_decode_tail) {
   if (!jeandle_initialized()) {
     return;
   }
-  // The conditions under which generate_base64_decode_stub() registers the kernel.
-  if (!UseBASE64Intrinsics || !VM_Version::supports_avx2()
-      || (VM_Version::supports_avx512_vbmi() && VM_Version::supports_avx512bw())) {
-    tty->print_cr("The shared Base64 decode stub is selected on this CPU; skipped.");
+  if (!JeandleRuntimeRoutine::base64_decode_stub_selected()) {
+    tty->print_cr("No Jeandle Base64 decode kernel replaces the shared stub on this CPU; skipped.");
     return;
   }
   address entry = JeandleRuntimeRoutine::find_routine_entry("base64_decode_stub");
@@ -63,29 +62,77 @@ TEST_VM(JeandleRuntimeRoutine, base64_decode_tail) {
 
   typedef int (*decode_fn)(address, size_t, size_t, address, size_t, size_t, size_t);
   decode_fn decode = CAST_TO_FN_PTR(decode_fn, entry);
+  const bool vbmi = VM_Version::supports_avx512_vbmi() && VM_Version::supports_avx512bw()
+      && VM_Version::supports_bmi2();
+  unsigned char source[512];
+  unsigned char dest[320];
+
+  // Decodes source[sp, sl) into dest[sp, ...) and expects `expected` zero
+  // bytes there and nothing written elsewhere.
+  auto check = [&](size_t sp, size_t sl, size_t url, size_t mime,
+                  size_t expected, const char* what) {
+    memset(dest, 0x5a, sizeof(dest));
+    int written = decode(source, sp, sl, dest, sp, url, mime);
+    ASSERT_EQ((size_t)written, expected) << what << " written=" << written;
+    for (size_t i = 0; i < sizeof(dest); i++) {
+      bool decoded = i >= sp && i < sp + expected;
+      ASSERT_EQ(dest[i], decoded ? 0 : 0x5a) << what << " index=" << i;
+    }
+  };
+
   // Each complete AAAA atom represents three zero bytes.
   for (size_t length = 4; length <= 160; length += 4) {
     for (size_t padding = 0; padding <= 2; padding++) {
       for (size_t offset = 0; offset <= 3; offset++) {
         for (size_t url = 0; url <= 1; url++) {
-          unsigned char source[176];
-          unsigned char dest[160];
           memset(source, 'A', sizeof(source));
           memset(source + offset + length - padding, '=', padding);
-          memset(dest, 0x5a, sizeof(dest));
           size_t capacity = length / 4 * 3 - padding;
-          int written = decode(source, offset, offset + length, dest, offset, url, 0);
-          // The atom holding '=' is left to the Java decoder, every other
-          // atom is decoded, and valid input never has anything stored past
-          // the reported length.
-          size_t expected = padding == 0 ? capacity : capacity + padding - 3;
-          ASSERT_EQ((size_t)written, expected) << "length=" << length << " padding=" << padding
-                                               << " offset=" << offset << " url=" << url;
-          for (size_t i = 0; i < sizeof(dest); i++) {
-            bool decoded = i >= offset && i < offset + expected;
-            ASSERT_EQ(dest[i], decoded ? 0 : 0x5a) << "length=" << length << " padding=" << padding
-                                                << " offset=" << offset << " index=" << i;
-          }
+          // A padding atom is left to the Java decoder unless the AVX-512
+          // kernel reaches it in its final masked fragment; valid input never
+          // has anything stored past the reported length.
+          bool fragment_decodes_padding = vbmi && length >= 32 && length % 64 != 0;
+          size_t expected = (padding == 0 || fragment_decodes_padding)
+              ? capacity : capacity + padding - 3;
+          check(offset, offset + length, url, 0, expected, "padding");
+        }
+      }
+    }
+  }
+  // MIME: decoding stops at a line separator however long the input is, and
+  // the separator is left to the Java decoder. Line lengths cover a vector
+  // block with the separator inside it and one that ends exactly before it.
+  for (size_t line : {4, 32, 40, 64, 72, 76, 128, 156}) {
+    for (size_t offset = 0; offset <= 3; offset++) {
+      memset(source, 'A', sizeof(source));
+      source[offset + line] = '\r';
+      source[offset + line + 1] = '\n';
+      check(offset, offset + line + 2 + 16, 0, 1, line / 4 * 3, "mime line");
+    }
+  }
+  // A line of whole vectors followed by a separator and one more vector of
+  // characters: nothing overwrites bytes a wide store would add past the
+  // decoded ones, and the MIME destination has no room for them.
+  for (size_t line : {32, 64, 96, 128}) {
+    for (size_t offset = 0; offset <= 3; offset++) {
+      memset(source, 'A', sizeof(source));
+      source[offset + line] = '\r';
+      source[offset + line + 1] = '\n';
+      check(offset, offset + line + 2 + 30, 0, 1, line / 4 * 3, "mime vector line");
+    }
+  }
+  // Padding that leaves a fragment of 1 to 3 characters after the last
+  // block cannot start an atom: nothing is decoded, and the AVX-512 kernel
+  // must not strip padding from such a fragment to size its store mask.
+  for (size_t tail : {1, 2, 3}) {
+    for (size_t blocks : {1, 2, 4}) {
+      for (size_t mime = 0; mime <= 1; mime++) {
+        for (size_t offset = 0; offset <= 3; offset++) {
+          memset(source, 'A', sizeof(source));
+          memset(source + offset + 64 * blocks, '=', tail);
+          // The AVX2 kernel leaves the atom holding the padding to Java.
+          size_t expected = vbmi ? 48 * blocks : 48 * blocks - 3;
+          check(offset, offset + 64 * blocks + tail, 0, mime, expected, "padding fragment");
         }
       }
     }

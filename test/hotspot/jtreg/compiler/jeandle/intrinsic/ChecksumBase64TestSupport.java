@@ -13,6 +13,7 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -35,12 +36,17 @@ final class ChecksumBase64TestSupport {
                 List.of("-XX:-UseCompressedOops"), Set.of(), result);
         // UseAVX=0 retires the Adler32 stub while keeping the CLMUL/SSE4.2 CRC
         // stubs; UseAVX=2 selects the AVX2 CRC32C/Adler32 kernels and the AVX2
-        // Base64 loops instead of the AVX-512 ones.
+        // Base64 kernel instead of the AVX-512 one. Combining UseAVX=2 with
+        // uncompressed oops runs that AVX2 kernel with element-0 pointers
+        // whose width changes with oops compression; the plain
+        // uncompressed-oops mode covers the AVX-512 kernel the same way.
         if (Platform.isX64()) {
             for (int avx : new int[]{0, 2}) {
                 check(worker, entries, compileOnly, "avx" + avx,
                         List.of("-XX:UseAVX=" + avx), Set.of(), result);
             }
+            check(worker, entries, compileOnly, "avx2-uncompressed-oops",
+                    List.of("-XX:UseAVX=2", "-XX:-UseCompressedOops"), Set.of(), result);
         }
         List<String> families = entries.stream().map(Entry::flag).distinct().toList();
         if (families.size() > 1) {
@@ -128,10 +134,20 @@ final class ChecksumBase64TestSupport {
             }
             System.out.println("PATH " + mode + " " + entry.id() + " " + enabled + " " + dump);
         }
+        // Keep the dump only when a check above failed.
+        deleteRecursively(dump);
+    }
+
+    private static void deleteRecursively(Path root) throws Exception {
+        try (var paths = Files.walk(root)) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                Files.delete(path);
+            }
+        }
     }
 
     // Callee symbols of a stub intrinsic. Decoding prefers Jeandle's own
-    // kernel, which replaces the shared stub where the CPU lacks AVX-512 VBMI.
+    // kernel, which replaces the shared stub on every x64 CPU with AVX2.
     private static List<String> stubs(String id) {
         boolean base64 = id.startsWith("_base64_");
         String stub = base64 ? id.substring(1)
@@ -155,8 +171,9 @@ final class ChecksumBase64TestSupport {
         if (id.equals("_base64_decodeBlock")) {
             parameters += ", i64";
         }
-        // UseAVX=2 masks AVX-512 VBMI, so x64 decoding always takes Jeandle's kernel.
-        String required = id.equals("_base64_decodeBlock") && mode.equals("avx2")
+        // x64 decoding always takes Jeandle's kernel: the AVX-512 VBMI one by
+        // default, the AVX2 one when UseAVX=2 masks VBMI.
+        String required = id.equals("_base64_decodeBlock") && Platform.isX64()
                 ? "base64_decode_stub" : null;
         boolean declared = false;
         for (String stub : stubs(id)) {
