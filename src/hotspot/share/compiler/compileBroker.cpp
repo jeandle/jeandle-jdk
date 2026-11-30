@@ -1423,10 +1423,24 @@ nmethod* CompileBroker::compile_method(const methodHandle& method, int osr_bci,
   if (comp->is_c2() || comp->is_jvmci()) {
     method->constants()->resolve_string_constants(CHECK_AND_CLEAR_NONASYNC_NULL);
   }
-  if (comp->is_c2() || comp->is_jvmci() || comp->is_jeandle()) {
+  if (comp->is_c2() || comp->is_jvmci()) {
     // Resolve all classes seen in the signature of the method
     // we are compiling.
     Method::load_signature_classes(method, CHECK_AND_CLEAR_NONASYNC_NULL);
+  }
+  if (comp->is_jeandle()) {
+    // Signature classes decide which callees may be inlined. Jeandle also
+    // compiles a method whose signature class stays unloaded, so a loader
+    // that fails must not abandon the compilation: drop the exception and
+    // compile with what is loaded. A failing VM (a VirtualMachineError) or
+    // a probable async exception is not an answer from the loader; leave it
+    // pending and give the compilation up.
+    Method::load_signature_classes(method, THREAD);
+    if (HAS_PENDING_EXCEPTION) {
+      if (PENDING_EXCEPTION->is_a(vmClasses::VirtualMachineError_klass())) return nullptr;
+      CLEAR_PENDING_NONASYNC_EXCEPTION;
+      if (HAS_PENDING_EXCEPTION) return nullptr;
+    }
   }
 
   // If the method is native, do the lookup in the thread requesting
