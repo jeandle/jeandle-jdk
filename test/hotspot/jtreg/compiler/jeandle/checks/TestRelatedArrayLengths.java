@@ -42,6 +42,7 @@ import jdk.test.whitebox.WhiteBox;
 public class TestRelatedArrayLengths {
     private static volatile int sink;
     private static volatile int touches;
+    private static volatile int[] epochSlot;
 
     static void touch(int[] a) {
         a[0]++;
@@ -82,6 +83,80 @@ public class TestRelatedArrayLengths {
         }
         touch(chosen);
         return first + chosen.length;
+    }
+
+    public static int testSelect(int[] a, int[] b, boolean which, int index) {
+        int al = a.length;
+        int bl = b.length;
+        int[] chosen = which ? a : b;
+        int bound = which ? al : bl;
+        if (index >= 0 && index < bound) {
+            return chosen[index];
+        }
+        return 0;
+    }
+
+    public static int testEqualCycle(int[] a, int[] b, int count) {
+        if (a.length != 8 || b.length != 8 || count < 0) {
+            return 0;
+        }
+        int[] cur = a;
+        int sum = 0;
+        for (int i = 0; i < count; i++) {
+            sum += cur[i & 7];
+            cur = cur == a ? b : a;
+        }
+        return sum;
+    }
+
+    public static int testEpoch(int[] initial, int[] next, int count) {
+        if (initial.length != 8) {
+            return 0;
+        }
+        int[] cur = initial;
+        for (int i = 0; i < count; i++) {
+            int[] fresh = epochSlot;
+            if (fresh.length == 8) {
+                return cur.length;
+            }
+            cur = fresh;
+            epochSlot = next;
+        }
+        return 0;
+    }
+
+    private static void checkNewRelations(int[] a, int[] b, int count) {
+        for (boolean which : new boolean[] { false, true }) {
+            for (int index : new int[] { -1, 0, 7, 8, 31, Integer.MAX_VALUE }) {
+                int[] chosen = which ? a : b;
+                int expected = index >= 0 && index < chosen.length ? chosen[index] : 0;
+                Asserts.assertEquals(testSelect(a, b, which, index), expected);
+            }
+        }
+        int expected = 0;
+        if (a.length == 8 && b.length == 8 && count >= 0) {
+            for (int i = 0; i < count; i++) {
+                expected += ((i & 1) == 0 ? a : b)[i & 7];
+            }
+        }
+        Asserts.assertEquals(testEqualCycle(a, b, count), expected);
+    }
+
+    private static void checkNoElementTrap(String name, Class<?>... parameters) throws Exception {
+        Method target = TestRelatedArrayLengths.class.getDeclaredMethod(name, parameters);
+        Asserts.assertTrue(WhiteBox.getWhiteBox().isMethodCompiled(target), name + " ordinary entry compiled");
+        Path dump;
+        try (var paths = Files.list(Path.of(System.getProperty("user.dir")))) {
+            dump = paths.filter(p -> p.getFileName().toString().startsWith(
+                    "compiler_jeandle_checks_TestRelatedArrayLengths_" + name + "_")
+                    && p.getFileName().toString().endsWith("_optimized.ll"))
+                    .max(Comparator.naturalOrder()).orElseThrow();
+        }
+        String ir = Files.readString(dump);
+        Asserts.assertTrue(ir.contains("load atomic i32"), name + " retains element loads");
+        Asserts.assertFalse(ir.lines().anyMatch(line -> line.contains("deoptimize")
+                && line.contains("i32 -26")), name + " has no element range trap: " + dump);
+        System.out.println("RELATED_ELEMENT_CHECK_REMOVED method=" + name + " ir=" + dump);
     }
 
     private static void checkCorrelated(int[] a, int[] b, boolean which, int index) {
@@ -149,6 +224,44 @@ public class TestRelatedArrayLengths {
             int[] right = (i & 7) == 0 ? null : b;
             checkCorrelated(left, right, which, (i & 2) == 0 ? 0 : 7);
             checkAcrossLoop(left, right, which, 3);
+        }
+        int[] smallA = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        int[] smallB = { -8, -7, -6, -5, -4, -3, -2, -1 };
+        for (int i = 0; i < 20000; i++) {
+            sink = testSelect(a, b, (i & 1) == 0, i & 63);
+            sink = testEqualCycle(smallA, smallB, i & 31);
+        }
+        int[] shortArray = new int[4];
+        for (int i = 0; i < 20000; i++) {
+            epochSlot = shortArray;
+            Asserts.assertEquals(testEpoch(smallA, smallB, 2 + (i & 7)), 4,
+                    "current guard must not describe the previous iteration's array");
+        }
+        Method epoch = TestRelatedArrayLengths.class.getDeclaredMethod("testEpoch",
+                int[].class, int[].class, int.class);
+        Asserts.assertTrue(WhiteBox.getWhiteBox().isMethodCompiled(epoch), "epoch ordinary entry compiled");
+        epochSlot = shortArray;
+        Asserts.assertEquals(testEpoch(smallA, smallB, 17), 4);
+        System.out.println("RELATED_LENGTH_EPOCH_EXECUTED");
+        checkNoElementTrap("testSelect", int[].class, int[].class, boolean.class, int.class);
+        checkNoElementTrap("testEqualCycle", int[].class, int[].class, int.class);
+        for (int count : new int[] { -1, 0, 1, 2, 7, 8, 9, 31, 257 }) {
+            checkNewRelations(smallA, smallB, count);
+            checkNewRelations(a, b, count);
+            checkNewRelations(smallA, smallA, count);
+        }
+        for (boolean which : new boolean[] { false, true }) {
+            try {
+                testSelect(null, smallB, which, -1);
+                throw new AssertionError("first length read must throw");
+            } catch (NullPointerException expected) {
+                // Both input lengths are read before the bounds guard.
+            }
+            try {
+                testSelect(smallA, null, which, -1);
+                throw new AssertionError("second length read must throw");
+            } catch (NullPointerException expected) {
+            }
         }
         checkCompiledLengthReads("testCorrelated");
         checkCompiledLengthReads("testAcrossLoop");

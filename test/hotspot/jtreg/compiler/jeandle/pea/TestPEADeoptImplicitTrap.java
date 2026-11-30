@@ -18,14 +18,26 @@
  */
 
 /*
- * @test
+ * @test id=behavior
  * @summary PEA reconstructs virtual graphs at natural implicit exception and uncommon traps
  * @library /test/lib /
  * @modules java.base/jdk.internal.misc
  * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
  * @run main/othervm -XX:-UseJeandleCompiler
- *      compiler.jeandle.pea.TestPEADeoptImplicitTrap
+ *      compiler.jeandle.pea.TestPEADeoptImplicitTrap behavior
+ */
+
+/*
+ * @test id=shape
+ * @summary PEA deopt state preserves the original implicit exception BCIs
+ * @requires vm.debug
+ * @library /test/lib /
+ * @modules java.base/jdk.internal.misc
+ * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
+ * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
+ * @run main/othervm -XX:-UseJeandleCompiler
+ *      compiler.jeandle.pea.TestPEADeoptImplicitTrap shape
  */
 
 package compiler.jeandle.pea;
@@ -79,16 +91,21 @@ public class TestPEADeoptImplicitTrap {
     }
 
     public static void main(String[] args) throws Exception {
+        Asserts.assertTrue(args.length == 1 &&
+                (args[0].equals("behavior") || args[0].equals("shape")), "test mode");
         for (Scenario scenario : Scenario.values()) {
-            runScenario(scenario);
+            runScenario(scenario, args[0].equals("shape"));
         }
     }
 
-    private static void runScenario(Scenario scenario) throws Exception {
+    private static void runScenario(Scenario scenario, boolean shape) throws Exception {
         Method target = targetFor(scenario);
-        builder(false, target, scenario).runPEAOnOffEquivalent();
-        try (PEATestUtils.RunResult run = builder(true, target, scenario).run()) {
-            assertTrapShape(run, target, scenario);
+        if (shape) {
+            try (PEATestUtils.RunResult run = builder(true, target, scenario).run()) {
+                assertTrapShape(run, target, scenario);
+            }
+        } else {
+            builder(false, target, scenario).runPEAOnOffEquivalent();
         }
     }
 
@@ -110,11 +127,13 @@ public class TestPEADeoptImplicitTrap {
             throws ReflectiveOperationException {
         PEATestUtils.RunBuilder builder = shape ? PEATestUtils.shapeRun(WRAPPER, target)
                 : PEATestUtils.behaviorRun(WRAPPER, target);
+        if (shape) {
+            // Keep original trap BCIs for this reconstruction oracle.
+            builder.extraFlags("-XX:-ProfileTraps");
+        }
         return builder.extraFlags("-D" + SCENARIO_PROPERTY + "=" + scenario.name(),
                         "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
                         "-XX:+JeandleUseProfile",
-                        // Keep original trap BCIs for this reconstruction oracle.
-                        "-XX:-ProfileTraps",
                         "-XX:ProfileMaturityPercentage=0",
                         "-XX:CompileThreshold=20000")
                 .inline(TestWrapper.class.getDeclaredMethod("graphRoot"))

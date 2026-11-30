@@ -39,15 +39,24 @@
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestImplicitNullChecks::testLength
  *      compiler.jeandle.checks.TestImplicitNullChecks cold
  * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
- *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:CompileThreshold=1000000
- *      -XX:-ProfileTraps -XX:+JeandleDumpIR -XX:+JeandleDumpObjects
- *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestImplicitNullChecks::testLength
- *      compiler.jeandle.checks.TestImplicitNullChecks no-profile
- * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *      -Xcomp -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler
  *      -XX:+JeandleDumpIR -XX:+JeandleDumpObjects
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestImplicitNullChecks::testLength
  *      compiler.jeandle.checks.TestImplicitNullChecks no-interpreter
+ */
+
+/*
+ * @test id=no-profile
+ * @summary Trap profiling disabled retains explicit null checks
+ * @requires vm.debug
+ * @library /test/lib /
+ * @build compiler.jeandle.fileCheck.FileCheck jdk.test.whitebox.WhiteBox
+ * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
+ * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
+ *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:CompileThreshold=1000000
+ *      -XX:-ProfileTraps -XX:+JeandleDumpIR -XX:+JeandleDumpObjects
+ *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestImplicitNullChecks::testLength
+ *      compiler.jeandle.checks.TestImplicitNullChecks no-profile
  */
 package compiler.jeandle.checks;
 
