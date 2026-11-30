@@ -204,8 +204,7 @@ class JeandleIntrinsicLowering : public StackObj {
                                            llvm::Value* offset,
                                            llvm::Value* value,
                                            const UnsafeAccessDesc& desc,
-                                           uint64_t alignment,
-                                           llvm::AtomicOrdering ordering);
+                                           uint64_t alignment);
 
   bool lower_native_time_func(llvm::FunctionCallee callee);
 
