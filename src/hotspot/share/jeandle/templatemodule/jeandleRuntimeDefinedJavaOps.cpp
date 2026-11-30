@@ -681,6 +681,9 @@ DEF_JAVA_OP(get_class, 1, llvm::PointerType::get(context, llvm::jeandle::AddrSpa
 JAVA_OP_END
 
 // Native OopHandle slots contain wide oops even with compressed heap oops.
+// TODO: Reuse JavaThread SSA and refine native-root aliasing to eliminate
+// redundant loads and forward setters to getters within regions without
+// safepoints or root-changing calls. Retain unordered accesses and GC relocation.
 static llvm::Value* current_java_thread(llvm::IRBuilder<>& builder,
                                         llvm::Module& module) {
   llvm::CallInst* thread = builder.CreateCall(module.getFunction("jeandle.current_thread"));
@@ -709,12 +712,15 @@ static llvm::Value* load_native_handle(llvm::IRBuilder<>& builder,
 
 static void store_native_handle(llvm::IRBuilder<>& builder, llvm::Module& module,
                                  llvm::Value* handle, llvm::Value* value) {
+  // TODO: Avoid conservative G1 SATB work for the known strong Thread OopStorage
+  // roots _vthread and _scopedValueCache, relying on concurrent-start root
+  // scanning and root-region coverage. Keep other native roots conservative.
   if (UseG1GC) {
     llvm::Value* previous = load_native_handle(builder, handle);
     auto* barrier = builder.CreateCall(module.getFunction("jeandle.g1_pre_barrier_loaded"), {previous});
     barrier->setCallingConv(llvm::CallingConv::Hotspot_JIT);
   }
-  // Native roots require SATB but do not belong to the heap card table.
+  // Native roots do not belong to the heap card table.
   auto* store = builder.CreateStore(value, handle);
   store->setAtomic(llvm::AtomicOrdering::Unordered);
   store->setAlignment(llvm::Align(HeapWordSize));

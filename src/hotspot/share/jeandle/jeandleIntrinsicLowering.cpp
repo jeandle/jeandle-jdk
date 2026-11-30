@@ -130,6 +130,8 @@ JeandleIntrinsicLowering::JeandleIntrinsicLowering(JeandleAbstractInterpreter* i
 // =============================================================================
 
 bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
+  // TODO: Add plain Unsafe.getInt/putInt lowering for ScopedValue cache misses,
+  // preserving both heap-relative and null-base native-address semantics.
   // CPU feature-dependent intrinsics — arch-specific checks
   switch (id) {
     case vmIntrinsics::_floor:
@@ -691,6 +693,8 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
 
     // Thread.currentThread()
     case vmIntrinsics::_currentThread:
+      // TODO: Exploit !changes_current_thread() on the compilation root to merge
+      // repeated queries while preserving oop relocation across safepoints.
       return lower_java_op("jeandle.current_thread_obj",
                            {CTRL_NONE, MEM_READ});
 
