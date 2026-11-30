@@ -37,11 +37,13 @@ public class JeandleCharacterProfileMix {
     private static final MethodHandle ISO = StringIntrinsicBridge.find("encodeByteISO", int.class,
             byte[].class, int.class, byte[].class, int.class, int.class);
 
-    @Param({"DENSE", "CLEAN", "MIXED"}) public String initialProfile;
-    private final byte[] clean = new byte[2048];
+    @Param({"DENSE", "CLEAN", "MIXED", "SHORT"}) public String initialProfile;
+    @Param({"0", "3"}) public int offset;
+    private final byte[] clean = new byte[2054];
+    private final byte[] shortPrefix = new byte[2048];
     private final byte[] dense = new byte[2048];
     private final byte[] mixed = new byte[2048];
-    private final byte[] destination = new byte[1024];
+    private final byte[] destination = new byte[1027];
 
     @Setup public void setup() throws Throwable {
         boolean little = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
@@ -52,9 +54,15 @@ public class JeandleCharacterProfileMix {
             mixed[2 * i] = (byte) (value >>> (little ? 0 : 8));
             mixed[2 * i + 1] = (byte) (value >>> (little ? 8 : 0));
         }
+        for (int i = 1024; i < 1027; i++) {
+            clean[2 * i + (little ? 0 : 1)] = 65;
+        }
+        System.arraycopy(clean, 0, shortPrefix, 0, shortPrefix.length);
+        shortPrefix[2 * 7 + (little ? 1 : 0)] = 4;
         byte[] first = initialProfile.equals("DENSE") ? dense
-                : initialProfile.equals("CLEAN") ? clean : mixed;
-        int expected = initialProfile.equals("DENSE") ? 0 : initialProfile.equals("CLEAN") ? 1024 : 512;
+                : initialProfile.equals("CLEAN") ? clean
+                : initialProfile.equals("SHORT") ? shortPrefix : mixed;
+        int expected = initialProfile.equals("DENSE") ? 0 : initialProfile.equals("CLEAN") ? 1024 : initialProfile.equals("SHORT") ? 7 : 512;
         for (int i = 0; i < 20000; i++) {
             if (encode(first) != expected) throw new AssertionError("initial encoding profile");
         }
@@ -74,6 +82,10 @@ public class JeandleCharacterProfileMix {
 
     @Benchmark public int cleanCaller() throws Throwable {
         return encode(clean);
+    }
+
+    @Benchmark public int dynamicCleanCaller() throws Throwable {
+        return (int) ISO.invokeExact(clean, offset, destination, offset, 1024);
     }
 
     @Benchmark @OperationsPerInvocation(3)

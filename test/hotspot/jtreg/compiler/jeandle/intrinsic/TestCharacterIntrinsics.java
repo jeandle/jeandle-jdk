@@ -306,7 +306,9 @@ public class TestCharacterIntrinsics {
                                    : new char[] {'A', 'B', '\u0100', 'D'};
             for (int[] range : new int[][] {{0, 0, 4}, {0, 0, 0}, {0, 0, -1}, {-1, 0, 3},
                     {0, -1, 3}, {0, 2, 3}, {3, 0, 3}, {Integer.MAX_VALUE, 0, 2},
-                    {0, Integer.MAX_VALUE, 2}, {0, 0, Integer.MAX_VALUE}}) {
+                    {0, Integer.MAX_VALUE, 2}, {0, 0, Integer.MAX_VALUE},
+                    {0, 0, 1}, {1, 2, 1}, {-1, 0, 1}, {Integer.MAX_VALUE, 0, 1},
+                    {0, -1, 1}, {0, Integer.MAX_VALUE, 1}, {3, 3, 1}}) {
                 encodeCase(kind, src, range[0], new byte[3], range[1], range[2]);
             }
             encodeCase(kind, null, -1, null, -1, 0);
@@ -314,10 +316,18 @@ public class TestCharacterIntrinsics {
             encodeCase(kind, src, 0, null, 0, 1);
             Object invalidFirst = kind == 1 ? utf16(new char[] {'\u0100'}, false) : new char[] {'\u0100'};
             encodeCase(kind, invalidFirst, 0, new byte[0], 0, 1);
+            encodeCase(kind, invalidFirst, 0, null, Integer.MAX_VALUE, 1);
+            encodeCase(kind, src, 0, new byte[0], 0, 1);
         }
         for (int dp : new int[] {0, 1, 3, 8}) {
             byte[] alias = utf16(new char[] {'a', 'b', 'c', 'd', 'e', 'f'}, false);
             encodeCase(1, alias, 0, alias, dp, 4);
+        }
+        for (int sp : new int[] {0, 1, 3}) {
+            for (int dp : new int[] {0, 1, 2, 3, 6, 7, 11}) {
+                byte[] alias = utf16(new char[] {'a', 'b', 'c', 'd', 'e', 'f'}, false);
+                encodeCase(1, alias, sp, alias, dp, 1);
+            }
         }
         for (String value : List.of("", "plain ASCII", "caf\u00e9", "\u00ff\u0100", "a\ud83d\ude00b")) {
             for (var charset : List.of(StandardCharsets.ISO_8859_1, StandardCharsets.US_ASCII, StandardCharsets.UTF_8)) {

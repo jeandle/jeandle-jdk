@@ -64,6 +64,7 @@ public class JeandleCharacterIntrinsics {
         byte[][] utf16;
         byte[][] bytes;
         byte[] destination;
+        byte[] shortDestination;
         String[] text;
         int cursor;
 
@@ -78,6 +79,7 @@ public class JeandleCharacterIntrinsics {
             bytes = new byte[8][length];
             text = new String[8];
             destination = new byte[length];
+            shortDestination = new byte[7];
             boolean little = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
             int bad = failure.equals("FIRST") ? 0 : failure.equals("LAST") ? length - 1 : -1;
             for (int variant = 0; variant < 8; variant++) {
@@ -187,7 +189,7 @@ public class JeandleCharacterIntrinsics {
         return (int) ISO_BYTES.invokeExact(both, s.length / 2, both, 0, s.length / 2);
     }
     @Benchmark public int encodeKnown7(Encoding s) throws Throwable {
-        return (int) ASCII.invokeExact(s.shortChars[s.next()], 0, s.destination, 0, 7);
+        return (int) ASCII.invokeExact(s.shortChars[s.next()], 0, s.shortDestination, 0, 7);
     }
     @Benchmark public int scanKnown7(Encoding s) throws Throwable {
         return (int) SCAN.invokeExact(s.shortBytes[s.next()], 0, 7);

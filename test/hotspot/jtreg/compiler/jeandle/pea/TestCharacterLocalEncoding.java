@@ -57,13 +57,17 @@ public class TestCharacterLocalEncoding {
                         target + ": source and destination reach PEA");
                 Asserts.assertTrue(report.round0Before().lineCount("store atomic") > 0,
                         target + ": runtime contents reach PEA");
-                int remaining = target.equals(utf1665) ? 1 : 0;
+                int remaining = target.equals(utf1665) ? 2 : 0;
                 Asserts.assertEquals(report.finalAfter().allocationBCIs().size(), remaining,
-                        target + ": bounded local arrays are scalar replaced");
+                        target + ": source eligibility determines scalar replacement");
                 Asserts.assertEquals(run.finalIR(target).loweredAllocCount(), remaining,
-                        target + ": only the oversized source remains allocated");
+                        target + ": oversized source retains the native conversion");
                 run.finalIR(target).assertAbsent("encode_ascii_array_stub");
-                run.finalIR(target).assertAbsent("encode_iso_array_stub");
+                if (target.equals(utf1665)) {
+                    run.finalIR(target).assertPresent("encode_iso_array_stub");
+                } else {
+                    run.finalIR(target).assertAbsent("encode_iso_array_stub");
+                }
                 System.out.println("LOCAL-ENCODING-SCALAR:" + target.getName()
                         + ":before=2:after=" + remaining + ":lowered=" + remaining);
             }
@@ -93,7 +97,7 @@ public class TestCharacterLocalEncoding {
         private static int check(int seed, boolean fail) throws Throwable {
             int expected = reference(seed, fail);
             Asserts.assertEquals(utf1665(seed, fail), reference65(seed, fail),
-                    "65-character concrete UTF16 source and scalar destination");
+                    "65-character concrete UTF16 source and native destination");
             int chars = chars17(seed, fail);
             int utf16 = utf1617(seed, fail);
             Asserts.assertEquals(utf1664(seed, fail), reference64(seed, fail),

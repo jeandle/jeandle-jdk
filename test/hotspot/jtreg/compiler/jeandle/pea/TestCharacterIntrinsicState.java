@@ -42,7 +42,7 @@ public class TestCharacterIntrinsicState {
     public static void main(String[] args) throws Exception {
         Method target = TestWrapper.class.getMethod("test");
         Method utf16 = TestWrapper.class.getMethod("utf1664", int.class, boolean.class);
-        Method concrete = TestWrapper.class.getMethod("utf1665", int.class, boolean.class);
+        Method concrete = TestWrapper.class.getMethod("utf16ConcreteSource", int.class, boolean.class);
         Method[] targets = {target, utf16, concrete};
         Method deopt = TestWrapper.class.getDeclaredMethod("requestDeopt");
         Method bridge = Class.forName("java.lang.JeandleCharacterIntrinsicCaller")
@@ -73,7 +73,7 @@ public class TestCharacterIntrinsicState {
         private static boolean deoptEnabled;
         private static final Method TARGET = target("test");
         private static final Method UTF16_TARGET = target("utf1664", int.class, boolean.class);
-        private static final Method CONCRETE_TARGET = target("utf1665", int.class, boolean.class);
+        private static final Method CONCRETE_TARGET = target("utf16ConcreteSource", int.class, boolean.class);
         private static int utf16Length;
         private static final boolean LITTLE = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
         private static final MethodHandle ISO = find("encodeISOBytes", byte[].class, int.class,
@@ -86,12 +86,12 @@ public class TestCharacterIntrinsicState {
             for (int i = 0; i < 100; i++) {
                 Asserts.assertEquals(test(), 759);
                 utf1664(i, (i & 1) != 0);
-                utf1665(i, (i & 1) != 0);
+                utf16ConcreteSource(i, (i & 1) != 0);
             }
             deoptEnabled = true;
             PEATestUtils.compileConfiguredTargetsAtLevel4();
-            utf16Length = 65;
-            utf1665(9, true);
+            utf16Length = 16;
+            utf16ConcreteSource(9, true);
             utf16Length = 64;
             utf1664(9, true);
             utf16Length = 0;
@@ -143,41 +143,41 @@ public class TestCharacterIntrinsicState {
             return prefix + dst[63];
         }
 
-        public static int utf1665(int seed, boolean fail) throws Throwable {
+        public static int utf16ConcreteSource(int seed, boolean fail) throws Throwable {
             byte[] src = new byte[130];
-            byte[] dst = new byte[65];
+            byte[] dst = new byte[16];
             int value = 'a' + (seed & 7);
-            for (int i = 0; i < 65; i++) {
+            for (int i = 0; i < 16; i++) {
                 src[2 * i + (LITTLE ? 0 : 1)] = (byte) value;
                 dst[i] = 7;
             }
             if (fail) {
-                src[64 + (LITTLE ? 0 : 1)] = 0;
-                src[64 + (LITTLE ? 1 : 0)] = 1;
+                src[16 + (LITTLE ? 0 : 1)] = 0;
+                src[16 + (LITTLE ? 1 : 0)] = 1;
             }
-            int prefix = (int) ISO.invokeExact(src, 0, dst, 0, 65);
+            int prefix = (int) ISO.invokeExact(src, 0, dst, 0, 16);
             requestDeopt();
-            int expectedPrefix = fail ? 32 : 65;
+            int expectedPrefix = fail ? 8 : 16;
             if (prefix != expectedPrefix) throw new AssertionError("UTF16 prefix lost");
             int low = LITTLE ? 0 : 1;
             int high = LITTLE ? 1 : 0;
             int middle = fail ? 256 : value;
             if ((src[low] & 255) != value || src[high] != 0
-                    || (src[64 + low] & 255) != (middle & 255)
-                    || (src[64 + high] & 255) != middle >>> 8
-                    || (src[128 + low] & 255) != value || src[128 + high] != 0
-                    || (dst[0] & 255) != value || (dst[31] & 255) != value
-                    || (dst[32] & 255) != (fail ? 7 : value)
-                    || (dst[64] & 255) != (fail ? 7 : value)) {
+                    || (src[16 + low] & 255) != (middle & 255)
+                    || (src[16 + high] & 255) != middle >>> 8
+                    || (src[30 + low] & 255) != value || src[30 + high] != 0
+                    || (dst[0] & 255) != value || (dst[7] & 255) != value
+                    || (dst[8] & 255) != (fail ? 7 : value)
+                    || (dst[15] & 255) != (fail ? 7 : value)) {
                 throw new AssertionError("UTF16 source or partial destination state lost");
             }
-            return prefix + dst[64];
+            return prefix + dst[15];
         }
 
         private static void requestDeopt() {
             if (!deoptEnabled) return;
             WhiteBox.getWhiteBox().fullGC();
-            var evidence = PEATestUtils.deoptimizeActiveFrame(utf16Length == 65 ? CONCRETE_TARGET : utf16Length == 64 ? UTF16_TARGET : TARGET, 2);
+            var evidence = PEATestUtils.deoptimizeActiveFrame(utf16Length == 16 ? CONCRETE_TARGET : utf16Length == 64 ? UTF16_TARGET : TARGET, 2);
             Asserts.assertTrue(evidence.frameDeoptimized());
             System.out.println("ENCODING-GC-DEOPT:" + evidence);
         }

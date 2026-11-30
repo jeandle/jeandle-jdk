@@ -89,7 +89,7 @@ public class TestEncodingFoldCancellation {
         probe.visitField(ACC_PUBLIC | ACC_STATIC | ACC_VOLATILE, "state", "I", null, null).visitEnd();
         m = probe.visitMethod(ACC_PUBLIC | ACC_STATIC, "test", "(ZI)I", null, null);
         m.visitCode();
-        m.visitInsn(ICONST_2);
+        m.visitInsn(ICONST_3);
         m.visitIntInsn(NEWARRAY, T_CHAR);
         m.visitVarInsn(ASTORE, 2);
         m.visitTypeInsn(NEW, HOLDER);
@@ -104,7 +104,7 @@ public class TestEncodingFoldCancellation {
         m.visitIntInsn(BIPUSH, 65);
         m.visitInsn(CASTORE);
         m.visitVarInsn(ALOAD, 3);
-        m.visitInsn(ICONST_1);
+        m.visitInsn(ICONST_2);
         m.visitFieldInsn(PUTFIELD, HOLDER, "n", "I");
         m.visitMethodInsn(INVOKESTATIC, "java/lang/invoke/VarHandle", "fullFence", "()V", false);
         m.visitVarInsn(ALOAD, 3);
@@ -119,7 +119,7 @@ public class TestEncodingFoldCancellation {
         m.visitInsn(ICONST_1);
         m.visitJumpInsn(IF_ICMPLT, fallback);
         m.visitVarInsn(ILOAD, 5);
-        m.visitInsn(ICONST_2);
+        m.visitInsn(ICONST_3);
         m.visitJumpInsn(IF_ICMPGT, fallback);
         m.visitVarInsn(ALOAD, 2);
         m.visitInsn(ICONST_0);

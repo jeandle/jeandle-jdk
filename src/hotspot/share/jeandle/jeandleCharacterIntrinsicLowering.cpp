@@ -60,6 +60,89 @@ static int character_success_branch(ciMethod* target, vmIntrinsics::ID id) {
   return branch_bci;
 }
 
+// Require the complete encoding loop so its two exits count the same calls.
+static int character_loop_exit_branch(ciMethod* target, vmIntrinsics::ID id, int success_bci) {
+  if (!target->is_static() || target->signature()->count() != 5 ||
+      (id != vmIntrinsics::_encodeByteISOArray && id != vmIntrinsics::_encodeISOArray &&
+       id != vmIntrinsics::_encodeAsciiArray)) {
+    return -1;
+  }
+  const bool src_bytes = id == vmIntrinsics::_encodeByteISOArray;
+  const bool ascii = id == vmIntrinsics::_encodeAsciiArray;
+  enum {
+    loop_header_step = 2,
+    length_load_step = 3,
+    loop_exit_step = 4,
+    source_increment_step = 7,
+    character_store_step = 9,
+    compared_character_load_step = 10,
+    success_branch_step = 12,
+    failure_exit_step = 13,
+    store_body_step = 14,
+    destination_increment_step = 16,
+    stored_character_load_step = 17,
+    loop_backedge_step = 21,
+    return_value_step = 22
+  };
+  enum {
+    source_offset_local = 1,
+    destination_offset_local = 3,
+    length_local = 4,
+    index_local = 5,
+    character_local = 6
+  };
+  const Bytecodes::Code shape[] = {
+    Bytecodes::_iconst_0, Bytecodes::_istore, Bytecodes::_iload, Bytecodes::_iload,
+    Bytecodes::_if_icmpge, Bytecodes::_aload_0, Bytecodes::_iload_1, Bytecodes::_iinc,
+    src_bytes ? Bytecodes::_invokestatic : Bytecodes::_caload,
+    Bytecodes::_istore, Bytecodes::_iload, Bytecodes::_sipush,
+    ascii ? Bytecodes::_if_icmplt : Bytecodes::_if_icmple,
+    Bytecodes::_goto, Bytecodes::_aload_2, Bytecodes::_iload_3, Bytecodes::_iinc,
+    Bytecodes::_iload, Bytecodes::_i2b, Bytecodes::_bastore, Bytecodes::_iinc,
+    Bytecodes::_goto, Bytecodes::_iload, Bytecodes::_ireturn
+  };
+  int bcis[ARRAY_SIZE(shape)];
+  int destinations[ARRAY_SIZE(shape)];
+  ciBytecodeStream stream(target);
+  for (int step = 0; step < static_cast<int>(ARRAY_SIZE(shape)); ++step) {
+    Bytecodes::Code code = stream.next();
+    if (code != shape[step] || stream.is_wide()) {
+      return -1;
+    }
+    bcis[step] = stream.cur_bci();
+    destinations[step] = -1;
+    if (code == Bytecodes::_iload || code == Bytecodes::_istore) {
+      int local = step == length_load_step ? length_local :
+                  (step == character_store_step || step == compared_character_load_step ||
+                   step == stored_character_load_step) ? character_local : index_local;
+      if (stream.get_index() != local) {
+        return -1;
+      }
+    } else if (code == Bytecodes::_iinc) {
+      int local = step == source_increment_step ? source_offset_local :
+                  step == destination_increment_step ? destination_offset_local : index_local;
+      if (stream.get_index() != local || stream.cur_bcp()[2] != 1) {
+        return -1;
+      }
+    } else if (code == Bytecodes::_sipush) {
+      if ((short)Bytes::get_Java_u2(stream.cur_bcp() + 1) != (ascii ? 128 : 255)) {
+        return -1;
+      }
+    } else if (step == loop_exit_step || step == success_branch_step ||
+               step == failure_exit_step || step == loop_backedge_step) {
+      destinations[step] = stream.get_dest();
+    }
+  }
+  if (stream.next() != ciBytecodeStream::EOBC() || bcis[success_branch_step] != success_bci ||
+      destinations[loop_exit_step] != bcis[return_value_step] ||
+      destinations[failure_exit_step] != bcis[return_value_step] ||
+      destinations[success_branch_step] != bcis[store_body_step] ||
+      destinations[loop_backedge_step] != bcis[loop_header_step]) {
+    return -1;
+  }
+  return bcis[loop_exit_step];
+}
+
 bool JeandleIntrinsicLowering::lower_inlinee() {
   const ciMethod* target = _interp->_method;
   const vmIntrinsics::ID id = target->intrinsic_id();
@@ -158,24 +241,62 @@ bool JeandleIntrinsicLowering::lower_character_intrinsic(vmIntrinsics::ID id) {
     }
   }
 
+  ciSignature* sig = _target->signature();
+  const int nargs = sig->count();
+  llvm::SmallVector<llvm::Value*, 7> args;
+  for (int i = 0; i < nargs; ++i) {
+    args.push_back(_interp->_jvm->peek_value(nargs - i - 1).value());
+  }
+
   bool check_first_scan_byte = scan;
+  bool short_encoding_prefix = false;
+  // Profiles dominated by longer calls and unavailable profiles keep the
+  // original path, including a constant count of one exposed by LLVM inlining.
+  bool single_encoding_character = false;
+  const char* singleton_profile_reason = "no mature profile";
+  uint64_t singleton_calls = 0;
+  uint64_t singleton_visits = 0;
   if (!predicate && UseInterpreter && !_interp->is_osr()) {
     ciMethod* target = const_cast<ciMethod*>(_target);
     JeandleProfile profile(target);
     if (profile.is_mature()) {
       int bci = character_success_branch(target, id);
+      singleton_profile_reason = "unrecognized success branch";
       if (bci >= 0) {
         JeandleProfile::BranchCounts counts = profile.branch_at(bci);
+        // The shared target profile is only a profitability hint. LLVM can
+        // apply it after inlining exposes constant offsets and local arrays.
+        // Leave a conservative cost margin below the eight-character window.
+        short_encoding_prefix = !scan && counts.valid && counts.not_taken > 0 &&
+                2 * static_cast<uint64_t>(counts.taken) < 15 * static_cast<uint64_t>(counts.not_taken);
+        if (!scan) {
+          int exit_bci = character_loop_exit_branch(target, id, bci);
+          singleton_profile_reason = "unrecognized encoding loop";
+          if (exit_bci >= 0) {
+            JeandleProfile::BranchCounts exits = profile.branch_at(exit_bci);
+            singleton_profile_reason = "invalid branch counts";
+            if (counts.valid && exits.valid) {
+              singleton_calls = static_cast<uint64_t>(exits.taken) + counts.not_taken;
+              singleton_visits = static_cast<uint64_t>(counts.taken) + counts.not_taken;
+              // Shared counters guide profitability only. The emitted path
+              // still checks count == 1, and all other lengths remain valid.
+              single_encoding_character = singleton_calls > 0 &&
+                      singleton_visits <= singleton_calls + singleton_calls / 16;
+              singleton_profile_reason = "completed-call profile";
+            }
+          }
+        }
         if (scan && counts.valid && counts.taken > 0 && counts.not_taken == 0) {
           // The stub also handles a negative first byte. Avoid a redundant
           // load/branch when the mature profile has only observed positives.
           check_first_scan_byte = false;
           log_debug(jeandle)("scan_profile: bci=%d positives=%u negatives=%u; use stub",
                              bci, counts.taken, counts.not_taken);
-        } else if (!scan && counts.valid && counts.taken == 0 && counts.not_taken > 0 &&
+        } else if (!scan && counts.valid && counts.not_taken > 0 &&
+                   counts.taken == 0 &&
                    !_interp->too_many_traps(target, bci, Deoptimization::Reason_unstable_if)) {
           // Keep ordinary invocation/inlining so the bytecode parser can use
-          // its existing unstable-if trap state and recover a constant prefix.
+          // its existing unstable-if trap state and specialize short prefixes.
           log_debug(jeandle)("encoding_profile: %s.%s bci=%d successes=%u failures=%u; use bytecodes",
                              target->holder()->name()->as_utf8(), target->name()->as_utf8(),
                              bci, counts.taken, counts.not_taken);
@@ -184,14 +305,17 @@ bool JeandleIntrinsicLowering::lower_character_intrinsic(vmIntrinsics::ID id) {
       }
     }
   }
+  if (!predicate && !scan) {
+    log_debug(jeandle)("encoding_singleton_profile: %s.%s caller=%s.%s@%d calls=" UINT64_FORMAT
+                       " visits=" UINT64_FORMAT " reason=%s; %s",
+                       _target->holder()->name()->as_utf8(), _target->name()->as_utf8(),
+                       _interp->_method->holder()->name()->as_utf8(), _interp->_method->name()->as_utf8(),
+                       _interp->_bytecodes.cur_bci(),
+                       singleton_calls, singleton_visits, singleton_profile_reason,
+                       single_encoding_character ? "use singleton" : "use original");
+  }
 
   llvm::IRBuilder<>& b = _interp->_ir_builder;
-  ciSignature* sig = _target->signature();
-  const int nargs = sig->count();
-  llvm::SmallVector<llvm::Value*, 7> args;
-  for (int i = 0; i < nargs; ++i) {
-    args.push_back(_interp->_jvm->peek_value(nargs - i - 1).value());
-  }
   llvm::BasicBlock* slow = nullptr;
   auto guard = [&](llvm::Value* failure) {
     if (slow == nullptr) {
@@ -203,6 +327,7 @@ bool JeandleIntrinsicLowering::lower_character_intrinsic(vmIntrinsics::ID id) {
   llvm::BasicBlock* done = nullptr;
   llvm::BasicBlock* empty = nullptr;
   llvm::BasicBlock* rejected = nullptr;
+  llvm::BasicBlock* single = nullptr;
   if (predicate) {
     llvm::Value* ch = args[0];
     if (!digit) {
@@ -262,6 +387,23 @@ bool JeandleIntrinsicLowering::lower_character_intrinsic(vmIntrinsics::ID id) {
       llvm::BasicBlock* encodable = llvm::BasicBlock::Create(*_interp->_context, "character_encodable", _interp->_llvm_func);
       b.CreateCondBr(b.CreateICmpUGT(first, b.getInt16(id == vmIntrinsics::_encodeAsciiArray ? 127 : 255)), done, encodable);
       b.SetInsertPoint(encodable);
+
+      if (single_encoding_character) {
+        // One character needs only the already validated source value. Reading
+        // it before the byte store also permits overlapping same-array ranges.
+        llvm::BasicBlock* one = llvm::BasicBlock::Create(*_interp->_context, "character_single", _interp->_llvm_func);
+        llvm::BasicBlock* bulk = llvm::BasicBlock::Create(*_interp->_context, "character_bulk", _interp->_llvm_func);
+        b.CreateCondBr(b.CreateICmpEQ(count, b.getInt32(1)), one, bulk);
+        b.SetInsertPoint(one);
+        guard(b.CreateICmpUGE(args[3], array_length(args[2], false)));
+        llvm::Value* data = array_element0_pointer(args[2], T_BYTE, "character_destination");
+        llvm::Value* address = b.CreateGEP(b.getInt8Ty(), data, b.CreateZExt(args[3], b.getInt64Ty()));
+        llvm::StoreInst* stored = b.CreateAlignedStore(b.CreateTrunc(first, b.getInt8Ty()), address, llvm::Align(1));
+        stored->setAtomic(llvm::AtomicOrdering::Unordered);
+        single = b.GetInsertBlock();
+        b.CreateBr(done);
+        b.SetInsertPoint(bulk);
+      }
     }
     range(src_length, args[1]);
     if (check_first_scan_byte) {
@@ -300,6 +442,9 @@ bool JeandleIntrinsicLowering::lower_character_intrinsic(vmIntrinsics::ID id) {
     const CallSiteAttributeMetadata attrs = {CTRL_NONE, static_cast<uint16_t>(MEM_READ | (scan ? 0 : MEM_WRITE))};
     llvm::CallBase* call = _interp->call_java_op(op, args);
     call->setDoesNotThrow();
+    if (short_encoding_prefix) {
+      call->setMetadata("jeandle.character.short-prefix", llvm::MDNode::get(*_interp->_context, {}));
+    }
     annotate_call(call, attrs);
     apply_memory_attr(call, attrs);
     result = call;
@@ -319,10 +464,13 @@ bool JeandleIntrinsicLowering::lower_character_intrinsic(vmIntrinsics::ID id) {
     llvm::BasicBlock* last = b.GetInsertBlock();
     b.CreateBr(done);
     b.SetInsertPoint(done);
-    llvm::PHINode* merged = b.CreatePHI(b.getInt32Ty(), rejected == nullptr ? 2 : 3, "character_result");
+    llvm::PHINode* merged = b.CreatePHI(b.getInt32Ty(), 2 + (rejected != nullptr) + (single != nullptr), "character_result");
     merged->addIncoming(b.getInt32(0), empty);
     if (rejected != nullptr) {
       merged->addIncoming(b.getInt32(0), rejected);
+    }
+    if (single != nullptr) {
+      merged->addIncoming(b.getInt32(1), single);
     }
     merged->addIncoming(result, last);
     result = merged;
