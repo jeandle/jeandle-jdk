@@ -15,4 +15,4 @@
 | ```JeandlePrintInlineTree``` | bool | Print the Jeandle inline tree before installing compiled code. | ```false``` |
 | ```JeandleDoPEA``` | bool | Run Partial Escape Analysis (PEA) in the Jeandle optimization pipeline. | ```true``` |
 | ```JeandleEliminateLocks``` | bool | Enable lock elimination in Jeandle PEA. | ```true``` |
-| ```JeandleLoopStripMiningIter``` | uintx | Number of iterations between safepoint polls in strip-mined counted loops. A value of ```0``` disables strip mining. | ```0``` (```1000``` when using G1 GC and the option is left at its default) |
+| ```JeandleLoopStripMiningIter``` | uintx | Number of iterations between safepoint polls in strip-mined counted loops. This parameter controls both the batch size of loop strip mining and the budget for eliminating safepoint polls in short loops. A value of ```0``` disables strip mining. | ```0``` (```1000``` when using G1 GC and the option is left at its default) |
