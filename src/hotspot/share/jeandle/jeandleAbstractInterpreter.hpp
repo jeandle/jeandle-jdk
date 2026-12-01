@@ -456,6 +456,7 @@ class JeandleAbstractInterpreter : public StackObj {
 
   llvm::SmallVector<JeandleBasicBlock*>& bci2block() { return _block_builder->bci2block(); }
 
+  llvm::Value* load_oop_constant(ciObject* object);
   TypedValue constant_to_value(ciConstant con);
 
   // Implementation of _get* and _put* bytecodes.

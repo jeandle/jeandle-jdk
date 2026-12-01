@@ -1106,8 +1106,7 @@ void JeandleAbstractInterpreter::interpret() {
       // Setup Object Pointer
       llvm::Value* lock_obj = nullptr;
       if (_method->is_static()) {
-        llvm::Value* oop_handle = JeandleCompilation::current()->find_or_insert_oop(_method->holder()->java_mirror());
-        lock_obj = _ir_builder.CreateLoad(JeandleType::java2llvm(BasicType::T_OBJECT, *_context), oop_handle);
+        lock_obj = load_oop_constant(_method->holder()->java_mirror());
       } else {
         // Lock the "this" pointer, which is the first parameter
         lock_obj = _jvm->locals_at(0);
@@ -2150,9 +2149,7 @@ void JeandleAbstractInterpreter::invoke() {
   // Push appendix argument (MethodType, CallSite, etc.), if one.
   if (_bytecodes.has_appendix()) {
     assert(Bytecodes::has_optional_appendix(bc), "appendix only valid for invokedynamic or invokehandle");
-    llvm::Value* appendix_oop_handle = JeandleCompilation::current()->find_or_insert_oop(_bytecodes.get_appendix());
-    llvm::Value* appendix_oop = _ir_builder.CreateLoad(JeandleType::java2llvm(BasicType::T_OBJECT, *_context), appendix_oop_handle);
-    _jvm->push(T_OBJECT, appendix_oop);
+    _jvm->push(T_OBJECT, load_oop_constant(_bytecodes.get_appendix()));
   }
 
   // Special handling for signature-polymorphic methods
@@ -2320,8 +2317,8 @@ llvm::InvokeInst* JeandleAbstractInterpreter::emit_java_call(ciMethod* target,
   invoke->addFnAttr(patch_bytes_attr);
   invoke->addFnAttr(bc_attr);
   invoke->addFnAttr(declared_holder_attr);
-  if (dest == SharedRuntime::get_resolve_opt_virtual_call_stub()) {
-    assert(has_receiver, "opt virtual call must have a receiver");
+  if (has_receiver) {
+    invoke->addParamAttr(0, llvm::Attribute::NonNull);
     invoke->addParamAttr(0, llvm::Attribute::NoUndef);
   }
   if (call_type != JeandleCompiledCall::DYNAMIC_CALL) {
@@ -2682,6 +2679,14 @@ llvm::OperandBundleDef JeandleAbstractInterpreter::create_current_deopt_bundle()
   return llvm::OperandBundleDef("deopt", _jvm->deopt_args(_ir_builder, liveness, _parse_context, bci, _should_reexecute));
 }
 
+llvm::Value* JeandleAbstractInterpreter::load_oop_constant(ciObject* object) {
+  assert(object != nullptr && !object->is_null_object(), "must be a non-null constant");
+  llvm::Value* handle = JeandleCompilation::current()->find_or_insert_oop(object);
+  llvm::LoadInst* value = _ir_builder.CreateLoad(JeandleType::java2llvm(T_OBJECT, *_context), handle);
+  attach_non_null_load_metadata(value);
+  return value;
+}
+
 TypedValue JeandleAbstractInterpreter::constant_to_value(ciConstant con) {
   if (!con.is_valid()) {
     return TypedValue::null_value();
@@ -2704,9 +2709,7 @@ TypedValue JeandleAbstractInterpreter::constant_to_value(ciConstant con) {
             llvm::cast<llvm::PointerType>(JeandleType::java2llvm(BasicType::T_OBJECT, *_context)));
         return TypedValue(T_OBJECT, value);
       }
-      llvm::Value* oop_handle = JeandleCompilation::current()->find_or_insert_oop(con_obj);
-      llvm::Value* value = _ir_builder.CreateLoad(JeandleType::java2llvm(BasicType::T_OBJECT, *_context), oop_handle);
-      return TypedValue(T_OBJECT, value);
+      return TypedValue(T_OBJECT, load_oop_constant(con_obj));
     }
     default:
       Unimplemented();
@@ -2874,8 +2877,7 @@ llvm::Value* JeandleAbstractInterpreter::compute_instance_field_address(llvm::Va
 
 llvm::Value* JeandleAbstractInterpreter::compute_static_field_address(ciInstanceKlass* holder, int offset) {
   ciInstance* holder_instance = holder->java_mirror();
-  llvm::Value* holder_oop_handle = JeandleCompilation::current()->find_or_insert_oop(holder_instance);
-  llvm::Value* holder_oop = _ir_builder.CreateLoad(JeandleType::java2llvm(BasicType::T_OBJECT, *_context), holder_oop_handle);
+  llvm::Value* holder_oop = load_oop_constant(holder_instance);
   return _ir_builder.CreateInBoundsGEP(llvm::Type::getInt8Ty(*_context),
                                        holder_oop,
                                        _ir_builder.getInt64(offset));
@@ -3306,8 +3308,9 @@ JeandleAbstractInterpreter::DispatchedDest JeandleAbstractInterpreter::dispatch_
   llvm::Value* exception_oop_addr = _ir_builder.CreateIntToPtr(
       _ir_builder.getInt64((uint64_t)JavaThread::exception_oop_offset()),
       llvm::PointerType::get(*_context, llvm::jeandle::AddrSpace::TLSAddrSpace));
-  llvm::Value* exception_oop = _ir_builder.CreateLoad(
+  llvm::LoadInst* exception_oop = _ir_builder.CreateLoad(
       oop_type, exception_oop_addr, true /* is_volatile */);
+  attach_non_null_load_metadata(exception_oop);
   _ir_builder.CreateStore(
       llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(oop_type)),
       exception_oop_addr, true /* is_volatile */);
@@ -3610,11 +3613,7 @@ void JeandleAbstractInterpreter::builtin_throw(Deoptimization::DeoptReason reaso
         uncommon_trap_if_should_post_on_exceptions(reason);
       }
 
-      llvm::Value* oop_handle = JeandleCompilation::current()->find_or_insert_oop(ex_obj);
-      llvm::LoadInst* value = _ir_builder.CreateLoad(JeandleType::java2llvm(BasicType::T_OBJECT, *_context), oop_handle);
-      // The strong handle keeps the preconstructed exception alive across GC.
-      value->setMetadata(llvm::LLVMContext::MD_nonnull, llvm::MDNode::get(*_context, {}));
-      value->setMetadata(llvm::LLVMContext::MD_noundef, llvm::MDNode::get(*_context, {}));
+      llvm::Value* value = load_oop_constant(ex_obj);
 
       int offset = java_lang_Throwable::get_detailMessage_offset();
       llvm::Value* exception_oop_field_addr = compute_instance_field_address(value, offset);

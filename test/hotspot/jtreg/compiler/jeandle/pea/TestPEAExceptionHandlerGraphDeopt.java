@@ -301,13 +301,15 @@ public class TestPEAExceptionHandlerGraphDeopt {
         String dispatch = uniqueSuccessor(
                 blocks, unwindSuccessors, true, target, context,
                 "exception-dispatch");
-        String typeCheck = uniqueSuccessor(
-                blocks, unwindSuccessors, false, target, context,
-                "type-check");
-        ParsedBlock checkBlock = requireBlock(blocks, typeCheck, target, context);
-        Asserts.assertEquals(checkBlock.lines().stream()
-                        .filter(line -> line.contains("@jeandle.check_instanceof(")
-                                || line.contains("@jeandle.checkcast_nonnull_with_offset(")).count(), 1L,
+        // A proven non-null exception lets the type check share the handler block.
+        ParsedBlock checkBlock = handler;
+        if (exceptionTypeCheckCount(checkBlock) == 0) {
+            String typeCheck = uniqueSuccessor(
+                    blocks, unwindSuccessors, false, target, context,
+                    "type-check");
+            checkBlock = requireBlock(blocks, typeCheck, target, context);
+        }
+        Asserts.assertEquals(exceptionTypeCheckCount(checkBlock), 1L,
                 target + ": exact exception type check for " + context);
 
         List<String> checkSuccessors =
@@ -318,6 +320,12 @@ public class TestPEAExceptionHandlerGraphDeopt {
                 .filter(successor -> !successor.equals(dispatch))
                 .findFirst().orElseThrow();
         requireBlock(blocks, catchDestination, target, context);
+    }
+
+    private static long exceptionTypeCheckCount(ParsedBlock block) {
+        return block.lines().stream()
+                .filter(line -> line.contains("@jeandle.check_instanceof(")
+                        || line.contains("@jeandle.checkcast_nonnull_with_offset(")).count();
     }
 
     private static Map<String, ParsedBlock> parseBlocks(PEATestUtils.IRBody body) {

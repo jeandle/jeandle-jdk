@@ -45,6 +45,13 @@ void attach_allocation_result_attrs(llvm::CallBase* call) {
   call->addRetAttr(llvm::Attribute::NoUndef);
 }
 
+void attach_non_null_load_metadata(llvm::LoadInst* load) {
+  assert(load->getType()->isPointerTy(), "must load a pointer");
+  llvm::MDNode* empty = llvm::MDNode::get(load->getContext(), {});
+  load->setMetadata(llvm::LLVMContext::MD_nonnull, empty);
+  load->setMetadata(llvm::LLVMContext::MD_noundef, empty);
+}
+
 // Check if a klass is an interface type that the bytecode verifier does not enforce.
 // This includes interface instance klasses and arrays whose base element is an
 // interface (e.g., MyInterface[], MyInterface[][]). These types should not get

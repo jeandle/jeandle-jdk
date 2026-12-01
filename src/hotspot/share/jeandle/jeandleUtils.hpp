@@ -35,6 +35,7 @@ class ciType;
 
 namespace llvm {
 class CallBase;
+class LoadInst;
 class LLVMContext;
 class SubtargetFeatures;
 }
@@ -76,6 +77,10 @@ void attach_java_klass_ret_attr(llvm::CallBase* call,
 // A successful Java allocation returns a defined, non-null object. The call
 // must retain its Java exception continuation.
 void attach_allocation_result_attrs(llvm::CallBase* call);
+
+// The loaded pointer is a defined, non-null VM value on every execution of
+// this load. A later null check alone is not sufficient to establish this.
+void attach_non_null_load_metadata(llvm::LoadInst* load);
 
 void apply_vm_flag_feature_overrides(llvm::SubtargetFeatures& features);
 
