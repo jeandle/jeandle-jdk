@@ -78,10 +78,13 @@ public class UnsafeMemoryAccess {
 
     /** A small payload object with both a primitive and a reference field. */
     private static final class Payload {
+        short shortField;
+        char charField;
         int first;
         int second;
         int third;
         int fourth;
+        long longField;
         Object reference;
     }
 
@@ -90,30 +93,52 @@ public class UnsafeMemoryAccess {
 
     private long intOffset;
     private long unalignedIntOffset;
+    private long unalignedShortOffset;
+    private long unalignedCharOffset;
+    private long unalignedLongOffset;
     private long referenceOffset;
 
     private long nativeAddress;
     private long unalignedNativeAddress;
+    private long unalignedShortNativeAddress;
+    private long unalignedCharNativeAddress;
+    private long unalignedLongNativeAddress;
 
     @Setup
     public void setup() throws Exception {
         payload = new Payload();
         referenceValue = new Object();
 
+        payload.shortField = (short) 0xF201;
+        payload.charField = (char) 0xBEEF;
         payload.first = 0x01010101;
         payload.second = 0x02020202;
         payload.third = 0x03030303;
         payload.fourth = 0x04040404;
+        payload.longField = 0x0102030405060708L;
         payload.reference = referenceValue;
         INTRINSIC_PATH_PAYLOAD.first = 0x11223344;
 
         intOffset = U.objectFieldOffset(Payload.class.getDeclaredField("first"));
         unalignedIntOffset = intOffset + 1;
+        unalignedShortOffset = U.objectFieldOffset(
+                Payload.class.getDeclaredField("shortField")) + 1;
+        unalignedCharOffset = U.objectFieldOffset(
+                Payload.class.getDeclaredField("charField")) + 1;
+        unalignedLongOffset = U.objectFieldOffset(
+                Payload.class.getDeclaredField("longField")) + 1;
         referenceOffset = U.objectFieldOffset(Payload.class.getDeclaredField("reference"));
 
         nativeAddress = U.allocateMemory(64);
         unalignedNativeAddress = nativeAddress + 5;
+        unalignedShortNativeAddress = nativeAddress + 1;
+        unalignedCharNativeAddress = nativeAddress + 3;
+        unalignedLongNativeAddress = nativeAddress + 9;
 
+        U.putShortUnaligned(null, unalignedShortNativeAddress, (short) 0xF201);
+        U.putCharUnaligned(null, unalignedCharNativeAddress, (char) 0xBEEF);
+        U.putLongUnaligned(null, unalignedLongNativeAddress,
+                0x0102030405060708L);
         U.putInt(null, nativeAddress, 0x11223344);
         U.putIntUnaligned(null, unalignedNativeAddress, 0x55667788);
     }
@@ -182,11 +207,55 @@ public class UnsafeMemoryAccess {
     }
 
     @Benchmark
+    public void unalignedGetShort(Blackhole blackhole) {
+        blackhole.consume(U.getShortUnaligned(payload, unalignedShortOffset));
+        blackhole.consume(U.getShortUnaligned(null, unalignedShortNativeAddress));
+    }
+
+    @Benchmark
+    public void unalignedGetChar(Blackhole blackhole) {
+        blackhole.consume(U.getCharUnaligned(payload, unalignedCharOffset));
+        blackhole.consume(U.getCharUnaligned(null, unalignedCharNativeAddress));
+    }
+
+    @Benchmark
+    public void unalignedGetLong(Blackhole blackhole) {
+        blackhole.consume(U.getLongUnaligned(payload, unalignedLongOffset));
+        blackhole.consume(U.getLongUnaligned(null, unalignedLongNativeAddress));
+    }
+
+    @Benchmark
     public void unalignedPutInt(Blackhole blackhole) {
         U.putIntUnaligned(payload, unalignedIntOffset, 0x11223344);
         U.putIntUnaligned(null, unalignedNativeAddress, 0x11223344);
         blackhole.consume(U.getIntUnaligned(payload, unalignedIntOffset));
         blackhole.consume(U.getIntUnaligned(null, unalignedNativeAddress));
+    }
+
+    @Benchmark
+    public void unalignedPutShort(Blackhole blackhole) {
+        U.putShortUnaligned(payload, unalignedShortOffset, (short) 0xF201);
+        U.putShortUnaligned(null, unalignedShortNativeAddress, (short) 0xF201);
+        blackhole.consume(U.getShortUnaligned(payload, unalignedShortOffset));
+        blackhole.consume(U.getShortUnaligned(null, unalignedShortNativeAddress));
+    }
+
+    @Benchmark
+    public void unalignedPutChar(Blackhole blackhole) {
+        U.putCharUnaligned(payload, unalignedCharOffset, (char) 0xBEEF);
+        U.putCharUnaligned(null, unalignedCharNativeAddress, (char) 0xBEEF);
+        blackhole.consume(U.getCharUnaligned(payload, unalignedCharOffset));
+        blackhole.consume(U.getCharUnaligned(null, unalignedCharNativeAddress));
+    }
+
+    @Benchmark
+    public void unalignedPutLong(Blackhole blackhole) {
+        U.putLongUnaligned(payload, unalignedLongOffset,
+                0x0102030405060708L);
+        U.putLongUnaligned(null, unalignedLongNativeAddress,
+                0x0102030405060708L);
+        blackhole.consume(U.getLongUnaligned(payload, unalignedLongOffset));
+        blackhole.consume(U.getLongUnaligned(null, unalignedLongNativeAddress));
     }
 
     @Benchmark

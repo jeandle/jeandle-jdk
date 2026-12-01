@@ -1561,7 +1561,8 @@ static llvm::Value* load_unaligned_from_address(
   // same component size, so no component straddles the split.
 #ifdef _LP64
   if (is_unaligned && UseUnalignedAccesses &&
-      (type == T_INT || type == T_LONG)) {
+      (type == T_SHORT || type == T_CHAR ||
+       type == T_INT || type == T_LONG)) {
     llvm::Type* whole_type = unsafe_unaligned_combine_type(type, context);
     llvm::LoadInst* load = builder.CreateLoad(
         whole_type, address, "unsafe_unaligned_whole_load");
@@ -1570,7 +1571,22 @@ static llvm::Value* load_unaligned_from_address(
     // not add Java volatile ordering.
     load->setVolatile(true);
     load->setAlignment(llvm::Align(1));
-    return load;
+    switch (type) {
+      case T_SHORT:
+        return builder.CreateSExt(
+            load, JeandleType::java2llvm(type, context),
+            "unsafe_unaligned_get");
+      case T_CHAR:
+        return builder.CreateZExt(
+            load, JeandleType::java2llvm(type, context),
+            "unsafe_unaligned_get");
+      case T_INT:
+      case T_LONG:
+        return load;
+      default:
+        ShouldNotReachHere();
+        return nullptr;
+    }
   }
 #endif
 
@@ -1757,7 +1773,7 @@ static llvm::Value* load_unaligned_from_address(
 static void store_unaligned_to_address(
     llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
     llvm::Value* value, BasicType type, llvm::AtomicOrdering ordering,
-    llvm::LLVMContext& context) {
+    bool is_unaligned, llvm::LLVMContext& context) {
   llvm::Function* function = builder.GetInsertBlock()->getParent();
   llvm::Type* combine_type = unsafe_unaligned_combine_type(type, context);
   llvm::Type* i16 = llvm::Type::getInt16Ty(context);
@@ -1771,6 +1787,21 @@ static void store_unaligned_to_address(
     value = builder.CreateBitCast(value, combine_type,
                                   "unsafe_unaligned_value");
   }
+
+#ifdef _LP64
+  if (is_unaligned && UseUnalignedAccesses &&
+      (type == T_SHORT || type == T_CHAR ||
+       type == T_INT || type == T_LONG)) {
+    // The load boundary argument above also preserves component atomicity
+    // here. Volatile keeps LLVM from narrowing or splitting this into
+    // multiple target memory operations; it does not add Java volatile
+    // ordering.
+    llvm::StoreInst* store = builder.CreateStore(value, address);
+    store->setVolatile(true);
+    store->setAlignment(llvm::Align(1));
+    return;
+  }
+#endif
 
   if (type == T_SHORT || type == T_CHAR) {
     llvm::Value* even = offset_is_aligned(
@@ -1948,12 +1979,13 @@ static llvm::Value* load_unsafe_primitive_from_address(
 static void store_unsafe_primitive_to_address(
     llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
     llvm::Value* value, BasicType type, llvm::AtomicOrdering ordering,
-    uint64_t alignment, llvm::LLVMContext& context) {
+    uint64_t alignment, bool is_unaligned, llvm::LLVMContext& context) {
   if (alignment < unsafe_natural_alignment(type)) {
     assert(ordering == llvm::AtomicOrdering::Unordered,
            "unaligned Unsafe accesses stronger than plain use fallback");
     store_unaligned_to_address(
-        builder, address, offset, value, type, ordering, context);
+        builder, address, offset, value, type, ordering, is_unaligned,
+        context);
     return;
   }
 
@@ -2076,7 +2108,7 @@ void JeandleIntrinsicLowering::lower_unsafe_mixed_primitive_access(
   if (desc.is_store) {
     store_unsafe_primitive_to_address(
         builder, native_address, offset, value, desc.type, ordering,
-        alignment, context);
+        alignment, desc.unaligned, context);
   } else {
     native_result = load_unsafe_primitive_from_address(
         builder, native_address, offset, desc.type, ordering, alignment,
@@ -2091,7 +2123,7 @@ void JeandleIntrinsicLowering::lower_unsafe_mixed_primitive_access(
   if (desc.is_store) {
     store_unsafe_primitive_to_address(
         builder, heap_address, offset, value, desc.type, ordering,
-        alignment, context);
+        alignment, desc.unaligned, context);
   } else {
     heap_result = load_unsafe_primitive_from_address(
         builder, heap_address, offset, desc.type, ordering, alignment,
@@ -2220,7 +2252,7 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
     if (desc.is_store) {
       store_unsafe_primitive_to_address(
           builder, address, offset, value, desc.type, ordering, alignment,
-          context);
+          desc.unaligned, context);
     } else {
       _interp->_jvm->push(desc.type, load_unsafe_primitive_from_address(
           builder, address, offset, desc.type, ordering, alignment,
