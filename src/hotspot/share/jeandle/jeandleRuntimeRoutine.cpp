@@ -20,6 +20,7 @@
 
 #include "jeandle/jeandleCompilation.hpp"
 #include "jeandle/jeandleRuntimeRoutine.hpp"
+#include "jeandle/jeandleStringSearch.hpp"
 
 #include "jeandle/__hotspotHeadersBegin__.hpp"
 #include "classfile/javaClasses.hpp"
@@ -32,6 +33,9 @@
 #include "runtime/stubRoutines.hpp"
 #include "runtime/frame.hpp"
 #include "runtime/interfaceSupport.inline.hpp"
+#if INCLUDE_JFR
+#include "jfr/jfr.hpp"
+#endif
 #include "runtime/safepoint.hpp"
 #include "runtime/synchronizer.hpp"
 #include "runtime/vframeArray.hpp"
@@ -96,6 +100,24 @@ static bool check_jeandle_compiled_frame(JavaThread* thread) {
 }
 #endif // ASSERT
 
+JRT_LEAF(jint, JeandleRuntimeRoutine::string_indexof_linear(const uint8_t* src, jint src_count,
+                                                            const uint8_t* tgt, jint tgt_count,
+                                                            jint from, jint encoding))
+  if ((encoding & 1) != 0) {
+    const uint16_t* wide_src = reinterpret_cast<const uint16_t*>(src);
+    if ((encoding & 2) != 0) {
+      return JeandleStringSearch::index_of(wide_src, src_count,
+          reinterpret_cast<const uint16_t*>(tgt), tgt_count, from);
+    }
+    return JeandleStringSearch::index_of(wide_src, src_count, tgt, tgt_count, from);
+  }
+  if ((encoding & 2) != 0) {
+    return JeandleStringSearch::index_of(src, src_count,
+        reinterpret_cast<const uint16_t*>(tgt), tgt_count, from);
+  }
+  return JeandleStringSearch::index_of(src, src_count, tgt, tgt_count, from);
+JRT_END
+
 JRT_ENTRY_NO_ASYNC(void, JeandleRuntimeRoutine::safepoint_handler(JavaThread* current))
   RegisterMap r_map(current,
                     RegisterMap::UpdateMap::skip,
@@ -117,6 +139,12 @@ JRT_ENTRY_NO_ASYNC(void, JeandleRuntimeRoutine::safepoint_handler(JavaThread* cu
     Deoptimization::deoptimize_frame(current, trap_frame.id());
     log_info(exceptions)("deferred async exception at Jeandle safepoint");
   }
+JRT_END
+
+// The JFR update only reads Thread fields and publishes native thread-local
+// state. It neither allocates nor reaches a safepoint.
+JRT_LEAF(void, JeandleRuntimeRoutine::jfr_on_set_current_thread(JavaThread* current, oopDesc* thread_obj))
+  JFR_ONLY(Jfr::on_set_current_thread(current, thread_obj);)
 JRT_END
 
 JRT_BLOCK_ENTRY(void, JeandleRuntimeRoutine::monitor_notify(oopDesc* obj,

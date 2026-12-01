@@ -44,6 +44,34 @@
 //         ...          ,
 //      argn_type       )
 #define ALL_JEANDLE_INDIRECT_ROUTINES(def)                                          \
+  JVMTI_ONLY(def(notify_jvmti_vthread_start,                                       \
+      SharedRuntime::notify_jvmti_vthread_start,                                   \
+      llvm::Type::getVoidTy(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),\
+      llvm::Type::getInt8Ty(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace)))  \
+                                                                                   \
+  JVMTI_ONLY(def(notify_jvmti_vthread_end,                                         \
+      SharedRuntime::notify_jvmti_vthread_end,                                     \
+      llvm::Type::getVoidTy(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),\
+      llvm::Type::getInt8Ty(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace)))  \
+                                                                                   \
+  JVMTI_ONLY(def(notify_jvmti_vthread_mount,                                       \
+      SharedRuntime::notify_jvmti_vthread_mount,                                   \
+      llvm::Type::getVoidTy(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),\
+      llvm::Type::getInt8Ty(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace)))  \
+                                                                                   \
+  JVMTI_ONLY(def(notify_jvmti_vthread_unmount,                                     \
+      SharedRuntime::notify_jvmti_vthread_unmount,                                 \
+      llvm::Type::getVoidTy(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),\
+      llvm::Type::getInt8Ty(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace)))  \
+                                                                                   \
   def(safepoint_handler,                                                            \
       JeandleRuntimeRoutine::safepoint_handler,                                     \
       llvm::Type::getVoidTy(context),                                               \
@@ -179,6 +207,14 @@
 // exceptional control flow. It is emitted with both gc-leaf-function and
 // nounwind so LLVM can skip statepoint rewriting and EH edges for the call.
 #define ALL_JEANDLE_DIRECT_ROUTINES(def)                                            \
+  def(JeandleRuntime_jfr_on_set_current_thread,                                      \
+      JeandleRuntimeRoutine::jfr_on_set_current_thread,                              \
+      false,                                                                        \
+      true,                                                                         \
+      llvm::Type::getVoidTy(context),                                               \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace),    \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace)) \
+                                                                                    \
   def(os_javaTimeMillis,                                                            \
       os::javaTimeMillis,                                                           \
       false,                                                                        \
@@ -888,6 +924,18 @@ def(StubRoutines_generic_arraycopy,                                             
       llvm::Type::getInt64Ty(context),                                              \
       llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace))    \
                                                                                     \
+  def(JeandleRuntime_string_indexof_linear,                                          \
+      JeandleRuntimeRoutine::string_indexof_linear,                                  \
+      false,                                                                        \
+      true,                                                                         \
+      llvm::Type::getInt32Ty(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace), \
+      llvm::Type::getInt32Ty(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace), \
+      llvm::Type::getInt32Ty(context),                                              \
+      llvm::Type::getInt32Ty(context),                                              \
+      llvm::Type::getInt32Ty(context))                                              \
+                                                                                    \
   def(JeandleRuntime_clone,                                                         \
       JeandleRuntimeRoutine::clone,                                                 \
       false,                                                                        \
@@ -991,6 +1039,14 @@ class JeandleRuntimeRoutine : public AllStatic {
 
   ALL_JEANDLE_ASSEMBLY_ROUTINES(DEF_ASSEMBLY_ROUTINE_NAME);
 
+  // Character-data pointers remain valid throughout this allocation-free
+  // leaf. The string-indexOf kernel in template.ll reaches it through the
+  // runtime-defined address global, so it stays accessible to
+  // jeandleRuntimeDefinedJavaOps.cpp.
+  static jint string_indexof_linear(const uint8_t* src, jint src_count,
+                                    const uint8_t* tgt, jint tgt_count,
+                                    jint from, jint encoding);
+
  private:
   static llvm::StringMap<address> _routine_entry; // All the routines.
   static llvm::DenseSet<address> _gc_leaf_routines; // All the gc leaf routines.
@@ -998,6 +1054,8 @@ class JeandleRuntimeRoutine : public AllStatic {
   // C/C++ routine implementations:
 
   static void safepoint_handler(JavaThread* current);
+
+  static void jfr_on_set_current_thread(JavaThread* current, oopDesc* thread_obj);
 
   static void monitor_notify(oopDesc* obj, JavaThread* current);
   static void monitor_notify_all(oopDesc* obj, JavaThread* current);
