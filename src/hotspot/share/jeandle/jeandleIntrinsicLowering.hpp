@@ -251,6 +251,9 @@ class JeandleIntrinsicLowering : public StackObj {
   bool lower_spin_wait_hint();       // arch-specific
   bool lower_writeback0();           // arch-specific
   bool lower_writeback_sync(vmIntrinsics::ID id); // arch-specific
+  bool lower_big_integer(vmIntrinsics::ID id);
+  llvm::CallBase* emit_big_integer_stub(JeandleRuntimeCalleeFn callee,
+                                        llvm::ArrayRef<llvm::Value*> args);
   bool lower_compare_unsigned(vmIntrinsics::ID id);
   llvm::Value* klass_value_for_mirror(llvm::Value* mirror) const;
   bool lower_class_cast();
