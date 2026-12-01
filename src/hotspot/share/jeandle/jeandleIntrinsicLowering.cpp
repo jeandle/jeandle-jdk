@@ -1152,6 +1152,17 @@ bool JeandleIntrinsicLowering::lower_big_integer(vmIntrinsics::ID id) {
       JeandleRuntimeRoutine::find_routine_entry(stub_name) == nullptr) {
     return false;
   }
+  if (id == vmIntrinsics::_mulAdd) {
+    // Only this wrapper establishes the array and offset preconditions of
+    // the leaf stub. Other callers must retain the complete Java body.
+    const ciMethod* caller = _interp->_method;
+    if (strcmp(caller->holder()->name()->as_utf8(), "java/math/BigInteger") != 0 ||
+        strcmp(caller->name()->as_utf8(), "mulAdd") != 0 ||
+        strcmp(caller->signature()->as_symbol()->as_utf8(), "([I[IIII)I") != 0 ||
+        _interp->_bytecodes.get_declared_method_holder() == nullptr) {
+      return false;
+    }
+  }
 
   // Keep the invocation's original arguments live until any allocation has
   // completed. Logical peeks skip the second JVM slot of Montgomery's long.
@@ -1203,11 +1214,43 @@ bool JeandleIntrinsicLowering::lower_big_integer(vmIntrinsics::ID id) {
       args[0] = array_element0_pointer(args[0], T_INT);
       args[2] = array_element0_pointer(args[2], T_INT);
       break;
-    case vmIntrinsics::_mulAdd:
+    case vmIntrinsics::_mulAdd: {
+      llvm::SmallVector<llvm::Value*, 6> java_args(args);
+      for (int i = sig->count() - 1; i >= 0; --i) {
+        _interp->_jvm->pop(JeandleType::actual2computational(sig->type_at(i)->basic_type()));
+      }
+      llvm::BasicBlock* stub_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.stub", _interp->_llvm_func);
+      llvm::BasicBlock* nonpositive_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.nonpositive", _interp->_llvm_func);
+      llvm::BasicBlock* zero_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.zero", _interp->_llvm_func);
+      llvm::BasicBlock* java_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.java", _interp->_llvm_func);
+      llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.merge", _interp->_llvm_func);
+      b.CreateCondBr(b.CreateICmpSGT(args[3], b.getInt32(0)), stub_bb, nonpositive_bb);
+      b.SetInsertPoint(nonpositive_bb);
+      // The checked wrapper permits nonpositive lengths. MIN_VALUE - 1
+      // wraps to MAX_VALUE in the Java loop and must retain its exception.
+      b.CreateCondBr(b.CreateICmpEQ(args[3], b.getInt32(min_jint)), java_bb, zero_bb);
+      b.SetInsertPoint(zero_bb);
+      b.CreateBr(merge_bb);
+      b.SetInsertPoint(stub_bb);
       args[2] = b.CreateSub(_interp->emit_array_length(args[0]), args[2], "mulAdd.offset");
       args[0] = array_element0_pointer(args[0], T_INT);
       args[1] = array_element0_pointer(args[1], T_INT);
-      break;
+      llvm::CallBase* carry = emit_big_integer_stub(callee_fn, args);
+      llvm::BasicBlock* stub_tail = b.GetInsertBlock();
+      b.CreateBr(merge_bb);
+      b.SetInsertPoint(java_bb);
+      llvm::Value* merged = merge_with_java_fallback(
+          {b.getInt32(0), carry}, {zero_bb, stub_tail}, merge_bb, java_args,
+          /*has_receiver=*/false, "mulAdd.result");
+      RETURN_ON_JEANDLE_ERROR(true);
+      _interp->_jvm->ipush(merged);
+      return true;
+    }
     case vmIntrinsics::_montgomeryMultiply:
     case vmIntrinsics::_montgomerySquare:
       result = args.back();
@@ -1218,10 +1261,26 @@ bool JeandleIntrinsicLowering::lower_big_integer(vmIntrinsics::ID id) {
       }
       break;
     case vmIntrinsics::_bigIntegerRightShiftWorker:
-    case vmIntrinsics::_bigIntegerLeftShiftWorker:
+    case vmIntrinsics::_bigIntegerLeftShiftWorker: {
+      llvm::BasicBlock* stub_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "bigInteger.shift.stub", _interp->_llvm_func);
+      llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "bigInteger.shift.done", _interp->_llvm_func);
+      // Both workers perform no array access for zero iterations. Keep the
+      // branch visible to inlining and LLVM even when the count is dynamic.
+      b.CreateCondBr(b.CreateICmpEQ(args[4], b.getInt32(0)), done_bb, stub_bb);
+      b.SetInsertPoint(stub_bb);
       args[0] = array_element0_pointer(args[0], T_INT);
       args[1] = array_element0_pointer(args[1], T_INT);
-      break;
+      emit_big_integer_stub(callee_fn, args);
+      b.CreateBr(done_bb);
+      b.SetInsertPoint(done_bb);
+      _interp->_block->set_tail_llvm_block(done_bb);
+      for (int i = sig->count() - 1; i >= 0; --i) {
+        _interp->_jvm->pop(JeandleType::actual2computational(sig->type_at(i)->basic_type()));
+      }
+      return true;
+    }
     default:
       ShouldNotReachHere();
   }

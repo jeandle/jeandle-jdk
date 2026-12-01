@@ -170,11 +170,13 @@ public class TestBigIntegerIntrinsics {
         }
         check(gcCount() > gcBefore, "GC did not occur");
         for (Method method : methods) check(wb.isMethodCompiled(method), "lost compiled wrapper: " + method);
+        mulAddBoundaries();
         allocationGC();
         System.out.println("BigInteger assertions passed after compilation; GC=" + (gcCount() - gcBefore));
         allocationException();
         for (Method method : methods) wb.deoptimizeMethod(method);
         arithmetic();
+        mulAddBoundaries();
         exceptions();
         System.out.println("BigInteger assertions passed after explicit deoptimization");
     }
@@ -334,6 +336,35 @@ public class TestBigIntegerIntrinsics {
             call(0, null, new int[1], 2, new int[1], 1, null);
             throw new AssertionError("missing multiply bounds exception");
         } catch (ArrayIndexOutOfBoundsException expected) { }
+    }
+
+    private static void mulAddBoundaries() throws Exception {
+        int[] in = {0x80000000, -1};
+        for (int len : new int[]{0, -1, -2, Integer.MIN_VALUE + 1, Integer.MIN_VALUE}) {
+            for (int offset : new int[]{0, 1}) {
+                for (int k : new int[]{0, -1, Integer.MIN_VALUE}) {
+                    int[] out = {0x76543210, -1, 0x80000000};
+                    int[] original = out.clone();
+                    try {
+                        int carry = (int) call(2, null, out, in, offset, len, k);
+                        check(len != Integer.MIN_VALUE && carry == 0, "mulAdd nonpositive length=" + len);
+                    } catch (ArrayIndexOutOfBoundsException expected) {
+                        check(len == Integer.MIN_VALUE, "unexpected mulAdd bounds exception length=" + len);
+                    }
+                    check(Arrays.equals(out, original), "mulAdd nonpositive length wrote output: " + len);
+                    check(Arrays.equals(in, new int[]{0x80000000, -1}), "mulAdd wrote input");
+                }
+            }
+        }
+        // Argument validation still runs before the empty Java loop.
+        try {
+            call(2, null, new int[2], in, -1, -1, -1);
+            throw new AssertionError("missing mulAdd negative offset exception");
+        } catch (IllegalArgumentException expected) { }
+        try {
+            call(2, null, new int[2], null, 0, -1, -1);
+            throw new AssertionError("missing mulAdd null input exception");
+        } catch (NullPointerException expected) { }
     }
 
     private static int[] product(int[] x, int[] y, int[] destination) {
