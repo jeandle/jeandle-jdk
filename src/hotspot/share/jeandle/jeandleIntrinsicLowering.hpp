@@ -153,6 +153,10 @@ class JeandleIntrinsicLowering : public StackObj {
   // cannot be lowered (caller should fall back to normal invoke).
   bool lower(vmIntrinsics::ID id, const ciMethod* target);
 
+  // Emit a guarded method-entry fast path, retaining the inlinee bytecodes
+  // for inputs outside the intrinsic's supported domain.
+  bool lower_inlinee();
+
   // Is this intrinsic ID one that Jeandle knows how to lower?
   static bool is_supported(vmIntrinsics::ID id);
 
@@ -300,6 +304,9 @@ class JeandleIntrinsicLowering : public StackObj {
   bool lower_spin_wait_hint();       // arch-specific
   bool lower_writeback0();           // arch-specific
   bool lower_writeback_sync(vmIntrinsics::ID id); // arch-specific
+  bool lower_big_integer(vmIntrinsics::ID id);
+  llvm::CallBase* emit_big_integer_stub(JeandleRuntimeCalleeFn callee,
+                                        llvm::ArrayRef<llvm::Value*> args);
   bool lower_compare_unsigned(vmIntrinsics::ID id);
   llvm::Value* klass_value_for_mirror(llvm::Value* mirror) const;
   bool lower_class_cast();
@@ -313,14 +320,22 @@ class JeandleIntrinsicLowering : public StackObj {
   bool lower_divide_unsigned(vmIntrinsics::ID id);
   bool lower_remainder_unsigned(vmIntrinsics::ID id);
   bool lower_multiply_high(vmIntrinsics::ID id);
+  bool lower_update_crc32();
+  bool lower_update_checksum(vmIntrinsics::ID id);
+  bool lower_base64(vmIntrinsics::ID id);
   bool lower_digestBase_implCompress(vmIntrinsics::ID id);
   bool lower_digestBase_implCompressMB();
 
-  // ---- shared crypto-intrinsic helpers ----
+  // ---- shared stub-intrinsic helpers ----
   llvm::CallBase* emit_crypto_stub(JeandleRuntimeCalleeFn callee,
                                    llvm::ArrayRef<llvm::Value*> args);
+  // HotSpot leaf stubs access only memory reachable from their pointer
+  // arguments (read, plus write when `writes`) and VM-owned constant tables
+  // that IR cannot name. Input and output buffers may alias, so no argument
+  // is marked noalias.
+  static void set_stub_memory_effects(llvm::CallBase* call, bool writes);
   // Descriptor for one Java parameter slot in expect_signature.
-  enum class SigKind { ByteArray, IntArray, LongArray, Int, Object };
+  enum class SigKind { ByteArray, IntArray, LongArray, Int, Long, Boolean, Object };
   // Validate that sig's parameters match `params` in arity and per-slot
   // kinds, and that the return basic type is `ret`. Array kinds also require
   // the exact array element signature name ("[B"/"[I"/"[J"); a T_ILLEGAL
@@ -379,6 +394,8 @@ class JeandleIntrinsicLowering : public StackObj {
   bool lower_unsafe_allocate_array();
   bool lower_unsafe_allocate_instance();
   bool lower_object_notify(vmIntrinsics::ID id);
+  bool lower_object_size();
+  bool lower_jvmti_notify(vmIntrinsics::ID id);
   bool lower_vectorized_mismatch();
   // ArraysSupport.vectorizedHashCode: forwards all five arguments to the
   // jeandle.vectorized_hashcode JavaOp after validating a constant basicType.
@@ -388,6 +405,8 @@ class JeandleIntrinsicLowering : public StackObj {
   // UTF16 values in the platform's native byte order.
   bool lower_string_char_access(bool is_store);
   bool lower_string_intrinsic(vmIntrinsics::ID id);
+  bool lower_character_intrinsic(vmIntrinsics::ID id);
+  llvm::Value* lower_character_predicate(vmIntrinsics::ID id, llvm::Value* ch);
   bool lower_arrays_copy_of(bool is_copy_of_range);
   bool lower_object_clone();
   void emit_clone_copy(llvm::Value* src_base,

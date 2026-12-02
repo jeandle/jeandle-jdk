@@ -76,7 +76,7 @@ public class TestPowDouble {
 
         // Run 3: LLVM-only mode (-XX:-JeandleUseHotspotIntrinsics). The
         // compiled code calls llvm.pow, which lowers to the host libm, while
-        // the reference stays on the fdlibm-based interpreter entry: random
+        // the reference uses interpreted StrictMath.pow (fdlibm): random
         // results are compared with a 2 ulp tolerance, the special-value
         // table still exactly.
         String llvmDump = Files.createTempDirectory("jeandle_test_pow_llvm").toString();
@@ -264,10 +264,12 @@ public class TestPowDouble {
             // In the stub and SharedRuntime modes the compiled code and the
             // interpreted reference call the very same dpow routine, so every
             // result must match bit for bit. In llvm mode the compiled side
-            // uses the host libm, so only the special-value table is exact
-            // and random pairs get a 2 ulp tolerance.
+            // uses the host libm and the reference uses StrictMath.pow, so
+            // only the special-value table is exact and random pairs get a
+            // 2 ulp tolerance.
             boolean bitExact = !args[0].equals("llvm");
             checkSpecialTable(bitExact);
+            checkLargeExponents(bitExact);
             checkRandomPairs(bitExact);
             checkPow2(bitExact);
             checkPowHalf(bitExact);
@@ -316,7 +318,7 @@ public class TestPowDouble {
                             + computed + " (" + bits(computed) + ")");
         }
 
-        // 2 ulp tolerance against the interpreted reference for the llvm
+        // 2 ulp tolerance against interpreted StrictMath.pow for the llvm
         // mode, where llvm.pow lowers to the host libm's pow.
         private static void checkUlp(String what, double computed, double ref) {
             if (Double.isNaN(ref)) {
@@ -436,7 +438,7 @@ public class TestPowDouble {
                     continue;
                 }
                 check("pow[" + i + "](" + base + ", " + exp + ")",
-                        double_pow(base, exp), expected, ref_double_pow(base, exp), bitExact);
+                        double_pow(base, exp), expected, ref_double_pow(base, exp, bitExact), bitExact);
             }
 
             if (!bitExact) {
@@ -457,17 +459,39 @@ public class TestPowDouble {
             }
         }
 
+        private static void checkLargeExponents(boolean bitExact) {
+            double[] exponents = {
+                2407166124696126d,
+                0x1.0p51 - 1, 0x1.0p51, 0x1.0p51 + 1,
+                0x1.0p52 - 1, 0x1.0p52, 0x1.0p52 + 1,
+                0x1.0p53 - 1, 0x1.0p53, 0x1.0p53 + 2,
+            };
+            double[] bases = {-0.0d, Double.NEGATIVE_INFINITY, -1.0d, -2.0d, -0.5d};
+            for (double base : bases) {
+                for (double exp : exponents) {
+                    for (double y : new double[] {exp, -exp}) {
+                        checkPair("large exponent pow (" + base + ", " + y + ")",
+                                base, y, bitExact);
+                    }
+                }
+            }
+        }
+
+        private static void checkPair(String what, double base, double exp, boolean bitExact) {
+            if (bitExact) {
+                checkBits(what, double_pow(base, exp), ref_double_pow(base, exp, bitExact));
+            } else {
+                checkUlp(what, double_pow(base, exp), ref_double_pow(base, exp, bitExact));
+            }
+        }
+
         private static void checkRandomPairs(boolean bitExact) {
             Random random = new Random();
             for (int i = 0; i < 1000; i++) {
                 double base = randomDouble(random);
                 double exp = randomDouble(random);
                 String what = "random pow " + i + " (" + base + ", " + exp + ")";
-                if (bitExact) {
-                    checkBits(what, double_pow(base, exp), ref_double_pow(base, exp));
-                } else {
-                    checkUlp(what, double_pow(base, exp), ref_double_pow(base, exp));
-                }
+                checkPair(what, base, exp, bitExact);
             }
         }
 
@@ -498,13 +522,13 @@ public class TestPowDouble {
                 double x = values[i];
                 String what = "pow2(" + x + ")";
                 checkSpec(what, double_pow2(x), x * x);
-                checkBits(what, double_pow2(x), ref_double_pow(x, 2.0d));
+                checkBits(what, double_pow2(x), ref_double_pow(x, 2.0d, bitExact));
             }
             Random random = new Random();
             for (int i = 0; i < 1000; i++) {
                 double x = randomDouble(random);
                 checkBits("random pow2 " + i + " (" + x + ")",
-                        double_pow2(x), ref_double_pow(x, 2.0d));
+                        double_pow2(x), ref_double_pow(x, 2.0d, bitExact));
             }
         }
 
@@ -534,10 +558,10 @@ public class TestPowDouble {
                 double expected = table[i][1];
                 String what = "pow_half(" + x + ")";
                 if (bitExact) {
-                    check(what, double_pow_half(x), expected, ref_double_pow(x, 0.5d), true);
+                    check(what, double_pow_half(x), expected, ref_double_pow(x, 0.5d, bitExact), true);
                 } else {
                     checkValue(what, double_pow_half(x), expected);
-                    checkValue(what, double_pow_half(x), ref_double_pow(x, 0.5d));
+                    checkValue(what, double_pow_half(x), ref_double_pow(x, 0.5d, bitExact));
                 }
             }
             Random random = new Random();
@@ -548,16 +572,16 @@ public class TestPowDouble {
                     // Both sides run the same dpow routine, which returns
                     // sqrt(x) for a non-negative base: bit-exact everywhere,
                     // NaN payloads included.
-                    checkBits(what, double_pow_half(x), ref_double_pow(x, 0.5d));
+                    checkBits(what, double_pow_half(x), ref_double_pow(x, 0.5d, bitExact));
                 } else {
                     // llvm mode performs no 0.5 specialization (no runtime
                     // entry), so the compiled side is the host libm's
-                    // pow(x, 0.5) while the reference runs the interpreter's
-                    // fdlibm port -- two implementations, compared with the
+                    // pow(x, 0.5) while the reference runs interpreted
+                    // StrictMath.pow -- two implementations, compared with the
                     // ulp tolerance. checkUlp still demands exact agreement
                     // for the zeros and infinities and NaN for the negative
                     // and NaN bases.
-                    checkUlp(what, double_pow_half(x), ref_double_pow(x, 0.5d));
+                    checkUlp(what, double_pow_half(x), ref_double_pow(x, 0.5d, bitExact));
                 }
             }
         }
@@ -580,9 +604,9 @@ public class TestPowDouble {
             for (int i = 0; i < values.length; i++) {
                 double x = values[i];
                 checkBits("pow_zero(+0.0)(" + x + ")",
-                        double_pow_zero(x), ref_double_pow(x, +0.0d));
+                        double_pow_zero(x), ref_double_pow(x, +0.0d, bitExact));
                 checkBits("pow_zero(-0.0)(" + x + ")",
-                        double_pow_negzero(x), ref_double_pow(x, -0.0d));
+                        double_pow_negzero(x), ref_double_pow(x, -0.0d, bitExact));
             }
         }
 
@@ -603,7 +627,7 @@ public class TestPowDouble {
             for (double x : values) {
                 for (boolean cond : new boolean[] {false, true}) {
                     checkBits("pow_phi(" + x + ", " + cond + ")",
-                            double_pow_phi(x, cond), ref_double_pow(x, 2.0d));
+                            double_pow_phi(x, cond), ref_double_pow(x, 2.0d, bitExact));
                 }
             }
         }
@@ -637,10 +661,11 @@ public class TestPowDouble {
             return Math.pow(a, e);
         }
 
-        // Not listed in the CompileCommand, so these stay interpreted and
-        // act as the reference implementation.
-        public static double ref_double_pow(double a, double b) {
-            return Math.pow(a, b);
+        // Keep the reference interpreted. Runtime-backed modes require the
+        // same Math.pow entry for bit-exact checks. LLVM mode uses fdlibm
+        // directly through StrictMath.pow, independently of platform stubs.
+        public static double ref_double_pow(double a, double b, boolean bitExact) {
+            return bitExact ? Math.pow(a, b) : StrictMath.pow(a, b);
         }
     }
 }
