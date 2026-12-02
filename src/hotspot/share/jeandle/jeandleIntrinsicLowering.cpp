@@ -48,6 +48,7 @@
 #include "ci/ciMethod.hpp"
 #include "ci/ciSignature.hpp"
 #include "ci/ciSymbol.hpp"
+#include "ci/ciTypeArrayKlass.hpp"
 #include "classfile/vmClasses.hpp"
 #include "classfile/javaClasses.hpp"
 #include "classfile/vmIntrinsics.hpp"
@@ -99,7 +100,7 @@ void apply_memory_attr(llvm::CallBase* call, const CallSiteAttributeMetadata& at
   }
 }
 
-// Native word width of the crypto/digest stub ABI. jeandleRuntimeRoutine.hpp
+// Native word width of the platform stub ABI. jeandleRuntimeRoutine.hpp
 // declares integer arguments with BitsPerWord, so conversions from Java ints
 // target that exact type rather than a data-layout pointer width; a mismatch
 // between the two would be caught by the IR builder at the call site.
@@ -456,6 +457,18 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     case vmIntrinsics::_equalsC:
       return true;
 
+    // Checksums and Base64 use conditionally generated platform stubs.
+    case vmIntrinsics::_updateCRC32:
+    case vmIntrinsics::_updateBytesCRC32:
+    case vmIntrinsics::_updateByteBufferCRC32:
+    case vmIntrinsics::_updateBytesCRC32C:
+    case vmIntrinsics::_updateDirectByteBufferCRC32C:
+    case vmIntrinsics::_updateBytesAdler32:
+    case vmIntrinsics::_updateByteBufferAdler32:
+    case vmIntrinsics::_base64_encodeBlock:
+    case vmIntrinsics::_base64_decodeBlock:
+      return true;
+
     // Single-block digest compression (MD5 and the SHA family).
     // Availability is checked again by the
     // lowering because platform stubs are generated conditionally.
@@ -481,6 +494,15 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     case vmIntrinsics::_ghash_processBlocks:
     case vmIntrinsics::_chacha20Block:
     case vmIntrinsics::_poly1305_processBlocks:
+      return true;
+
+    case vmIntrinsics::_multiplyToLen:
+    case vmIntrinsics::_squareToLen:
+    case vmIntrinsics::_mulAdd:
+    case vmIntrinsics::_montgomeryMultiply:
+    case vmIntrinsics::_montgomerySquare:
+    case vmIntrinsics::_bigIntegerRightShiftWorker:
+    case vmIntrinsics::_bigIntegerLeftShiftWorker:
       return true;
 
     // StringUTF16 trusted single-code-unit access
@@ -899,12 +921,35 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     case vmIntrinsics::_equalsC:
       return lower_arrayequals(T_CHAR);
 
+    case vmIntrinsics::_updateCRC32:
+      return lower_update_crc32();
+    case vmIntrinsics::_updateBytesCRC32:
+    case vmIntrinsics::_updateByteBufferCRC32:
+    case vmIntrinsics::_updateBytesCRC32C:
+    case vmIntrinsics::_updateDirectByteBufferCRC32C:
+    case vmIntrinsics::_updateBytesAdler32:
+    case vmIntrinsics::_updateByteBufferAdler32:
+      return lower_update_checksum(id);
+
+    case vmIntrinsics::_base64_encodeBlock:
+    case vmIntrinsics::_base64_decodeBlock:
+      return lower_base64(id);
+
     case vmIntrinsics::_md5_implCompress:
     case vmIntrinsics::_sha_implCompress:
     case vmIntrinsics::_sha2_implCompress:
     case vmIntrinsics::_sha5_implCompress:
     case vmIntrinsics::_sha3_implCompress:
       return lower_digestBase_implCompress(id);
+
+    case vmIntrinsics::_multiplyToLen:
+    case vmIntrinsics::_squareToLen:
+    case vmIntrinsics::_mulAdd:
+    case vmIntrinsics::_montgomeryMultiply:
+    case vmIntrinsics::_montgomerySquare:
+    case vmIntrinsics::_bigIntegerRightShiftWorker:
+    case vmIntrinsics::_bigIntegerLeftShiftWorker:
+      return lower_big_integer(id);
 
     // Multi-block digest compression (per-receiver-algorithm guarded).
     case vmIntrinsics::_digestBase_implCompressMB:
@@ -990,7 +1035,7 @@ llvm::CallBase* JeandleIntrinsicLowering::emit_callsite(llvm::FunctionCallee cal
     apply_memory_attr(site, attrs);
   }
   annotate_call(site, attrs, is_gc_leaf_entry);
-  if (_target != nullptr) {
+  if (_target != nullptr && site->getType()->isPointerTy()) {
     attach_java_klass_ret_attr(site,
                                _target->signature()->return_type(),
                                *_interp->_context);
@@ -1111,9 +1156,396 @@ bool JeandleIntrinsicLowering::lower_pow() {
 }
 
 // =============================================================================
-// lower_digestBase_implCompress — single-block digest compression (MD5/SHA)
+// BigInteger limb operations
 // =============================================================================
 
+llvm::CallBase* JeandleIntrinsicLowering::emit_big_integer_stub(
+    JeandleRuntimeCalleeFn callee_fn, llvm::ArrayRef<llvm::Value*> args) {
+  llvm::FunctionCallee callee = callee_fn(_interp->_module);
+  llvm::SmallVector<llvm::Value*, 6> stub_args(args);
+  for (unsigned i = 0; i < stub_args.size(); ++i) {
+    if (stub_args[i]->getType()->isIntegerTy()) {
+      // Assembler stubs can consume complete registers. Lengths and indices
+      // are nonnegative; a multiplier limb retains its unsigned bit pattern.
+      stub_args[i] = _interp->_ir_builder.CreateZExtOrTrunc(
+          stub_args[i], callee.getFunctionType()->getParamType(i));
+    }
+  }
+  static constexpr CallSiteAttributeMetadata attrs = {CTRL_NONE, MEM_READ | MEM_WRITE};
+  return emit_callsite(callee, llvm::CallingConv::C, stub_args, attrs,
+                       /*is_gc_leaf_entry=*/true);
+}
+
+bool JeandleIntrinsicLowering::lower_big_integer(vmIntrinsics::ID id) {
+  const char* stub_name = nullptr;
+  JeandleRuntimeCalleeFn callee_fn = nullptr;
+  llvm::SmallVector<SigKind, 6> kinds;
+  BasicType return_type = T_ARRAY;
+  switch (id) {
+    case vmIntrinsics::_multiplyToLen:
+      stub_name = "StubRoutines_multiplyToLen";
+      callee_fn = &JeandleRuntimeRoutine::StubRoutines_multiplyToLen_callee;
+      kinds = {SigKind::IntArray, SigKind::Int, SigKind::IntArray, SigKind::Int, SigKind::IntArray};
+      break;
+    case vmIntrinsics::_squareToLen:
+      stub_name = "StubRoutines_squareToLen";
+      callee_fn = &JeandleRuntimeRoutine::StubRoutines_squareToLen_callee;
+      kinds = {SigKind::IntArray, SigKind::Int, SigKind::IntArray, SigKind::Int};
+      break;
+    case vmIntrinsics::_mulAdd:
+      stub_name = "StubRoutines_mulAdd";
+      callee_fn = &JeandleRuntimeRoutine::StubRoutines_mulAdd_callee;
+      kinds = {SigKind::IntArray, SigKind::IntArray, SigKind::Int, SigKind::Int, SigKind::Int};
+      return_type = T_INT;
+      break;
+    case vmIntrinsics::_montgomeryMultiply:
+      stub_name = "StubRoutines_montgomeryMultiply";
+      callee_fn = &JeandleRuntimeRoutine::StubRoutines_montgomeryMultiply_callee;
+      kinds = {SigKind::IntArray, SigKind::IntArray, SigKind::IntArray,
+               SigKind::Int, SigKind::Long, SigKind::IntArray};
+      break;
+    case vmIntrinsics::_montgomerySquare:
+      stub_name = "StubRoutines_montgomerySquare";
+      callee_fn = &JeandleRuntimeRoutine::StubRoutines_montgomerySquare_callee;
+      kinds = {SigKind::IntArray, SigKind::IntArray, SigKind::Int, SigKind::Long, SigKind::IntArray};
+      break;
+    case vmIntrinsics::_bigIntegerRightShiftWorker:
+    case vmIntrinsics::_bigIntegerLeftShiftWorker:
+      if (id == vmIntrinsics::_bigIntegerRightShiftWorker) {
+        stub_name = "StubRoutines_bigIntegerRightShift";
+        callee_fn = &JeandleRuntimeRoutine::StubRoutines_bigIntegerRightShift_callee;
+      } else {
+        stub_name = "StubRoutines_bigIntegerLeftShift";
+        callee_fn = &JeandleRuntimeRoutine::StubRoutines_bigIntegerLeftShift_callee;
+      }
+      kinds = {SigKind::IntArray, SigKind::IntArray, SigKind::Int, SigKind::Int, SigKind::Int};
+      return_type = T_VOID;
+      break;
+    default:
+      return false;
+  }
+  ciSignature* sig = _target->signature();
+  if (!_target->is_static() || !expect_signature(sig, kinds, return_type) ||
+      JeandleRuntimeRoutine::find_routine_entry(stub_name) == nullptr) {
+    return false;
+  }
+  if (id == vmIntrinsics::_mulAdd) {
+    // Only this wrapper establishes the array and offset preconditions of
+    // the leaf stub. Other callers must retain the complete Java body.
+    const ciMethod* caller = _interp->_method;
+    if (strcmp(caller->holder()->name()->as_utf8(), "java/math/BigInteger") != 0 ||
+        strcmp(caller->name()->as_utf8(), "mulAdd") != 0 ||
+        strcmp(caller->signature()->as_symbol()->as_utf8(), "([I[IIII)I") != 0 ||
+        _interp->_bytecodes.get_declared_method_holder() == nullptr) {
+      return false;
+    }
+  }
+
+  // Keep the invocation's original arguments live until any allocation has
+  // completed. Logical peeks skip the second JVM slot of Montgomery's long.
+  llvm::SmallVector<llvm::Value*, 6> args;
+  for (unsigned i = 0; i < kinds.size(); ++i) {
+    args.push_back(_interp->_jvm->peek_value(kinds.size() - i - 1).value());
+  }
+  llvm::IRBuilder<>& b = _interp->_ir_builder;
+  llvm::Value* result = nullptr;
+  switch (id) {
+    case vmIntrinsics::_multiplyToLen: {
+      llvm::Value* required = b.CreateAdd(args[1], args[3], "multiply.required");
+      llvm::Value* z = args[4];
+      llvm::BasicBlock* capacity_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "multiply.capacity", _interp->_llvm_func);
+      llvm::BasicBlock* allocate_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "multiply.allocate", _interp->_llvm_func);
+      llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "multiply.merge", _interp->_llvm_func);
+      b.CreateCondBr(b.CreateIsNull(z), allocate_bb, capacity_bb);
+      b.SetInsertPoint(capacity_bb);
+      b.CreateCondBr(b.CreateICmpSLT(_interp->emit_array_length(z), required), allocate_bb, merge_bb);
+      b.SetInsertPoint(allocate_bb);
+      llvm::InvokeInst* allocated;
+      {
+        JeandlePreserveReexecuteState reexecute_scope(_interp);
+        _interp->_should_reexecute = true;
+        ciTypeArrayKlass* array_klass = ciTypeArrayKlass::make(T_INT);
+        allocated = _interp->emit_jeandle_newarray(klass_constant_pointer(array_klass), required,
+                                                  nullptr, /*deoptimize_on_exception=*/true);
+        RETURN_ON_JEANDLE_ERROR(true);
+      }
+      llvm::BasicBlock* allocated_bb = b.GetInsertBlock();
+      b.CreateBr(merge_bb);
+      b.SetInsertPoint(merge_bb);
+      _interp->_block->set_tail_llvm_block(merge_bb);
+      llvm::PHINode* z_result = b.CreatePHI(z->getType(), 2, "multiply.result");
+      z_result->addIncoming(z, capacity_bb);
+      z_result->addIncoming(allocated, allocated_bb);
+      result = z_result;
+      // Form derived pointers only after the allocation's possible GC.
+      args = {array_element0_pointer(args[0], T_INT), args[1],
+              array_element0_pointer(args[2], T_INT), args[3],
+              array_element0_pointer(result, T_INT), required};
+      break;
+    }
+    case vmIntrinsics::_squareToLen:
+      result = args[2];
+      args[0] = array_element0_pointer(args[0], T_INT);
+      args[2] = array_element0_pointer(args[2], T_INT);
+      break;
+    case vmIntrinsics::_mulAdd: {
+      llvm::SmallVector<llvm::Value*, 6> java_args(args);
+      for (int i = sig->count() - 1; i >= 0; --i) {
+        _interp->_jvm->pop(JeandleType::actual2computational(sig->type_at(i)->basic_type()));
+      }
+      llvm::BasicBlock* stub_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.stub", _interp->_llvm_func);
+      llvm::BasicBlock* nonpositive_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.nonpositive", _interp->_llvm_func);
+      llvm::BasicBlock* zero_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.zero", _interp->_llvm_func);
+      llvm::BasicBlock* java_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.java", _interp->_llvm_func);
+      llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.merge", _interp->_llvm_func);
+      b.CreateCondBr(b.CreateICmpSGT(args[3], b.getInt32(0)), stub_bb, nonpositive_bb);
+      b.SetInsertPoint(nonpositive_bb);
+      // The checked wrapper permits nonpositive lengths. MIN_VALUE - 1
+      // wraps to MAX_VALUE in the Java loop and must retain its exception.
+      b.CreateCondBr(b.CreateICmpEQ(args[3], b.getInt32(min_jint)), java_bb, zero_bb);
+      b.SetInsertPoint(zero_bb);
+      b.CreateBr(merge_bb);
+      b.SetInsertPoint(stub_bb);
+      args[2] = b.CreateSub(_interp->emit_array_length(args[0]), args[2], "mulAdd.offset");
+      args[0] = array_element0_pointer(args[0], T_INT);
+      args[1] = array_element0_pointer(args[1], T_INT);
+      llvm::CallBase* carry = emit_big_integer_stub(callee_fn, args);
+      llvm::BasicBlock* stub_tail = b.GetInsertBlock();
+      b.CreateBr(merge_bb);
+      b.SetInsertPoint(java_bb);
+      llvm::Value* merged = merge_with_java_fallback(
+          {b.getInt32(0), carry}, {zero_bb, stub_tail}, merge_bb, java_args,
+          /*has_receiver=*/false, "mulAdd.result");
+      RETURN_ON_JEANDLE_ERROR(true);
+      _interp->_jvm->ipush(merged);
+      return true;
+    }
+    case vmIntrinsics::_montgomeryMultiply:
+    case vmIntrinsics::_montgomerySquare:
+      result = args.back();
+      for (unsigned i = 0; i < kinds.size(); ++i) {
+        if (kinds[i] == SigKind::IntArray) {
+          args[i] = array_element0_pointer(args[i], T_INT);
+        }
+      }
+      break;
+    case vmIntrinsics::_bigIntegerRightShiftWorker:
+    case vmIntrinsics::_bigIntegerLeftShiftWorker: {
+      llvm::BasicBlock* stub_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "bigInteger.shift.stub", _interp->_llvm_func);
+      llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "bigInteger.shift.done", _interp->_llvm_func);
+      // Both workers perform no array access for zero iterations. Keep the
+      // branch visible to inlining and LLVM even when the count is dynamic.
+      b.CreateCondBr(b.CreateICmpEQ(args[4], b.getInt32(0)), done_bb, stub_bb);
+      b.SetInsertPoint(stub_bb);
+      args[0] = array_element0_pointer(args[0], T_INT);
+      args[1] = array_element0_pointer(args[1], T_INT);
+      emit_big_integer_stub(callee_fn, args);
+      b.CreateBr(done_bb);
+      b.SetInsertPoint(done_bb);
+      _interp->_block->set_tail_llvm_block(done_bb);
+      for (int i = sig->count() - 1; i >= 0; --i) {
+        _interp->_jvm->pop(JeandleType::actual2computational(sig->type_at(i)->basic_type()));
+      }
+      return true;
+    }
+    default:
+      ShouldNotReachHere();
+  }
+  for (int i = sig->count() - 1; i >= 0; --i) {
+    _interp->_jvm->pop(JeandleType::actual2computational(sig->type_at(i)->basic_type()));
+  }
+  llvm::CallBase* call = emit_big_integer_stub(callee_fn, args);
+  if (return_type == T_ARRAY) {
+    _interp->_jvm->apush(result);
+  } else if (return_type == T_INT) {
+    _interp->_jvm->ipush(call);
+  }
+  return true;
+}
+
+// =============================================================================
+// Checksums and Base64
+// =============================================================================
+
+bool JeandleIntrinsicLowering::lower_update_crc32() {
+  if (!_target->is_static() ||
+      !expect_signature(_target->signature(), {SigKind::Int, SigKind::Int}, T_INT) ||
+      StubRoutines::crc_table_addr() == nullptr) {
+    return false;
+  }
+
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::Value* byte = _interp->_jvm->ipop();
+  llvm::Value* crc = builder.CreateNot(_interp->_jvm->ipop());
+  llvm::Value* index = builder.CreateAnd(builder.CreateXor(crc, byte), builder.getInt32(0xff));
+  llvm::Type* table_type = llvm::PointerType::get(
+      *_interp->_context, llvm::jeandle::AddrSpace::CHeapAddrSpace);
+  llvm::Value* table = builder.CreateIntToPtr(
+      builder.getInt64((intptr_t)StubRoutines::crc_table_addr()), table_type);
+  llvm::Value* element = builder.CreateInBoundsGEP(
+      builder.getInt32Ty(), table, builder.CreateZExt(index, native_word_type(*_interp->_context)));
+  llvm::LoadInst* value = builder.CreateLoad(builder.getInt32Ty(), element, "crc32.byte.value");
+  // The table is a const array fixed before any Java code runs.
+  value->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(*_interp->_context, {}));
+  _interp->_jvm->ipush(builder.CreateNot(
+      builder.CreateXor(value, builder.CreateLShr(crc, builder.getInt32(8)))));
+  return true;
+}
+
+bool JeandleIntrinsicLowering::lower_update_checksum(vmIntrinsics::ID id) {
+  bool direct;
+  bool crc32c = false;
+  const char* stub_name;
+  JeandleRuntimeCalleeFn callee;
+  switch (id) {
+    case vmIntrinsics::_updateBytesCRC32:
+      direct = false;
+      stub_name = "StubRoutines_updateBytesCRC32";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesCRC32_callee;
+      break;
+    case vmIntrinsics::_updateByteBufferCRC32:
+      direct = true;
+      stub_name = "StubRoutines_updateBytesCRC32_direct";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesCRC32_direct_callee;
+      break;
+    case vmIntrinsics::_updateBytesCRC32C:
+      direct = false;
+      crc32c = true;
+      stub_name = "StubRoutines_updateBytesCRC32C";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesCRC32C_callee;
+      break;
+    case vmIntrinsics::_updateDirectByteBufferCRC32C:
+      direct = true;
+      crc32c = true;
+      stub_name = "StubRoutines_updateBytesCRC32C_direct";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesCRC32C_direct_callee;
+      break;
+    case vmIntrinsics::_updateBytesAdler32:
+      direct = false;
+      stub_name = "StubRoutines_updateBytesAdler32";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesAdler32_callee;
+      break;
+    case vmIntrinsics::_updateByteBufferAdler32:
+      direct = true;
+      stub_name = "StubRoutines_updateBytesAdler32_direct";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesAdler32_direct_callee;
+      break;
+    default:
+      return false;
+  }
+  if (!_target->is_static() ||
+      !expect_signature(_target->signature(),
+                        {SigKind::Int, direct ? SigKind::Long : SigKind::ByteArray,
+                         SigKind::Int, SigKind::Int}, T_INT) ||
+      JeandleRuntimeRoutine::find_routine_entry(stub_name) == nullptr) {
+    return false;
+  }
+
+  // Null checks retain the invocation operands for deoptimization.
+  if (!direct) {
+    _interp->null_check(_interp->_jvm->raw_peek(2).value());
+  }
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::Value* length = _interp->_jvm->ipop();
+  llvm::Value* offset = _interp->_jvm->ipop();
+  llvm::Value* buffer = direct ? _interp->_jvm->lpop() : _interp->_jvm->apop();
+  llvm::Value* state = _interp->_jvm->ipop();
+  if (crc32c) {
+    // CRC32C's final argument is the exclusive end position.
+    length = builder.CreateSub(length, offset);
+  }
+
+  llvm::Value* data;
+  if (direct) {
+    llvm::Type* ptr_type = llvm::PointerType::get(
+        *_interp->_context, llvm::jeandle::AddrSpace::CHeapAddrSpace);
+    data = builder.CreateIntToPtr(buffer, ptr_type);
+    data = builder.CreatePtrAdd(data, builder.CreateSExtOrTrunc(
+        offset, native_word_type(*_interp->_context)));
+  } else {
+    data = array_data_pointer(buffer, T_BYTE, offset);
+  }
+  // Some platform stubs consume the full native register for lengths.
+  // The x86 and AArch64 CRC32C stubs use native tables or CRC instructions.
+  // They do not consume the Java byteTable passed by other compiler callers.
+  llvm::SmallVector<llvm::Value*, 3> args = {
+      state, data, builder.CreateZExtOrTrunc(length, native_word_type(*_interp->_context))};
+  static constexpr CallSiteAttributeMetadata attrs = {CTRL_NONE, MEM_READ};
+  llvm::CallBase* call = emit_callsite(callee(_interp->_module), llvm::CallingConv::C,
+                                       args, attrs, /*is_gc_leaf_entry=*/true);
+  set_stub_memory_effects(call, /*writes=*/false);
+  _interp->_jvm->ipush(call);
+  return true;
+}
+
+bool JeandleIntrinsicLowering::lower_base64(vmIntrinsics::ID id) {
+  bool encode = id == vmIntrinsics::_base64_encodeBlock;
+  // Jeandle's decode kernel is only registered where it replaces the shared
+  // stub (see JeandleRuntimeRoutine::generate_base64_decode_stub).
+  const char* stub_name = encode ? "StubRoutines_base64_encodeBlock"
+                                 : JeandleRuntimeRoutine::_base64_decode_stub;
+  JeandleRuntimeCalleeFn callee = encode
+      ? &JeandleRuntimeRoutine::StubRoutines_base64_encodeBlock_callee
+      : &JeandleRuntimeRoutine::base64_decode_stub_callee;
+  if (!encode && JeandleRuntimeRoutine::find_routine_entry(stub_name) == nullptr) {
+    stub_name = "StubRoutines_base64_decodeBlock";
+    callee = &JeandleRuntimeRoutine::StubRoutines_base64_decodeBlock_callee;
+  }
+  bool signature_ok = encode
+      ? expect_signature(_target->signature(),
+                         {SigKind::ByteArray, SigKind::Int, SigKind::Int,
+                          SigKind::ByteArray, SigKind::Int, SigKind::Boolean}, T_VOID)
+      : expect_signature(_target->signature(),
+                         {SigKind::ByteArray, SigKind::Int, SigKind::Int,
+                          SigKind::ByteArray, SigKind::Int, SigKind::Boolean,
+                          SigKind::Boolean}, T_INT);
+  if (_target->is_static() || !signature_ok ||
+      JeandleRuntimeRoutine::find_routine_entry(stub_name) == nullptr) {
+    return false;
+  }
+
+  _interp->null_check(_interp->_jvm->raw_peek(encode ? 5 : 6).value());
+  _interp->null_check(_interp->_jvm->raw_peek(encode ? 2 : 3).value());
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::Value* mime = encode ? nullptr : _interp->_jvm->ipop();
+  llvm::Value* url = _interp->_jvm->ipop();
+  llvm::Value* dp = _interp->_jvm->ipop();
+  llvm::Value* dst = _interp->_jvm->apop();
+  llvm::Value* sl = _interp->_jvm->ipop();
+  llvm::Value* sp = _interp->_jvm->ipop();
+  llvm::Value* src = _interp->_jvm->apop();
+  _interp->_jvm->apop();  // receiver, checked by invoke()
+
+  llvm::Type* word = native_word_type(*_interp->_context);
+  // Stubs receive element0 and independent offsets, including the source end.
+  llvm::SmallVector<llvm::Value*, 7> args = {
+      array_element0_pointer(src, T_BYTE), builder.CreateZExtOrTrunc(sp, word),
+      builder.CreateZExtOrTrunc(sl, word), array_element0_pointer(dst, T_BYTE),
+      builder.CreateZExtOrTrunc(dp, word), builder.CreateZExtOrTrunc(url, word)};
+  if (!encode) {
+    args.push_back(builder.CreateZExtOrTrunc(mime, word));
+  }
+  static constexpr CallSiteAttributeMetadata attrs = {CTRL_NONE, MEM_READ | MEM_WRITE};
+  llvm::CallBase* result = emit_callsite(callee(_interp->_module), llvm::CallingConv::C,
+                                        args, attrs, /*is_gc_leaf_entry=*/true);
+  set_stub_memory_effects(result, /*writes=*/true);
+  if (!encode) {
+    _interp->_jvm->ipush(result);
+  }
+  return true;
+}
+
+// Single-block digest compression (MD5/SHA).
 bool JeandleIntrinsicLowering::lower_digestBase_implCompress(vmIntrinsics::ID id) {
   ciSignature* sig = _target->signature();
   if (!expect_signature(sig, {SigKind::ByteArray, SigKind::Int}, T_ILLEGAL)) {
@@ -1216,8 +1648,15 @@ bool JeandleIntrinsicLowering::lower_digestBase_implCompress(vmIntrinsics::ID id
 }
 
 // =============================================================================
-// Shared crypto-intrinsic helpers
+// Shared stub-intrinsic helpers
 // =============================================================================
+
+void JeandleIntrinsicLowering::set_stub_memory_effects(llvm::CallBase* call, bool writes) {
+  call->setMemoryEffects(llvm::MemoryEffects::argMemOnly(
+                             writes ? llvm::ModRefInfo::ModRef : llvm::ModRefInfo::Ref)
+                             .getWithModRef(llvm::MemoryEffects::Location::InaccessibleMem,
+                                            llvm::ModRefInfo::Ref));
+}
 
 llvm::CallBase* JeandleIntrinsicLowering::emit_crypto_stub(
     JeandleRuntimeCalleeFn callee, llvm::ArrayRef<llvm::Value*> args) {
@@ -1225,11 +1664,7 @@ llvm::CallBase* JeandleIntrinsicLowering::emit_crypto_stub(
       CTRL_NONE, MEM_READ | MEM_WRITE};
   llvm::CallBase* call = emit_callsite(callee(_interp->_module), llvm::CallingConv::C,
                                       args, attrs, /*is_gc_leaf_entry=*/true);
-  // Crypto stubs update only the buffers and state passed by address. Their
-  // masks and round constants are VM-owned tables inaccessible to LLVM IR.
-  // Keep argument memory read/write: input and output buffers may alias.
-  call->setMemoryEffects(llvm::MemoryEffects::inaccessibleOrArgMemOnly()
-      .getWithModRef(llvm::MemoryEffects::Location::InaccessibleMem, llvm::ModRefInfo::Ref));
+  set_stub_memory_effects(call, /*writes=*/true);
   return call;
 }
 
@@ -1247,7 +1682,9 @@ bool JeandleIntrinsicLowering::expect_signature(
       case SigKind::ByteArray:  basic = T_ARRAY;  array_name = "[B"; break;
       case SigKind::IntArray:   basic = T_ARRAY;  array_name = "[I"; break;
       case SigKind::LongArray:  basic = T_ARRAY;  array_name = "[J"; break;
-      case SigKind::Int:        basic = T_INT;    array_name = nullptr; break;
+      case SigKind::Int:        basic = T_INT;     array_name = nullptr; break;
+      case SigKind::Long:       basic = T_LONG;    array_name = nullptr; break;
+      case SigKind::Boolean:    basic = T_BOOLEAN; array_name = nullptr; break;
       case SigKind::Object:     basic = T_OBJECT; array_name = nullptr; break;
       default:                  return false;
     }
