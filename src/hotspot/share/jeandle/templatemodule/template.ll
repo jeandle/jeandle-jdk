@@ -1164,6 +1164,9 @@ store_in_buffer:
 ; Declaration of Java pre barrier.
 declare hotspotcc void @jeandle.pre_barrier(ptr addrspace(1) %addr)
 
+; SATB barrier for an old value supplied by an atomic reference update.
+declare hotspotcc void @jeandle.pre_barrier_loaded(ptr addrspace(1) %oop)
+
 ; Declaration of Java post barrier.
 declare hotspotcc void @jeandle.post_barrier(ptr addrspace(1) %addr, ptr addrspace(1) nocapture %oop)
 

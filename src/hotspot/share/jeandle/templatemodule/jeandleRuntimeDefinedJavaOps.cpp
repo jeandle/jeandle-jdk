@@ -622,6 +622,19 @@ DEF_JAVA_OP(pre_barrier, 9, llvm::Type::getVoidTy(context), llvm::PointerType::g
   ir_builder.CreateRetVoid();
 JAVA_OP_END
 
+DEF_JAVA_OP(pre_barrier_loaded, 9, llvm::Type::getVoidTy(context),
+            llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
+  if (UseG1GC) {
+    llvm::Function* barrier = template_module.getFunction("jeandle.g1_pre_barrier_loaded");
+    assert(barrier != nullptr, "g1_pre_barrier_loaded function not found");
+    llvm::CallInst* call = ir_builder.CreateCall(barrier, {func->getArg(0)});
+    call->setCallingConv(llvm::CallingConv::Hotspot_JIT);
+  } else {
+    assert(UseSerialGC, "only Serial and G1 GC are supported");
+  }
+  ir_builder.CreateRetVoid();
+JAVA_OP_END
+
 DEF_JAVA_OP(post_barrier, 9, llvm::Type::getVoidTy(context),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
@@ -1144,6 +1157,7 @@ bool RuntimeDefinedJavaOps::define_all(llvm::Module& template_module) {
   define_safepoint_poll(template_module);
   define_card_table_barrier(template_module);
   define_pre_barrier(template_module);
+  define_pre_barrier_loaded(template_module);
   define_post_barrier(template_module);
   define_get_class(template_module);
   define_current_thread_obj(template_module);
