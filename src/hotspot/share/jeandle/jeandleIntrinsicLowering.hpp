@@ -188,6 +188,7 @@ class JeandleIntrinsicLowering : public StackObj {
   // Lower one Unsafe memory access after classification. Returns false when
   // the call must use the ordinary Java fallback.
   bool lower_unsafe_memory_access(vmIntrinsics::ID id);
+  bool lower_unsafe_copy_memory();
 
   // Compute the address for an Unsafe base/offset pair. Object bases produce
   // a Java-heap GEP; a null primitive base produces a native pointer.

@@ -510,6 +510,7 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
 
     // arraycopy
     case vmIntrinsics::_arraycopy:
+    case vmIntrinsics::_copyMemory:
     case vmIntrinsics::_clone:
     case vmIntrinsics::_copyOf:
     case vmIntrinsics::_copyOfRange:
@@ -1327,6 +1328,8 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     // arraycopy
     case vmIntrinsics::_arraycopy:
       return lower_arraycopy();
+    case vmIntrinsics::_copyMemory:
+      return lower_unsafe_copy_memory();
     case vmIntrinsics::_clone:
       return lower_object_clone();
     case vmIntrinsics::_copyOf:
@@ -2397,6 +2400,79 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
     _interp->_jvm->push(desc.type, result);
   }
 
+  return true;
+}
+
+bool JeandleIntrinsicLowering::lower_unsafe_copy_memory() {
+  if (_target->is_static() || StubRoutines::unsafe_arraycopy() == nullptr) {
+    return false;
+  }
+
+  JeandleCompilation::current()->set_has_unsafe_access(true);
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Value* size = builder.CreateIntCast(
+      _interp->_jvm->lpop(), native_word_type(context), false);
+  llvm::Value* dst_offset = _interp->_jvm->lpop();
+  llvm::Value* dst = _interp->_jvm->apop();
+  llvm::Value* src_offset = _interp->_jvm->lpop();
+  llvm::Value* src = _interp->_jvm->apop();
+  _interp->_jvm->apop(); // Unsafe receiver, checked by invoke().
+
+  llvm::Value* thread = _interp->call_java_op("jeandle.current_thread", {});
+  llvm::Value* flag = builder.CreateInBoundsGEP(
+      builder.getInt8Ty(), thread,
+      builder.getInt32(in_bytes(JavaThread::doing_unsafe_access_offset())),
+      "unsafe_copy_flag");
+  llvm::Value* src_is_null = builder.CreateIsNull(src, "unsafe_copy_src_native");
+  llvm::Value* dst_is_null = builder.CreateIsNull(dst, "unsafe_copy_dst_native");
+  llvm::Value* native_src = builder.CreateIntToPtr(src_offset, builder.getPtrTy());
+  llvm::Value* native_dst = builder.CreateIntToPtr(dst_offset, builder.getPtrTy());
+  llvm::Value* heap_src = builder.CreateGEP(builder.getInt8Ty(), src, src_offset);
+  llvm::Value* heap_dst = builder.CreateGEP(builder.getInt8Ty(), dst, dst_offset);
+
+  llvm::BasicBlock* native_src_bb = llvm::BasicBlock::Create(
+      context, "unsafe_copy.native_src", _interp->_llvm_func);
+  llvm::BasicBlock* heap_src_bb = llvm::BasicBlock::Create(
+      context, "unsafe_copy.heap_src", _interp->_llvm_func);
+  llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(
+      context, "unsafe_copy.done", _interp->_llvm_func);
+  builder.CreateCondBr(src_is_null, native_src_bb, heap_src_bb);
+
+  // Keep heap-derived addresses in the GC address space until the leaf call.
+  // Raw address casts could otherwise be hoisted across an earlier safepoint.
+  auto emit_copy = [&](llvm::BasicBlock* source_bb, llvm::Value* source,
+                       JeandleRuntimeCalleeFn native_dst_callee,
+                       JeandleRuntimeCalleeFn heap_dst_callee) {
+    builder.SetInsertPoint(source_bb);
+    llvm::BasicBlock* native_dst_bb = llvm::BasicBlock::Create(
+        context, "unsafe_copy.native_dst", _interp->_llvm_func);
+    llvm::BasicBlock* heap_dst_bb = llvm::BasicBlock::Create(
+        context, "unsafe_copy.heap_dst", _interp->_llvm_func);
+    builder.CreateCondBr(dst_is_null, native_dst_bb, heap_dst_bb);
+    auto emit_leaf = [&](llvm::BasicBlock* block, llvm::Value* destination,
+                         JeandleRuntimeCalleeFn callee) {
+      builder.SetInsertPoint(block);
+      // The signal handler observes this flag while the protected stub runs.
+      // Volatile stores preserve both writes through LLVM optimization.
+      builder.CreateStore(builder.getInt8(1), flag, true);
+      static constexpr CallSiteAttributeMetadata attrs = {CTRL_NONE, MEM_READ | MEM_WRITE};
+      emit_callsite(callee(_interp->_module), llvm::CallingConv::C,
+                    {source, destination, size}, attrs, true /* is_gc_leaf_entry */);
+      builder.CreateStore(builder.getInt8(0), flag, true);
+      builder.CreateBr(done_bb);
+    };
+    emit_leaf(native_dst_bb, native_dst, native_dst_callee);
+    emit_leaf(heap_dst_bb, heap_dst, heap_dst_callee);
+  };
+  emit_copy(native_src_bb, native_src,
+            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_callee,
+            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_native_heap_callee);
+  emit_copy(heap_src_bb, heap_src,
+            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_heap_native_callee,
+            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_heap_heap_callee);
+  builder.SetInsertPoint(done_bb);
+  _interp->_block->set_tail_llvm_block(done_bb);
   return true;
 }
 
