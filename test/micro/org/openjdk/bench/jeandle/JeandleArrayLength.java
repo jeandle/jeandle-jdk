@@ -58,6 +58,9 @@ public class JeandleArrayLength {
         ints = new int[size];
         objects = new Object[size];
         arrays = new Object[] {ints, objects, new byte[size], new int[size][]};
+        for (int i = 0; i < size; i++) {
+            ints[i] = i * 31 + 1;
+        }
         for (Object array : arrays) {
             if (Array.getLength(array) != size) {
                 throw new IllegalStateException("Incorrect reflective array length");
@@ -94,5 +97,41 @@ public class JeandleArrayLength {
     @Benchmark
     public int locallyAllocatedPrimitive() {
         return Array.getLength(new int[size]);
+    }
+
+    /**
+     * Exercise the array-length header load repeatedly through the bounds
+     * checks of a real element loop.  This is the common shape behind
+     * collection-heavy workloads such as Renaissance scala-doku.
+     */
+    @Benchmark
+    public int sumElements() {
+        int result = 0;
+        for (int i = 0; i < ints.length; i++) {
+            result += ints[i];
+        }
+        return result;
+    }
+
+    @Benchmark
+    public int countMaskedElements() {
+        int result = 0;
+        for (int i = 0; i < ints.length; i++) {
+            if ((ints[i] & 0x55555555) == 0) {
+                result++;
+            }
+        }
+        return result;
+    }
+
+    @Benchmark
+    public int countIncreasingElements() {
+        int result = 0;
+        for (int i = 1; i < ints.length; i++) {
+            if (ints[i] > ints[i - 1]) {
+                result++;
+            }
+        }
+        return result;
     }
 }

@@ -104,6 +104,25 @@ struct CallSiteAttributeMetadata {
 };
 
 // =============================================================================
+// Unsafe memory access facts shared by the plain, volatile, ordered, and
+// unaligned families.
+// =============================================================================
+enum class UnsafeAccessKind {
+  Relaxed,
+  Opaque,
+  Acquire,
+  Release,
+  Volatile
+};
+
+struct UnsafeAccessDesc {
+  BasicType type;
+  bool is_store;
+  UnsafeAccessKind kind;
+  bool unaligned;
+};
+
+// =============================================================================
 // JeandleRuntimeCalleeFn — function pointer type for runtime stub resolvers.
 // Each resolver materializes the stub/SharedRuntime FunctionCallee in the
 // given LLVM module.
@@ -134,8 +153,17 @@ class JeandleIntrinsicLowering : public StackObj {
   // cannot be lowered (caller should fall back to normal invoke).
   bool lower(vmIntrinsics::ID id, const ciMethod* target);
 
+  // Emit a guarded method-entry fast path, retaining the inlinee bytecodes
+  // for inputs outside the intrinsic's supported domain.
+  bool lower_inlinee();
+
   // Is this intrinsic ID one that Jeandle knows how to lower?
   static bool is_supported(vmIntrinsics::ID id);
+
+  // Populate desc for an Unsafe memory access intrinsic. Returns false for IDs
+  // that are not currently classified.
+  static bool classify_unsafe_memory_access(vmIntrinsics::ID id,
+                                            UnsafeAccessDesc& desc);
 
  private:
   JeandleAbstractInterpreter* _interp;
@@ -156,6 +184,31 @@ class JeandleIntrinsicLowering : public StackObj {
   // ========================================================================
   // Shared emit helpers
   // ========================================================================
+
+  // Lower one Unsafe memory access after classification. Returns false when
+  // the call must use the ordinary Java fallback.
+  bool lower_unsafe_memory_access(vmIntrinsics::ID id);
+
+  // Compute the address for an Unsafe base/offset pair. Object bases produce
+  // a Java-heap GEP; a null primitive base produces a native pointer.
+  llvm::Value* compute_unsafe_address(llvm::Value* base,
+                                      llvm::Value* offset,
+                                      const UnsafeAccessDesc& desc);
+
+  // Emit a runtime guard for an Unsafe condition that cannot be proven at
+  // compile time. The failing edge deoptimizes with Reason_intrinsic; the
+  // caller continues on the passing edge. Returns false when the condition is
+  // statically failing or this call site has already trapped too often.
+  bool guard_unsafe_condition(llvm::Value* condition, const char* name);
+
+  // Lower a primitive access whose base may be either null (native memory)
+  // or a non-null Java object. The runtime branch keeps each provenance in
+  // its own address space instead of collapsing both into a generic pointer.
+  void lower_unsafe_mixed_primitive_access(llvm::Value* base,
+                                           llvm::Value* offset,
+                                           llvm::Value* value,
+                                           const UnsafeAccessDesc& desc,
+                                           uint64_t alignment);
 
   bool lower_native_time_func(llvm::FunctionCallee callee);
 
@@ -352,6 +405,8 @@ class JeandleIntrinsicLowering : public StackObj {
   // UTF16 values in the platform's native byte order.
   bool lower_string_char_access(bool is_store);
   bool lower_string_intrinsic(vmIntrinsics::ID id);
+  bool lower_character_intrinsic(vmIntrinsics::ID id);
+  llvm::Value* lower_character_predicate(vmIntrinsics::ID id, llvm::Value* ch);
   bool lower_arrays_copy_of(bool is_copy_of_range);
   bool lower_object_clone();
   void emit_clone_copy(llvm::Value* src_base,

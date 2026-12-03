@@ -43,6 +43,7 @@ import jdk.test.whitebox.WhiteBox;
  *                   -XX:CompileCommand=compileonly,compiler.jeandle.intrinsic.TestVectorizedHashCode::hash*
  *                   -XX:CompileCommand=compileonly,java.lang.String*::hashCode
  *                   -XX:CompileCommand=dontinline,compiler.jeandle.intrinsic.TestVectorizedHashCode::observeMaterialized
+ *                   -XX:DisableIntrinsic=_putIntVolatile
  *                   -XX:+UseJeandleCompiler -XX:CompileThreshold=1000 -Xbatch -XX:-TieredCompilation
  *                    compiler.jeandle.intrinsic.TestVectorizedHashCode
  */
@@ -302,10 +303,10 @@ public class TestVectorizedHashCode {
         return ArraysSupport.vectorizedHashCode(a, 0, 1, init, ArraysSupport.T_CHAR);
     }
 
-    // The ordinary native Unsafe call makes the array escape before hashing.
+    // A stronger-than-plain native Unsafe call makes the array escape before hashing.
     static int hashFreshUtf16Packed(int value, int init) {
         byte[] a = new byte[4];
-        U.putIntUnaligned(a, Unsafe.ARRAY_BYTE_BASE_OFFSET, value);
+        U.putIntVolatile(a, Unsafe.ARRAY_BYTE_BASE_OFFSET, value);
         return ArraysSupport.vectorizedHashCode(a, 0, 2, init, ArraysSupport.T_CHAR);
     }
 
@@ -769,7 +770,7 @@ public class TestVectorizedHashCode {
             String text = dumpText(dump);
             boolean nativeStore = text.lines().anyMatch(line ->
                     (line.contains(" call ") || line.contains(" invoke "))
-                    && line.contains("@\"jdk_internal_misc_Unsafe_putInt("));
+                    && line.contains("@\"jdk_internal_misc_Unsafe_putIntVolatile("));
             if (!allocates(text) || !nativeStore) {
                 throw new AssertionError("native packed store lost conservative materialization: " + dump);
             }
@@ -840,6 +841,7 @@ public class TestVectorizedHashCode {
                 "-XX:CompileCommand=compileonly,compiler.jeandle.intrinsic.TestVectorizedHashCode::hash*",
                 "-XX:CompileCommand=compileonly,java.lang.String*::hashCode",
                 "-XX:CompileCommand=dontinline,compiler.jeandle.intrinsic.TestVectorizedHashCode::observeMaterialized",
+                "-XX:DisableIntrinsic=_putIntVolatile",
                 TestVectorizedHashCode.class.getName(), "functional");
         jdk.test.lib.process.OutputAnalyzer output = jdk.test.lib.process.ProcessTools.executeCommand(
                 jdk.test.lib.process.ProcessTools.createLimitedTestJavaProcessBuilder(

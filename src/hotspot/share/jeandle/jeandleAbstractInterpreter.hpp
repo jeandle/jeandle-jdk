@@ -412,6 +412,7 @@ class JeandleAbstractInterpreter : public StackObj {
   void lookup_switch();
   void table_switch();
   void invoke();
+  static bool is_intrinsic_enabled(vmIntrinsics::ID id);
   bool try_lower_intrinsic(const ciMethod* target);
 
   // Emit a Java call with pre-built argument values. Does NOT touch the JVM
@@ -470,8 +471,10 @@ class JeandleAbstractInterpreter : public StackObj {
   // Helper methods for field access.
   llvm::Value* compute_instance_field_address(llvm::Value* obj, int offset);
   llvm::Value* compute_static_field_address(ciInstanceKlass* holder, int offset);
-  llvm::Value* load_from_address(llvm::Value* addr, BasicType type, bool is_volatile);
-  void store_to_address(llvm::Value* addr, llvm::Value* value, BasicType type, bool is_volatile);
+  llvm::Value* load_from_address(llvm::Value* addr, BasicType type,
+                                 llvm::AtomicOrdering ordering);
+  void store_to_address(llvm::Value* addr, llvm::Value* value, BasicType type,
+                        llvm::AtomicOrdering ordering);
 
   void do_get_xxx(ciField* field, bool is_static);
   void do_put_xxx(ciField* field, bool is_static);
