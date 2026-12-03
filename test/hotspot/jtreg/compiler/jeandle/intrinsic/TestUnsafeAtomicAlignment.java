@@ -19,7 +19,7 @@
 
 /*
  * @test
- * @summary Verify legal odd short atomics use aligned word CAS and preserve neighboring bytes.
+ * @summary Verify legal odd short atomics preserve ordering, alignment and neighboring bytes.
  * @requires vm.bits == "64"
  * @modules java.base/jdk.internal.misc
  * @library /test/lib /
@@ -39,6 +39,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 import jdk.internal.misc.Unsafe;
 import jdk.test.lib.Asserts;
+import jdk.test.lib.Platform;
 import jdk.test.lib.process.OutputAnalyzer;
 import jdk.test.lib.process.ProcessTools;
 import jdk.test.whitebox.WhiteBox;
@@ -61,21 +62,32 @@ public class TestUnsafeAtomicAlignment {
             String name = method.getName();
             // Acquire/release add and set are Java wrappers, without VM intrinsic IDs.
             if (name.startsWith("getAnd") && !name.endsWith("Short")) continue;
-            String ir = dumpFor(dump, method.getName(), false);
+            String ir = dumpFor(dump, "Wrappers", method.getName(), false);
             String orders = name.endsWith("Acquire") ? "acquire acquire"
                     : name.endsWith("Release") ? "release monotonic"
                     : name.endsWith("Plain") ? "monotonic monotonic" : "seq_cst seq_cst";
             String loadOrder = name.endsWith("Release") || name.endsWith("Plain") ? "monotonic"
                     : name.endsWith("Acquire") ? "acquire" : "seq_cst";
-            Asserts.assertTrue(Pattern.compile("cmpxchg .*i32.*" + orders + ".*align 4").matcher(ir).find(),
-                    method + " must lower legal odd short to aligned word CAS with correct ordering");
-            Asserts.assertTrue(Pattern.compile("load atomic i32, .*" + loadOrder + ".*align 4")
-                    .matcher(ir).find(), method + " initial witness load needs failure ordering");
+            if (Platform.isX64()) {
+                String operation = name.startsWith("getAnd")
+                        ? "atomicrmw " + (name.startsWith("getAndAdd") ? "add" : "xchg")
+                                + ".*i16.*seq_cst.*align 1"
+                        : "cmpxchg .*i16.*" + orders + ".*align 1";
+                Asserts.assertTrue(Pattern.compile(operation).matcher(ir).find(),
+                        method + " must use a word-sized atomic with truthful alignment");
+                Asserts.assertFalse(ir.contains("unsafe_short_retry"),
+                        method + " must not introduce a software retry loop");
+            } else {
+                Asserts.assertTrue(Pattern.compile("cmpxchg .*i32.*" + orders + ".*align 4").matcher(ir).find(),
+                        method + " must use aligned word CAS with correct ordering");
+                Asserts.assertTrue(Pattern.compile("load atomic i32, .*" + loadOrder + ".*align 4")
+                        .matcher(ir).find(), method + " initial witness load needs failure ordering");
+            }
             Asserts.assertFalse(ir.contains("@jdk_internal_misc_Unsafe_" + method.getName() + "("),
                     method + " must avoid Java fallback");
             Asserts.assertFalse(Pattern.compile("(cmpxchg|atomicrmw).*i16.*align 2").matcher(ir).find(),
                     method + " must not claim natural alignment for odd shorts");
-            if (!name.startsWith("weak")) {
+            if (!Platform.isX64() && !name.startsWith("weak")) {
                 Asserts.assertTrue(Pattern.compile("(?s)unsafe_short_retry[0-9]*:.*?"
                         + "@jeandle\\.safepoint_poll\\(\\) \\[ \"deopt\"\\(i64 1,").matcher(ir).find(),
                         method + " CAS failure retry needs a poll with reexecute state");
@@ -83,13 +95,18 @@ public class TestUnsafeAtomicAlignment {
         }
     }
 
-    private static String dumpFor(Path directory, String method, boolean optimized) throws Exception {
+    private static String dumpFor(Path directory, String holder, String method, boolean optimized) throws Exception {
         try (var files = Files.list(directory)) {
-            var candidates = files.filter(p -> p.getFileName().toString().contains("Wrappers_" + method + "_"))
+            var candidates = files.filter(p -> p.getFileName().toString().contains(holder + "_" + method + "_"))
                     .filter(p -> p.toString().endsWith(".ll"))
                     .filter(p -> p.toString().endsWith("_optimized.ll") == optimized).sorted().toList();
             Asserts.assertFalse(candidates.isEmpty(), "Missing IR: " + method);
-            return Files.readString(candidates.getLast());
+            String name = TestUnsafeAtomicAlignment.class.getName().replace('.', '_')
+                    + "$" + holder + "_" + method;
+            var function = Pattern.compile("(?ms)^define [^\\n]*" + Pattern.quote(name + "(")
+                    + ".*?^\\}").matcher(Files.readString(candidates.getLast()));
+            Asserts.assertTrue(function.find(), "Missing root function: " + name);
+            return function.group();
         }
     }
 

@@ -211,10 +211,11 @@ class JeandleIntrinsicLowering : public StackObj {
                                   llvm::Value* value,
                                   const UnsafeAtomicDesc& desc);
 
-  llvm::Value* emit_unsafe_aligned_atomic(llvm::Value* address,
+  llvm::Value* emit_unsafe_direct_atomic(llvm::Value* address,
                                          llvm::Value* expected,
                                          llvm::Value* value,
-                                         const UnsafeAtomicDesc& desc);
+                                         const UnsafeAtomicDesc& desc,
+                                         uint64_t alignment);
   llvm::Value* emit_unsafe_odd_short_atomic(llvm::Value* address,
                                            llvm::Value* expected,
                                            llvm::Value* value,

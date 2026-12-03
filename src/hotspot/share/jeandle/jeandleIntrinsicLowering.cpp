@@ -2616,20 +2616,17 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
 // Unsafe atomic read-modify-write operations
 // =============================================================================
 
-llvm::Value* JeandleIntrinsicLowering::emit_unsafe_aligned_atomic(
+llvm::Value* JeandleIntrinsicLowering::emit_unsafe_direct_atomic(
     llvm::Value* address, llvm::Value* expected, llvm::Value* value,
-    const UnsafeAtomicDesc& desc) {
+    const UnsafeAtomicDesc& desc, uint64_t alignment) {
   llvm::IRBuilder<>& builder = _interp->_ir_builder;
   llvm::LLVMContext& context = *_interp->_context;
   llvm::Type* storage_type = JeandleType::java2llvm(desc.type, context);
-  uint64_t alignment;
   if (desc.type == T_OBJECT) {
-    alignment = UseCompressedOops ? 4 : 8;
     if (UseCompressedOops) {
       storage_type = JeandleType::java2llvm(T_NARROWOOP, context);
     }
   } else {
-    alignment = unsafe_natural_alignment(desc.type);
     if (desc.type == T_BYTE) {
       storage_type = builder.getInt8Ty();
     } else if (desc.type == T_SHORT) {
@@ -2679,6 +2676,11 @@ llvm::Value* JeandleIntrinsicLowering::emit_unsafe_aligned_atomic(
 llvm::Value* JeandleIntrinsicLowering::emit_unsafe_odd_short_atomic(
     llvm::Value* address, llvm::Value* expected, llvm::Value* value,
     const UnsafeAtomicDesc& desc) {
+#ifdef AMD64
+  // X86 locked word operations support the guarded odd address directly.
+  // Preserve its actual alignment for LLVM and machine memory operands.
+  return emit_unsafe_direct_atomic(address, expected, value, desc, 1);
+#else
   llvm::IRBuilder<>& builder = _interp->_ir_builder;
   llvm::LLVMContext& context = *_interp->_context;
   llvm::Function* function = builder.GetInsertBlock()->getParent();
@@ -2755,14 +2757,17 @@ llvm::Value* JeandleIntrinsicLowering::emit_unsafe_odd_short_atomic(
     return builder.CreateZExt(result, builder.getInt32Ty(), "unsafe_atomic_success");
   }
   return builder.CreateSExt(old, builder.getInt32Ty(), "unsafe_atomic_old");
+#endif
 }
 
 llvm::Value* JeandleIntrinsicLowering::emit_unsafe_atomic(
     llvm::Value* address, llvm::Value* offset, llvm::Value* expected,
     llvm::Value* value, const UnsafeAtomicDesc& desc) {
+  uint64_t alignment = desc.type == T_OBJECT
+      ? (UseCompressedOops ? 4 : 8) : unsafe_natural_alignment(desc.type);
   if (desc.type != T_SHORT ||
       unsafe_known_trailing_zero_bits(offset, _interp->_module.getDataLayout()) != 0) {
-    return emit_unsafe_aligned_atomic(address, expected, value, desc);
+    return emit_unsafe_direct_atomic(address, expected, value, desc, alignment);
   }
 
   const llvm::KnownBits known = llvm::computeKnownBits(
@@ -2782,7 +2787,7 @@ llvm::Value* JeandleIntrinsicLowering::emit_unsafe_atomic(
   builder.CreateCondBr(aligned, aligned_bb, odd_bb);
 
   builder.SetInsertPoint(aligned_bb);
-  llvm::Value* aligned_result = emit_unsafe_aligned_atomic(address, expected, value, desc);
+  llvm::Value* aligned_result = emit_unsafe_direct_atomic(address, expected, value, desc, alignment);
   builder.CreateBr(merge_bb);
   builder.SetInsertPoint(odd_bb);
   llvm::Value* odd_result = emit_unsafe_odd_short_atomic(address, expected, value, desc);
@@ -2880,6 +2885,20 @@ bool JeandleIntrinsicLowering::lower_unsafe_atomic(vmIntrinsics::ID id) {
   } else {
     result = emit_unsafe_atomic(compute_unsafe_address(base, offset), offset,
                                 expected, value, desc);
+  }
+
+  if (desc.operation == UnsafeAtomicKind::CompareAndSet &&
+      (desc.type == T_BYTE || desc.type == T_SHORT)) {
+    // The memory comparison uses low bits, but the boolean result also
+    // compares the sign-extended witness with the original JVM int expected.
+    llvm::Type* narrow_type = desc.type == T_BYTE
+        ? builder.getInt8Ty() : builder.getInt16Ty();
+    llvm::Value* canonical_expected = builder.CreateSExt(
+        builder.CreateTrunc(expected, narrow_type), expected->getType());
+    llvm::Value* is_canonical_expected = builder.CreateICmpEQ(
+        expected, canonical_expected, "unsafe_atomic_is_canonical_expected");
+    result = builder.CreateAnd(result, builder.CreateZExt(
+        is_canonical_expected, result->getType()), "unsafe_atomic_canonical_success");
   }
 
   _interp->_jvm->pop(desc.type);
