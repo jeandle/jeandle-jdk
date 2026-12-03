@@ -164,6 +164,8 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
     // Attach java-klass type attributes to parameters.
     int arg_idx = 0;
     if (!method->is_static()) {
+      // Ordinary Java invocation checks the receiver before entering the method.
+      func->addParamAttr(arg_idx, llvm::Attribute::NonNull);
       ciInstanceKlass* holder = method->holder();
       // Skip interface types: the verifier does not enforce interface types,
       // so a parameter declared as an interface could hold any Object at runtime.

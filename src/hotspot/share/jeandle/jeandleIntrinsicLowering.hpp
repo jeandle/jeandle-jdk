@@ -206,9 +206,19 @@ class JeandleIntrinsicLowering : public StackObj {
   bool lower_unsafe_memory_access(vmIntrinsics::ID id);
   bool lower_unsafe_atomic(vmIntrinsics::ID id);
   llvm::Value* emit_unsafe_atomic(llvm::Value* address,
+                                  llvm::Value* offset,
                                   llvm::Value* expected,
                                   llvm::Value* value,
                                   const UnsafeAtomicDesc& desc);
+
+  llvm::Value* emit_unsafe_aligned_atomic(llvm::Value* address,
+                                         llvm::Value* expected,
+                                         llvm::Value* value,
+                                         const UnsafeAtomicDesc& desc);
+  llvm::Value* emit_unsafe_odd_short_atomic(llvm::Value* address,
+                                           llvm::Value* expected,
+                                           llvm::Value* value,
+                                           const UnsafeAtomicDesc& desc);
 
   // Compute the address for an Unsafe base/offset pair. Object bases produce
   // a Java-heap GEP; a null primitive base produces a native pointer.

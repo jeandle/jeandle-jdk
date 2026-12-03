@@ -142,13 +142,18 @@ public class TestUnsafeAtomicSemantics {
             int traps = WB.getDeoptCount("intrinsic_or_type_checked_inlining", null);
             Asserts.assertEQ(Ops.caxShort(heap, BYTES + 25, (short) -123, (short) 300), (short) -123);
             Asserts.assertEQ(U.getShort(heap, BYTES + 25), (short) 300);
-            Asserts.assertGT(WB.getDeoptCount("intrinsic_or_type_checked_inlining", null), traps, "short alignment guard executed");
+            Asserts.assertEQ(WB.getDeoptCount("intrinsic_or_type_checked_inlining", null), traps,
+                    "legal odd short uses compiled fast path without alignment trap");
+            Asserts.assertTrue(WB.isMethodCompiled(shorts), "legal odd short stays compiled");
+            traps = WB.getDeoptCount("intrinsic_or_type_checked_inlining", null);
             for (int i = 0; i < 4; i++) {
                 try {
                     Ops.caxShort(heap, BYTES + 27, (short) 0, (short) 1);
                     throw new AssertionError("cross-word short must throw");
                 } catch (IllegalArgumentException expected) { }
             }
+            Asserts.assertGT(WB.getDeoptCount("intrinsic_or_type_checked_inlining", null), traps,
+                    "cross-word short alignment guard executed");
 
             if (Platform.isX64()) {
                 long expected = 0x1234567887654321L;
