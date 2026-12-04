@@ -106,6 +106,9 @@ JAVA_OP_END
 
 // Materialize the object bases before exposing the dispatcher and unsafe flag
 // stores. PEA treats this phase-1 operation as a conservative escaping call.
+// TODO: Investigate lowering after RS4GC to form raw addresses next to a single
+// protected leaf call and avoid address-space dispatch. Keep heap bases visible
+// to GC until then, without letting raw derived addresses cross a safepoint.
 DEF_JAVA_OP(unsafe_copy_memory, 1, llvm::Type::getVoidTy(context),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),
             llvm::Type::getInt64Ty(context),
@@ -148,6 +151,10 @@ DEF_JAVA_OP(unsafe_copy_memory, 1, llvm::Type::getVoidTy(context),
       ir_builder.SetInsertPoint(block);
       // The signal handler observes both volatile writes around the protected stub.
       ir_builder.CreateStore(ir_builder.getInt8(1), flag, true);
+      // TODO: Refine the leaf's byte-range memory effects to reduce caller
+      // reloads around small copies. Prove the heap/native alias conditions
+      // and account for overlap, TLS flag accesses, debug stub counters and
+      // fault recovery before narrowing effects; argmemonly is not unconditional.
       llvm::CallInst* call = ir_builder.CreateCall(callee, {source, destination, size});
       call->setCallingConv(llvm::CallingConv::C);
       call->setDoesNotThrow();
