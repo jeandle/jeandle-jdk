@@ -115,20 +115,24 @@ public class TestUnsafeCopyMemory {
                     Asserts.assertFalse(attrs.contains("memory("), "conservative copy memory effects in " + path);
                 }
                 Asserts.assertTrue(count > 0, "copy calls in " + path);
-                checkProtection(module, path);
+                checkProtection(module, path, method);
             }
         }
     }
 
-    private static void checkProtection(String module, Path path) {
-        var body = Pattern.compile("(?ms)^define [^\\n]*TestUnsafeCopyMemory.*?_copy\\([^\\n]*\\{\\n(.*?)^}")
+    static void checkProtection(String module, Path path, Method method) {
+        String name = method.getDeclaringClass().getName().replace('.', '_') + "_" + method.getName();
+        var body = Pattern.compile("(?ms)^define [^\\n]*" + Pattern.quote(name) + "\\([^\\n]*\\{\\n(.*?)^}")
                 .matcher(module);
         Asserts.assertTrue(body.find(), "copy body in " + path);
         var blocks = new LinkedHashMap<String, List<String>>();
+        String identifier = "(?:\"(?:[^\"\\\\]|\\\\.)*\"|[\\w.$-]+)";
+        Pattern blockLabel = Pattern.compile("^(" + identifier + "):(?:\\s*;.*)?$");
+        Pattern blockEdge = Pattern.compile("label %(" + identifier + ")");
         String block = "entry";
         blocks.put(block, new ArrayList<>());
         for (String line : body.group(1).split("\\n")) {
-            var label = Pattern.compile("^([\\w.$-]+):(?:\\s*;.*)?$").matcher(line);
+            var label = blockLabel.matcher(line);
             if (label.matches()) {
                 if (blocks.size() == 1 && blocks.get("entry") != null && blocks.get("entry").isEmpty()) {
                     blocks.remove("entry");
@@ -165,7 +169,7 @@ public class TestUnsafeCopyMemory {
                 if (line.startsWith("ret ") || line.startsWith("resume ")) {
                     Asserts.assertFalse(protectedCopy, "protection cleared on return in " + path);
                 }
-                var edge = Pattern.compile("label %([\\w.$-]+)").matcher(line);
+                var edge = blockEdge.matcher(line);
                 while (edge.find()) successors.add(edge.group(1));
             }
             for (String successor : successors) queue.add(new State(successor, protectedCopy));

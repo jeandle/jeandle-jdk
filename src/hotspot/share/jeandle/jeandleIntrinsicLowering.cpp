@@ -2419,60 +2419,13 @@ bool JeandleIntrinsicLowering::lower_unsafe_copy_memory() {
   llvm::Value* src = _interp->_jvm->apop();
   _interp->_jvm->apop(); // Unsafe receiver, checked by invoke().
 
-  llvm::Value* thread = _interp->call_java_op("jeandle.current_thread", {});
-  llvm::Value* flag = builder.CreateInBoundsGEP(
-      builder.getInt8Ty(), thread,
-      builder.getInt32(in_bytes(JavaThread::doing_unsafe_access_offset())),
-      "unsafe_copy_flag");
+  // Keep object identities visible to PEA until both bases are materialized.
+  // The phase-1 body brackets only the protected leaf copy with the unsafe flag.
+  // Expose null tests while high-level allocation non-null facts are available.
   llvm::Value* src_is_null = builder.CreateIsNull(src, "unsafe_copy_src_native");
   llvm::Value* dst_is_null = builder.CreateIsNull(dst, "unsafe_copy_dst_native");
-  llvm::Value* native_src = builder.CreateIntToPtr(src_offset, builder.getPtrTy());
-  llvm::Value* native_dst = builder.CreateIntToPtr(dst_offset, builder.getPtrTy());
-  llvm::Value* heap_src = builder.CreateGEP(builder.getInt8Ty(), src, src_offset);
-  llvm::Value* heap_dst = builder.CreateGEP(builder.getInt8Ty(), dst, dst_offset);
-
-  llvm::BasicBlock* native_src_bb = llvm::BasicBlock::Create(
-      context, "unsafe_copy.native_src", _interp->_llvm_func);
-  llvm::BasicBlock* heap_src_bb = llvm::BasicBlock::Create(
-      context, "unsafe_copy.heap_src", _interp->_llvm_func);
-  llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(
-      context, "unsafe_copy.done", _interp->_llvm_func);
-  builder.CreateCondBr(src_is_null, native_src_bb, heap_src_bb);
-
-  // Keep heap-derived addresses in the GC address space until the leaf call.
-  // Raw address casts could otherwise be hoisted across an earlier safepoint.
-  auto emit_copy = [&](llvm::BasicBlock* source_bb, llvm::Value* source,
-                       JeandleRuntimeCalleeFn native_dst_callee,
-                       JeandleRuntimeCalleeFn heap_dst_callee) {
-    builder.SetInsertPoint(source_bb);
-    llvm::BasicBlock* native_dst_bb = llvm::BasicBlock::Create(
-        context, "unsafe_copy.native_dst", _interp->_llvm_func);
-    llvm::BasicBlock* heap_dst_bb = llvm::BasicBlock::Create(
-        context, "unsafe_copy.heap_dst", _interp->_llvm_func);
-    builder.CreateCondBr(dst_is_null, native_dst_bb, heap_dst_bb);
-    auto emit_leaf = [&](llvm::BasicBlock* block, llvm::Value* destination,
-                         JeandleRuntimeCalleeFn callee) {
-      builder.SetInsertPoint(block);
-      // The signal handler observes this flag while the protected stub runs.
-      // Volatile stores preserve both writes through LLVM optimization.
-      builder.CreateStore(builder.getInt8(1), flag, true);
-      static constexpr CallSiteAttributeMetadata attrs = {CTRL_NONE, MEM_READ | MEM_WRITE};
-      emit_callsite(callee(_interp->_module), llvm::CallingConv::C,
-                    {source, destination, size}, attrs, true /* is_gc_leaf_entry */);
-      builder.CreateStore(builder.getInt8(0), flag, true);
-      builder.CreateBr(done_bb);
-    };
-    emit_leaf(native_dst_bb, native_dst, native_dst_callee);
-    emit_leaf(heap_dst_bb, heap_dst, heap_dst_callee);
-  };
-  emit_copy(native_src_bb, native_src,
-            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_callee,
-            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_native_heap_callee);
-  emit_copy(heap_src_bb, heap_src,
-            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_heap_native_callee,
-            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_heap_heap_callee);
-  builder.SetInsertPoint(done_bb);
-  _interp->_block->set_tail_llvm_block(done_bb);
+  _interp->call_java_op("jeandle.unsafe_copy_memory",
+                        {src, src_offset, dst, dst_offset, size, src_is_null, dst_is_null});
   return true;
 }
 
