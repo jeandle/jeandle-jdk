@@ -2676,11 +2676,6 @@ llvm::Value* JeandleIntrinsicLowering::emit_unsafe_direct_atomic(
 llvm::Value* JeandleIntrinsicLowering::emit_unsafe_odd_short_atomic(
     llvm::Value* address, llvm::Value* expected, llvm::Value* value,
     const UnsafeAtomicDesc& desc) {
-#ifdef AMD64
-  // X86 locked word operations support the guarded odd address directly.
-  // Preserve its actual alignment for LLVM and machine memory operands.
-  return emit_unsafe_direct_atomic(address, expected, value, desc, 1);
-#else
   llvm::IRBuilder<>& builder = _interp->_ir_builder;
   llvm::LLVMContext& context = *_interp->_context;
   llvm::Function* function = builder.GetInsertBlock()->getParent();
@@ -2757,7 +2752,6 @@ llvm::Value* JeandleIntrinsicLowering::emit_unsafe_odd_short_atomic(
     return builder.CreateZExt(result, builder.getInt32Ty(), "unsafe_atomic_success");
   }
   return builder.CreateSExt(old, builder.getInt32Ty(), "unsafe_atomic_old");
-#endif
 }
 
 llvm::Value* JeandleIntrinsicLowering::emit_unsafe_atomic(

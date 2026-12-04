@@ -46,7 +46,6 @@ import jdk.internal.org.objectweb.asm.ClassWriter;
 import jdk.internal.org.objectweb.asm.MethodVisitor;
 import jdk.internal.org.objectweb.asm.Opcodes;
 import jdk.test.lib.Asserts;
-import jdk.test.lib.Platform;
 import jdk.test.lib.process.OutputAnalyzer;
 import jdk.test.lib.process.ProcessTools;
 import jdk.test.whitebox.WhiteBox;
@@ -115,8 +114,7 @@ public class TestUnsafeCompareAndSetNarrow implements Opcodes {
                     } else {
                         check.checkPattern("cmpxchg .*" + (name.contains("Byte") ? "i8" : "i16"));
                         if (name.contains("Short")) {
-                            check.checkPattern(Platform.isX64()
-                                    ? "cmpxchg .*i16.*align 1" : "cmpxchg .*i32.*align 4");
+                            check.checkPattern("cmpxchg .*i32.*align 4");
                         }
                         check.checkNotPattern("(call|invoke).*jdk_internal_misc_Unsafe_" + name + "\\(");
                     }

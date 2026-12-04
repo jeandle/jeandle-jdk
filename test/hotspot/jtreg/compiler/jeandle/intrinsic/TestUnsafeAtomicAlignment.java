@@ -39,7 +39,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 import jdk.internal.misc.Unsafe;
 import jdk.test.lib.Asserts;
-import jdk.test.lib.Platform;
 import jdk.test.lib.process.OutputAnalyzer;
 import jdk.test.lib.process.ProcessTools;
 import jdk.test.whitebox.WhiteBox;
@@ -68,26 +67,15 @@ public class TestUnsafeAtomicAlignment {
                     : name.endsWith("Plain") ? "monotonic monotonic" : "seq_cst seq_cst";
             String loadOrder = name.endsWith("Release") || name.endsWith("Plain") ? "monotonic"
                     : name.endsWith("Acquire") ? "acquire" : "seq_cst";
-            if (Platform.isX64()) {
-                String operation = name.startsWith("getAnd")
-                        ? "atomicrmw " + (name.startsWith("getAndAdd") ? "add" : "xchg")
-                                + ".*i16.*seq_cst.*align 1"
-                        : "cmpxchg .*i16.*" + orders + ".*align 1";
-                Asserts.assertTrue(Pattern.compile(operation).matcher(ir).find(),
-                        method + " must use a word-sized atomic with truthful alignment");
-                Asserts.assertFalse(ir.contains("unsafe_short_retry"),
-                        method + " must not introduce a software retry loop");
-            } else {
-                Asserts.assertTrue(Pattern.compile("cmpxchg .*i32.*" + orders + ".*align 4").matcher(ir).find(),
-                        method + " must use aligned word CAS with correct ordering");
-                Asserts.assertTrue(Pattern.compile("load atomic i32, .*" + loadOrder + ".*align 4")
-                        .matcher(ir).find(), method + " initial witness load needs failure ordering");
-            }
+            Asserts.assertTrue(Pattern.compile("cmpxchg .*i32.*" + orders + ".*align 4").matcher(ir).find(),
+                    method + " must use aligned word CAS with correct ordering");
+            Asserts.assertTrue(Pattern.compile("load atomic i32, .*" + loadOrder + ".*align 4")
+                    .matcher(ir).find(), method + " initial witness load needs failure ordering");
             Asserts.assertFalse(ir.contains("@jdk_internal_misc_Unsafe_" + method.getName() + "("),
                     method + " must avoid Java fallback");
             Asserts.assertFalse(Pattern.compile("(cmpxchg|atomicrmw).*i16.*align 2").matcher(ir).find(),
                     method + " must not claim natural alignment for odd shorts");
-            if (!Platform.isX64() && !name.startsWith("weak")) {
+            if (!name.startsWith("weak")) {
                 Asserts.assertTrue(Pattern.compile("(?s)unsafe_short_retry[0-9]*:.*?"
                         + "@jeandle\\.safepoint_poll\\(\\) \\[ \"deopt\"\\(i64 1,").matcher(ir).find(),
                         method + " CAS failure retry needs a poll with reexecute state");
