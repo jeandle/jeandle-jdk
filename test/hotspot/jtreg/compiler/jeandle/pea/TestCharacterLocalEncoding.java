@@ -52,13 +52,16 @@ public class TestCharacterLocalEncoding {
         PEATestUtils.behaviorRun(wrapper, targets).inline(bridge).extraFlags(patch).runPEAOnOffEquivalent();
         try (var run = PEATestUtils.shapeRun(wrapper, targets).inline(bridge).extraFlags(patch).keepDumps().run()) {
             for (Method target : targets) {
-                var report = run.report(target);
-                Asserts.assertEquals(report.round0Before().allocationBCIs().size(), 2,
+                var reports = PEATestUtils.PEAReport.parseInvocations(run.output().getStderr(),
+                        PEATestUtils.MethodId.rootOf(target));
+                var before = reports.getFirst().round0Before();
+                var after = reports.getLast().finalAfter();
+                Asserts.assertEquals(before.allocationBCIs().size(), 2,
                         target + ": source and destination reach PEA");
-                Asserts.assertTrue(report.round0Before().lineCount("store atomic") > 0,
+                Asserts.assertTrue(before.lineCount("store atomic") > 0,
                         target + ": runtime contents reach PEA");
                 int remaining = target.equals(utf1665) ? 2 : 0;
-                Asserts.assertEquals(report.finalAfter().allocationBCIs().size(), remaining,
+                Asserts.assertEquals(after.allocationBCIs().size(), remaining,
                         target + ": source eligibility determines scalar replacement");
                 Asserts.assertEquals(run.finalIR(target).loweredAllocCount(), remaining,
                         target + ": oversized source retains the native conversion");

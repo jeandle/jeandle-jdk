@@ -99,9 +99,12 @@ public class TestPEANonVirtualizableInstances {
                                                          Constructor<?> finalizableCtor,
                                                          Constructor<?> threadCtor,
                                                          Constructor<?> throwingCtor) {
+        // Shape assertions inspect one late PEA invocation under the original
+        // inline schedule. Behavior runs exercise the default inline schedule.
         return configure(PEATestUtils.shapeRun(WRAPPER, targets), unknownConsumer,
                 threadRunner, weakFactory, identityHash, finalizableCtor, threadCtor,
                 throwingCtor)
+                .extraLLVMOptions("-jeandle-inline-pea=off")
                 .lockingMode(2)
                 .extraFlags("-XX:DiagnoseSyncOnValueBasedClasses=1",
                         "-D" + SHAPE_RUN_PROPERTY + "=true");
