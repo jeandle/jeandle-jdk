@@ -754,6 +754,42 @@
       llvm::Type::getVoidTy(context),                                               \
       llvm::PointerType::getUnqual(context)))                                       \
                                                                                     \
+  def(StubRoutines_unsafe_arraycopy,                                                \
+      StubRoutines::unsafe_arraycopy(),                                             \
+      true,                                                                         \
+      true,                                                                         \
+      llvm::Type::getVoidTy(context),                                               \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace),    \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace),    \
+      llvm::IntegerType::get(context, BitsPerWord))                                 \
+                                                                                    \
+  def(StubRoutines_unsafe_arraycopy_native_heap,                                    \
+      StubRoutines::unsafe_arraycopy(),                                             \
+      true,                                                                         \
+      true,                                                                         \
+      llvm::Type::getVoidTy(context),                                               \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace),    \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace), \
+      llvm::IntegerType::get(context, BitsPerWord))                                 \
+                                                                                    \
+  def(StubRoutines_unsafe_arraycopy_heap_native,                                    \
+      StubRoutines::unsafe_arraycopy(),                                             \
+      true,                                                                         \
+      true,                                                                         \
+      llvm::Type::getVoidTy(context),                                               \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace), \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace),    \
+      llvm::IntegerType::get(context, BitsPerWord))                                 \
+                                                                                    \
+  def(StubRoutines_unsafe_arraycopy_heap_heap,                                      \
+      StubRoutines::unsafe_arraycopy(),                                             \
+      true,                                                                         \
+      true,                                                                         \
+      llvm::Type::getVoidTy(context),                                               \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace), \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace), \
+      llvm::IntegerType::get(context, BitsPerWord))                                 \
+                                                                                    \
 def(StubRoutines_generic_arraycopy,                                                 \
       StubRoutines::generic_arraycopy(),                                            \
       true,                                                                         \
