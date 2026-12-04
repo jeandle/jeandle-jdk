@@ -62,6 +62,20 @@ public class JeandleUnsafeAtomicLoops {
                 check(probe.localLoopCas(), updates + value);
                 probe.sequence = seed;
                 check(probe.escapedLoopCax(), witnesses + value);
+                int added = seed;
+                int addSum = 0;
+                int exchanged = seed;
+                int exchangeSum = 0;
+                for (int i = 0; i < n; i++) {
+                    addSum += added;
+                    added += (i & 3) - 1;
+                    exchangeSum += exchanged;
+                    exchanged = seed + (i >>> 1);
+                }
+                probe.sequence = seed;
+                check(probe.localLoopAdd(), addSum + added);
+                probe.sequence = seed;
+                check(probe.localLoopSet(), exchangeSum + exchanged);
             }
         }
     }
@@ -113,6 +127,29 @@ public class JeandleUnsafeAtomicLoops {
                 cell.value = expected + 1;
             }
             sum += old;
+        }
+        return sum + cell.value;
+    }
+
+    @Benchmark
+    public int localLoopAdd() {
+        Cell cell = new Cell();
+        cell.value = sequence++;
+        int sum = 0;
+        for (int i = 0; i < length; i++) {
+            sum += U.getAndAddInt(cell, VALUE, (i & 3) - 1);
+        }
+        return sum + cell.value;
+    }
+
+    @Benchmark
+    public int localLoopSet() {
+        Cell cell = new Cell();
+        int start = sequence++;
+        cell.value = start;
+        int sum = 0;
+        for (int i = 0; i < length; i++) {
+            sum += U.getAndSetInt(cell, VALUE, start + (i >>> 1));
         }
         return sum + cell.value;
     }
