@@ -34,6 +34,14 @@
 package compiler.jeandle.bytecodeTranslate.safepoint;
 
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
+
+import jdk.test.lib.Asserts;
 
 import compiler.jeandle.fileCheck.FileCheck;
 import jdk.test.whitebox.WhiteBox;
@@ -79,6 +87,29 @@ public class TestSafepointPoll {
             fileCheck.checkNext("br label %return");
             fileCheck.checkNext("}");
         }
+        assertColdPoll(Path.of(currentDir));
+    }
+
+    private static void assertColdPoll(Path directory) throws Exception {
+        String prefix = TestSafepointPoll.class.getName().replace('.', '_') + "_test_";
+        Path dump;
+        try (Stream<Path> files = Files.list(directory)) {
+            dump = files.filter(path -> path.getFileName().toString().startsWith(prefix))
+                    .filter(path -> path.toString().endsWith(".ll"))
+                    .filter(path -> !path.toString().endsWith("_optimized.ll"))
+                    .max(Comparator.comparing(path -> path.getFileName().toString()))
+                    .orElseThrow();
+        }
+        String ir = Files.readString(dump);
+        Matcher poll = Pattern.compile("(?s)define private hotspotcc void "
+                + "@jeandle.safepoint_poll\\(\\)[^{]*\\{(.*?)\\n}").matcher(ir);
+        Asserts.assertTrue(poll.find(), "runtime-defined poll body must reach compilation");
+        Matcher branch = Pattern.compile("br i1 %[^,]+, label %do_safepoint, "
+                + "label %return, !prof !([0-9]+)").matcher(poll.group(1));
+        Asserts.assertTrue(branch.find(), "poll must identify the handler edge as unlikely");
+        Pattern weights = Pattern.compile("(?m)^!" + branch.group(1)
+                + " = !\\{!\"branch_weights\", !\"expected\", i32 1, i32 9999}");
+        Asserts.assertTrue(weights.matcher(ir).find(), "poll branch must use handler:fast weights");
     }
 
     static void test() {
