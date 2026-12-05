@@ -104,6 +104,25 @@ struct CallSiteAttributeMetadata {
 };
 
 // =============================================================================
+// Unsafe memory access facts shared by the plain, volatile, ordered, and
+// unaligned families.
+// =============================================================================
+enum class UnsafeAccessKind {
+  Relaxed,
+  Opaque,
+  Acquire,
+  Release,
+  Volatile
+};
+
+struct UnsafeAccessDesc {
+  BasicType type;
+  bool is_store;
+  UnsafeAccessKind kind;
+  bool unaligned;
+};
+
+// =============================================================================
 // JeandleRuntimeCalleeFn — function pointer type for runtime stub resolvers.
 // Each resolver materializes the stub/SharedRuntime FunctionCallee in the
 // given LLVM module.
@@ -134,8 +153,17 @@ class JeandleIntrinsicLowering : public StackObj {
   // cannot be lowered (caller should fall back to normal invoke).
   bool lower(vmIntrinsics::ID id, const ciMethod* target);
 
+  // Emit a guarded method-entry fast path, retaining the inlinee bytecodes
+  // for inputs outside the intrinsic's supported domain.
+  bool lower_inlinee();
+
   // Is this intrinsic ID one that Jeandle knows how to lower?
   static bool is_supported(vmIntrinsics::ID id);
+
+  // Populate desc for an Unsafe memory access intrinsic. Returns false for IDs
+  // that are not currently classified.
+  static bool classify_unsafe_memory_access(vmIntrinsics::ID id,
+                                            UnsafeAccessDesc& desc);
 
  private:
   JeandleAbstractInterpreter* _interp;
@@ -156,6 +184,31 @@ class JeandleIntrinsicLowering : public StackObj {
   // ========================================================================
   // Shared emit helpers
   // ========================================================================
+
+  // Lower one Unsafe memory access after classification. Returns false when
+  // the call must use the ordinary Java fallback.
+  bool lower_unsafe_memory_access(vmIntrinsics::ID id);
+
+  // Compute the address for an Unsafe base/offset pair. Object bases produce
+  // a Java-heap GEP; a null primitive base produces a native pointer.
+  llvm::Value* compute_unsafe_address(llvm::Value* base,
+                                      llvm::Value* offset,
+                                      const UnsafeAccessDesc& desc);
+
+  // Emit a runtime guard for an Unsafe condition that cannot be proven at
+  // compile time. The failing edge deoptimizes with Reason_intrinsic; the
+  // caller continues on the passing edge. Returns false when the condition is
+  // statically failing or this call site has already trapped too often.
+  bool guard_unsafe_condition(llvm::Value* condition, const char* name);
+
+  // Lower a primitive access whose base may be either null (native memory)
+  // or a non-null Java object. The runtime branch keeps each provenance in
+  // its own address space instead of collapsing both into a generic pointer.
+  void lower_unsafe_mixed_primitive_access(llvm::Value* base,
+                                           llvm::Value* offset,
+                                           llvm::Value* value,
+                                           const UnsafeAccessDesc& desc,
+                                           uint64_t alignment);
 
   bool lower_native_time_func(llvm::FunctionCallee callee);
 
@@ -251,6 +304,9 @@ class JeandleIntrinsicLowering : public StackObj {
   bool lower_spin_wait_hint();       // arch-specific
   bool lower_writeback0();           // arch-specific
   bool lower_writeback_sync(vmIntrinsics::ID id); // arch-specific
+  bool lower_big_integer(vmIntrinsics::ID id);
+  llvm::CallBase* emit_big_integer_stub(JeandleRuntimeCalleeFn callee,
+                                        llvm::ArrayRef<llvm::Value*> args);
   bool lower_compare_unsigned(vmIntrinsics::ID id);
   llvm::Value* klass_value_for_mirror(llvm::Value* mirror) const;
   bool lower_class_cast();
@@ -264,14 +320,22 @@ class JeandleIntrinsicLowering : public StackObj {
   bool lower_divide_unsigned(vmIntrinsics::ID id);
   bool lower_remainder_unsigned(vmIntrinsics::ID id);
   bool lower_multiply_high(vmIntrinsics::ID id);
+  bool lower_update_crc32();
+  bool lower_update_checksum(vmIntrinsics::ID id);
+  bool lower_base64(vmIntrinsics::ID id);
   bool lower_digestBase_implCompress(vmIntrinsics::ID id);
   bool lower_digestBase_implCompressMB();
 
-  // ---- shared crypto-intrinsic helpers ----
+  // ---- shared stub-intrinsic helpers ----
   llvm::CallBase* emit_crypto_stub(JeandleRuntimeCalleeFn callee,
                                    llvm::ArrayRef<llvm::Value*> args);
+  // HotSpot leaf stubs access only memory reachable from their pointer
+  // arguments (read, plus write when `writes`) and VM-owned constant tables
+  // that IR cannot name. Input and output buffers may alias, so no argument
+  // is marked noalias.
+  static void set_stub_memory_effects(llvm::CallBase* call, bool writes);
   // Descriptor for one Java parameter slot in expect_signature.
-  enum class SigKind { ByteArray, IntArray, LongArray, Int, Object };
+  enum class SigKind { ByteArray, IntArray, LongArray, Int, Long, Boolean, Object };
   // Validate that sig's parameters match `params` in arity and per-slot
   // kinds, and that the return basic type is `ret`. Array kinds also require
   // the exact array element signature name ("[B"/"[I"/"[J"); a T_ILLEGAL
@@ -326,14 +390,23 @@ class JeandleIntrinsicLowering : public StackObj {
   bool lower_chacha20_block();
   bool lower_poly1305_process_blocks();
   bool lower_new_array();
+  bool lower_reflect_array_length();
+  bool lower_unsafe_allocate_array();
   bool lower_unsafe_allocate_instance();
   bool lower_object_notify(vmIntrinsics::ID id);
+  bool lower_object_size();
+  bool lower_jvmti_notify(vmIntrinsics::ID id);
   bool lower_vectorized_mismatch();
+  // ArraysSupport.vectorizedHashCode: forwards all five arguments to the
+  // jeandle.vectorized_hashcode JavaOp after validating a constant basicType.
+  bool lower_vectorized_hashcode();
   bool lower_arraycopy();
   // StringUTF16 trusted single-code-unit access. The byte[] backing stores
   // UTF16 values in the platform's native byte order.
   bool lower_string_char_access(bool is_store);
   bool lower_string_intrinsic(vmIntrinsics::ID id);
+  bool lower_character_intrinsic(vmIntrinsics::ID id);
+  llvm::Value* lower_character_predicate(vmIntrinsics::ID id, llvm::Value* ch);
   bool lower_arrays_copy_of(bool is_copy_of_range);
   bool lower_object_clone();
   void emit_clone_copy(llvm::Value* src_base,

@@ -221,7 +221,7 @@ public class TestNonNullFacts {
         FileCheck thread = ir("testCurrentThread", false);
         thread.selectFunction("define.*@jeandle.current_thread_obj\\(");
         thread.checkPattern("define.*noundef nonnull ptr");
-        thread.checkPattern("load ptr addrspace\\(1\\).*?(?=.*!nonnull)(?=.*!noundef)");
+        thread.checkPattern("load atomic ptr addrspace\\(1\\).*?(?=.*!nonnull)(?=.*!noundef)");
         FileCheck invoke = ir("testInvoke", false, Object.class);
         invoke.selectFunction("define.*TestNonNullFacts_testInvoke.*root");
         invoke.checkPattern("invoke.*@.*toString.*ptr addrspace\\(1\\) noundef nonnull");

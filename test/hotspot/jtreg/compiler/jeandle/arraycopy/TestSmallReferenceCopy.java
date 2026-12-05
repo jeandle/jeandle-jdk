@@ -118,9 +118,12 @@ public class TestSmallReferenceCopy {
                             + "\\) %arraycopy\\.load[0-9]*, ptr addrspace\\(1\\)");
                 }
             } else {
-                optimized.checkPatternAnywhere(
-                        "call void @StubRoutines_(?:arrayof_)?oop_disjoint_arraycopy_uninit\\(.*i64 "
-                        + (name.equals("copyOf9") ? 9 : 8) + "\\)");
+                String copyType = reduceInitialCardMarks
+                        ? (compressed ? "jint" : "jlong") : "oop";
+                String suffix = reduceInitialCardMarks ? "" : "_uninit";
+                optimized.checkPatternAnywhere("call void @StubRoutines_(?:arrayof_)?"
+                        + copyType + "_disjoint_arraycopy" + suffix
+                        + "\\(.*i64 " + (name.equals("copyOf9") ? 9 : 8) + "\\)");
             }
             optimized.checkPattern(Platform.isAArch64()
                     ? "call void @llvm\\.aarch64\\.dmb\\(i32 10\\)" : "fence release");

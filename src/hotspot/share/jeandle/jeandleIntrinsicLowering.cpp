@@ -22,6 +22,7 @@
 #include "jeandle/__llvmHeadersBegin__.hpp"
 #include "llvm/ADT/FloatingPointMode.h"
 #include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/GCStrategy.h"
@@ -31,9 +32,11 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/ModRef.h"
 
 #include "jeandle/jeandleAbstractInterpreter.hpp"
+#include "jeandle/jeandleCompilation.hpp"
 #include "jeandle/jeandleRuntimeRoutine.hpp"
 #include "jeandle/jeandleType.hpp"
 #include "jeandle/jeandleUtils.hpp"
@@ -47,6 +50,7 @@
 #include "ci/ciMethod.hpp"
 #include "ci/ciSignature.hpp"
 #include "ci/ciSymbol.hpp"
+#include "ci/ciTypeArrayKlass.hpp"
 #include "classfile/vmClasses.hpp"
 #include "classfile/javaClasses.hpp"
 #include "classfile/vmIntrinsics.hpp"
@@ -58,6 +62,9 @@
 #include "oops/klass.inline.hpp"
 #include "oops/klassVtable.hpp"
 #include "oops/method.hpp"
+#if INCLUDE_JVMTI
+#include "prims/jvmtiThreadState.hpp"
+#endif
 #include "runtime/deoptimization.hpp"
 #include "runtime/globals.hpp"
 #include "runtime/vm_version.hpp"
@@ -95,7 +102,7 @@ void apply_memory_attr(llvm::CallBase* call, const CallSiteAttributeMetadata& at
   }
 }
 
-// Native word width of the crypto/digest stub ABI. jeandleRuntimeRoutine.hpp
+// Native word width of the platform stub ABI. jeandleRuntimeRoutine.hpp
 // declares integer arguments with BitsPerWord, so conversions from Java ints
 // target that exact type rather than a data-layout pointer width; a mismatch
 // between the two would be caught by the IR builder at the call site.
@@ -126,6 +133,8 @@ JeandleIntrinsicLowering::JeandleIntrinsicLowering(JeandleAbstractInterpreter* i
 // =============================================================================
 
 bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
+  // TODO: Add plain Unsafe.getInt/putInt lowering for ScopedValue cache misses,
+  // preserving both heap-relative and null-base native-address semantics.
   // CPU feature-dependent intrinsics — arch-specific checks
   switch (id) {
     case vmIntrinsics::_floor:
@@ -159,6 +168,12 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
 
     case vmIntrinsics::_vectorizedMismatch:
       return UseVectorizedMismatchIntrinsic;
+
+    // The platform flag already encodes the vector capability C2 requires
+    // (x86: UseAVX >= 2, aarch64: NEON); riscv keeps it off and takes the
+    // Java fallback.
+    case vmIntrinsics::_vectorizedHashCode:
+      return UseVectorizedHashCodeIntrinsic;
 
     // floatToFloat16/float16ToFloat: gated on the same
     // VM_Version::supports_float16() predicate that turns on the template
@@ -286,8 +301,21 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     case vmIntrinsics::_Class_cast:
     case vmIntrinsics::_isAssignableFrom:
 
-    // currentThread
+    // Thread and ScopedValue native handles.
+    case vmIntrinsics::_currentCarrierThread:
+    case vmIntrinsics::_setCurrentThread:
+    case vmIntrinsics::_scopedValueCache:
+    case vmIntrinsics::_setScopedValueCache:
     case vmIntrinsics::_currentThread:
+
+#if INCLUDE_JVMTI
+    case vmIntrinsics::_notifyJvmtiVThreadStart:
+    case vmIntrinsics::_notifyJvmtiVThreadEnd:
+    case vmIntrinsics::_notifyJvmtiVThreadMount:
+    case vmIntrinsics::_notifyJvmtiVThreadUnmount:
+    case vmIntrinsics::_notifyJvmtiVThreadHideFrames:
+#endif
+    case vmIntrinsics::_getObjectSize:
 
     // Reference*
     case vmIntrinsics::_Reference_get:
@@ -296,9 +324,97 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
 
     // newArray
     case vmIntrinsics::_newArray:
+    case vmIntrinsics::_getLength:
+    case vmIntrinsics::_allocateUninitializedArray:
 
     // Unsafe.allocateInstance
     case vmIntrinsics::_allocateInstance:
+
+    // Unsafe plain, volatile, ordered, and unaligned memory access
+    case vmIntrinsics::_getReference:
+    case vmIntrinsics::_getBoolean:
+    case vmIntrinsics::_getByte:
+    case vmIntrinsics::_getShort:
+    case vmIntrinsics::_getChar:
+    case vmIntrinsics::_getInt:
+    case vmIntrinsics::_getLong:
+    case vmIntrinsics::_getFloat:
+    case vmIntrinsics::_getDouble:
+    case vmIntrinsics::_putReference:
+    case vmIntrinsics::_putBoolean:
+    case vmIntrinsics::_putByte:
+    case vmIntrinsics::_putShort:
+    case vmIntrinsics::_putChar:
+    case vmIntrinsics::_putInt:
+    case vmIntrinsics::_putLong:
+    case vmIntrinsics::_putFloat:
+    case vmIntrinsics::_putDouble:
+
+    case vmIntrinsics::_getShortUnaligned:
+    case vmIntrinsics::_getCharUnaligned:
+    case vmIntrinsics::_getIntUnaligned:
+    case vmIntrinsics::_getLongUnaligned:
+    case vmIntrinsics::_putShortUnaligned:
+    case vmIntrinsics::_putCharUnaligned:
+    case vmIntrinsics::_putIntUnaligned:
+    case vmIntrinsics::_putLongUnaligned:
+
+    case vmIntrinsics::_getReferenceVolatile:
+    case vmIntrinsics::_getBooleanVolatile:
+    case vmIntrinsics::_getByteVolatile:
+    case vmIntrinsics::_getShortVolatile:
+    case vmIntrinsics::_getCharVolatile:
+    case vmIntrinsics::_getIntVolatile:
+    case vmIntrinsics::_getLongVolatile:
+    case vmIntrinsics::_getFloatVolatile:
+    case vmIntrinsics::_getDoubleVolatile:
+    case vmIntrinsics::_putReferenceVolatile:
+    case vmIntrinsics::_putBooleanVolatile:
+    case vmIntrinsics::_putByteVolatile:
+    case vmIntrinsics::_putShortVolatile:
+    case vmIntrinsics::_putCharVolatile:
+    case vmIntrinsics::_putIntVolatile:
+    case vmIntrinsics::_putLongVolatile:
+    case vmIntrinsics::_putFloatVolatile:
+    case vmIntrinsics::_putDoubleVolatile:
+
+    case vmIntrinsics::_getReferenceAcquire:
+    case vmIntrinsics::_getBooleanAcquire:
+    case vmIntrinsics::_getByteAcquire:
+    case vmIntrinsics::_getShortAcquire:
+    case vmIntrinsics::_getCharAcquire:
+    case vmIntrinsics::_getIntAcquire:
+    case vmIntrinsics::_getLongAcquire:
+    case vmIntrinsics::_getFloatAcquire:
+    case vmIntrinsics::_getDoubleAcquire:
+    case vmIntrinsics::_putReferenceRelease:
+    case vmIntrinsics::_putBooleanRelease:
+    case vmIntrinsics::_putByteRelease:
+    case vmIntrinsics::_putShortRelease:
+    case vmIntrinsics::_putCharRelease:
+    case vmIntrinsics::_putIntRelease:
+    case vmIntrinsics::_putLongRelease:
+    case vmIntrinsics::_putFloatRelease:
+    case vmIntrinsics::_putDoubleRelease:
+
+    case vmIntrinsics::_getReferenceOpaque:
+    case vmIntrinsics::_getBooleanOpaque:
+    case vmIntrinsics::_getByteOpaque:
+    case vmIntrinsics::_getShortOpaque:
+    case vmIntrinsics::_getCharOpaque:
+    case vmIntrinsics::_getIntOpaque:
+    case vmIntrinsics::_getLongOpaque:
+    case vmIntrinsics::_getFloatOpaque:
+    case vmIntrinsics::_getDoubleOpaque:
+    case vmIntrinsics::_putReferenceOpaque:
+    case vmIntrinsics::_putBooleanOpaque:
+    case vmIntrinsics::_putByteOpaque:
+    case vmIntrinsics::_putShortOpaque:
+    case vmIntrinsics::_putCharOpaque:
+    case vmIntrinsics::_putIntOpaque:
+    case vmIntrinsics::_putLongOpaque:
+    case vmIntrinsics::_putFloatOpaque:
+    case vmIntrinsics::_putDoubleOpaque:
 
     // Object monitor notifications.
     case vmIntrinsics::_notify:
@@ -327,6 +443,7 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     // fence
     case vmIntrinsics::_loadFence:
     case vmIntrinsics::_storeFence:
+    case vmIntrinsics::_storeStoreFence:
     case vmIntrinsics::_fullFence:
 
     // Preconditions
@@ -400,6 +517,16 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     case vmIntrinsics::_hashCode:
     case vmIntrinsics::_identityHashCode:
 
+    case vmIntrinsics::_encodeISOArray:
+    case vmIntrinsics::_encodeByteISOArray:
+    case vmIntrinsics::_encodeAsciiArray:
+    case vmIntrinsics::_countPositives:
+    case vmIntrinsics::_isDigit:
+    case vmIntrinsics::_isLowerCase:
+    case vmIntrinsics::_isUpperCase:
+    case vmIntrinsics::_isWhitespace:
+      return true;
+
     // String operations over Latin1 and native-endian UTF16 arrays.
     case vmIntrinsics::_compareToL:
     case vmIntrinsics::_compareToU:
@@ -426,6 +553,18 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     // arrayequals
     case vmIntrinsics::_equalsB:
     case vmIntrinsics::_equalsC:
+      return true;
+
+    // Checksums and Base64 use conditionally generated platform stubs.
+    case vmIntrinsics::_updateCRC32:
+    case vmIntrinsics::_updateBytesCRC32:
+    case vmIntrinsics::_updateByteBufferCRC32:
+    case vmIntrinsics::_updateBytesCRC32C:
+    case vmIntrinsics::_updateDirectByteBufferCRC32C:
+    case vmIntrinsics::_updateBytesAdler32:
+    case vmIntrinsics::_updateByteBufferAdler32:
+    case vmIntrinsics::_base64_encodeBlock:
+    case vmIntrinsics::_base64_decodeBlock:
       return true;
 
     // Single-block digest compression (MD5 and the SHA family).
@@ -455,9 +594,276 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     case vmIntrinsics::_poly1305_processBlocks:
       return true;
 
+    case vmIntrinsics::_multiplyToLen:
+    case vmIntrinsics::_squareToLen:
+    case vmIntrinsics::_mulAdd:
+    case vmIntrinsics::_montgomeryMultiply:
+    case vmIntrinsics::_montgomerySquare:
+    case vmIntrinsics::_bigIntegerRightShiftWorker:
+    case vmIntrinsics::_bigIntegerLeftShiftWorker:
+      return true;
+
     // StringUTF16 trusted single-code-unit access
     case vmIntrinsics::_getCharStringU:
     case vmIntrinsics::_putCharStringU:
+      return true;
+
+    default:
+      return false;
+  }
+}
+
+bool JeandleIntrinsicLowering::classify_unsafe_memory_access(
+    vmIntrinsics::ID id, UnsafeAccessDesc& desc) {
+  switch (id) {
+    case vmIntrinsics::_getReference:
+      desc = {T_OBJECT, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getBoolean:
+      desc = {T_BOOLEAN, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getByte:
+      desc = {T_BYTE, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getShort:
+      desc = {T_SHORT, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getChar:
+      desc = {T_CHAR, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getInt:
+      desc = {T_INT, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getLong:
+      desc = {T_LONG, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getFloat:
+      desc = {T_FLOAT, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_getDouble:
+      desc = {T_DOUBLE, false, UnsafeAccessKind::Relaxed, false};
+      return true;
+
+    case vmIntrinsics::_putReference:
+      desc = {T_OBJECT, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putBoolean:
+      desc = {T_BOOLEAN, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putByte:
+      desc = {T_BYTE, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putShort:
+      desc = {T_SHORT, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putChar:
+      desc = {T_CHAR, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putInt:
+      desc = {T_INT, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putLong:
+      desc = {T_LONG, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putFloat:
+      desc = {T_FLOAT, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+    case vmIntrinsics::_putDouble:
+      desc = {T_DOUBLE, true, UnsafeAccessKind::Relaxed, false};
+      return true;
+
+    case vmIntrinsics::_getShortUnaligned:
+      desc = {T_SHORT, false, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_getCharUnaligned:
+      desc = {T_CHAR, false, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_getIntUnaligned:
+      desc = {T_INT, false, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_getLongUnaligned:
+      desc = {T_LONG, false, UnsafeAccessKind::Relaxed, true};
+      return true;
+
+    case vmIntrinsics::_putShortUnaligned:
+      desc = {T_SHORT, true, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_putCharUnaligned:
+      desc = {T_CHAR, true, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_putIntUnaligned:
+      desc = {T_INT, true, UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_putLongUnaligned:
+      desc = {T_LONG, true, UnsafeAccessKind::Relaxed, true};
+      return true;
+
+    case vmIntrinsics::_getReferenceVolatile:
+      desc = {T_OBJECT, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getBooleanVolatile:
+      desc = {T_BOOLEAN, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getByteVolatile:
+      desc = {T_BYTE, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getShortVolatile:
+      desc = {T_SHORT, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getCharVolatile:
+      desc = {T_CHAR, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getIntVolatile:
+      desc = {T_INT, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getLongVolatile:
+      desc = {T_LONG, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getFloatVolatile:
+      desc = {T_FLOAT, false, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getDoubleVolatile:
+      desc = {T_DOUBLE, false, UnsafeAccessKind::Volatile, false};
+      return true;
+
+    case vmIntrinsics::_putReferenceVolatile:
+      desc = {T_OBJECT, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putBooleanVolatile:
+      desc = {T_BOOLEAN, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putByteVolatile:
+      desc = {T_BYTE, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putShortVolatile:
+      desc = {T_SHORT, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putCharVolatile:
+      desc = {T_CHAR, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putIntVolatile:
+      desc = {T_INT, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putLongVolatile:
+      desc = {T_LONG, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putFloatVolatile:
+      desc = {T_FLOAT, true, UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_putDoubleVolatile:
+      desc = {T_DOUBLE, true, UnsafeAccessKind::Volatile, false};
+      return true;
+
+    case vmIntrinsics::_getReferenceAcquire:
+      desc = {T_OBJECT, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getBooleanAcquire:
+      desc = {T_BOOLEAN, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getByteAcquire:
+      desc = {T_BYTE, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getShortAcquire:
+      desc = {T_SHORT, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getCharAcquire:
+      desc = {T_CHAR, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getIntAcquire:
+      desc = {T_INT, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getLongAcquire:
+      desc = {T_LONG, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getFloatAcquire:
+      desc = {T_FLOAT, false, UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_getDoubleAcquire:
+      desc = {T_DOUBLE, false, UnsafeAccessKind::Acquire, false};
+      return true;
+
+    case vmIntrinsics::_putReferenceRelease:
+      desc = {T_OBJECT, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putBooleanRelease:
+      desc = {T_BOOLEAN, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putByteRelease:
+      desc = {T_BYTE, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putShortRelease:
+      desc = {T_SHORT, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putCharRelease:
+      desc = {T_CHAR, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putIntRelease:
+      desc = {T_INT, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putLongRelease:
+      desc = {T_LONG, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putFloatRelease:
+      desc = {T_FLOAT, true, UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_putDoubleRelease:
+      desc = {T_DOUBLE, true, UnsafeAccessKind::Release, false};
+      return true;
+
+    case vmIntrinsics::_getReferenceOpaque:
+      desc = {T_OBJECT, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getBooleanOpaque:
+      desc = {T_BOOLEAN, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getByteOpaque:
+      desc = {T_BYTE, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getShortOpaque:
+      desc = {T_SHORT, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getCharOpaque:
+      desc = {T_CHAR, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getIntOpaque:
+      desc = {T_INT, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getLongOpaque:
+      desc = {T_LONG, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getFloatOpaque:
+      desc = {T_FLOAT, false, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_getDoubleOpaque:
+      desc = {T_DOUBLE, false, UnsafeAccessKind::Opaque, false};
+      return true;
+
+    case vmIntrinsics::_putReferenceOpaque:
+      desc = {T_OBJECT, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putBooleanOpaque:
+      desc = {T_BOOLEAN, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putByteOpaque:
+      desc = {T_BYTE, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putShortOpaque:
+      desc = {T_SHORT, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putCharOpaque:
+      desc = {T_CHAR, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putIntOpaque:
+      desc = {T_INT, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putLongOpaque:
+      desc = {T_LONG, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putFloatOpaque:
+      desc = {T_FLOAT, true, UnsafeAccessKind::Opaque, false};
+      return true;
+    case vmIntrinsics::_putDoubleOpaque:
+      desc = {T_DOUBLE, true, UnsafeAccessKind::Opaque, false};
       return true;
 
     default:
@@ -665,8 +1071,32 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
 
     // Thread.currentThread()
     case vmIntrinsics::_currentThread:
+      // TODO: Exploit !changes_current_thread() on the compilation root to merge
+      // repeated queries while preserving oop relocation across safepoints.
       return lower_java_op("jeandle.current_thread_obj",
                            {CTRL_NONE, MEM_READ});
+
+    case vmIntrinsics::_currentCarrierThread:
+      return lower_java_op("jeandle.current_carrier_thread_obj", {CTRL_NONE, MEM_READ});
+    case vmIntrinsics::_scopedValueCache:
+      return lower_java_op("jeandle.scoped_value_cache", {CTRL_NONE, MEM_READ});
+    case vmIntrinsics::_setScopedValueCache:
+      return lower_java_op("jeandle.set_scoped_value_cache", {CTRL_NONE, MEM_READ | MEM_WRITE});
+    case vmIntrinsics::_setCurrentThread:
+      if (!JeandleCompilation::current()->method()->changes_current_thread()) {
+        return false;
+      }
+      return lower_java_op("jeandle.set_current_thread_obj", {CTRL_NONE, MEM_READ | MEM_WRITE});
+#if INCLUDE_JVMTI
+    case vmIntrinsics::_notifyJvmtiVThreadStart:
+    case vmIntrinsics::_notifyJvmtiVThreadEnd:
+    case vmIntrinsics::_notifyJvmtiVThreadMount:
+    case vmIntrinsics::_notifyJvmtiVThreadUnmount:
+    case vmIntrinsics::_notifyJvmtiVThreadHideFrames:
+      return lower_jvmti_notify(id);
+#endif
+    case vmIntrinsics::_getObjectSize:
+      return lower_object_size();
 
     // Class queries
     case vmIntrinsics::_isArray:
@@ -698,13 +1128,105 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     case vmIntrinsics::_vectorizedMismatch:
       return lower_vectorized_mismatch();
 
+    case vmIntrinsics::_vectorizedHashCode:
+      return lower_vectorized_hashcode();
+
     // newArray
     case vmIntrinsics::_newArray:
       return lower_new_array();
+    case vmIntrinsics::_getLength:
+      return lower_reflect_array_length();
+    case vmIntrinsics::_allocateUninitializedArray:
+      return lower_unsafe_allocate_array();
 
     // Unsafe.allocateInstance
     case vmIntrinsics::_allocateInstance:
       return lower_unsafe_allocate_instance();
+
+    // Unsafe plain, volatile, ordered, and unaligned memory access
+    case vmIntrinsics::_getReference:
+    case vmIntrinsics::_getBoolean:
+    case vmIntrinsics::_getByte:
+    case vmIntrinsics::_getShort:
+    case vmIntrinsics::_getChar:
+    case vmIntrinsics::_getInt:
+    case vmIntrinsics::_getLong:
+    case vmIntrinsics::_getFloat:
+    case vmIntrinsics::_getDouble:
+    case vmIntrinsics::_putReference:
+    case vmIntrinsics::_putBoolean:
+    case vmIntrinsics::_putByte:
+    case vmIntrinsics::_putShort:
+    case vmIntrinsics::_putChar:
+    case vmIntrinsics::_putInt:
+    case vmIntrinsics::_putLong:
+    case vmIntrinsics::_putFloat:
+    case vmIntrinsics::_putDouble:
+
+    case vmIntrinsics::_getShortUnaligned:
+    case vmIntrinsics::_getCharUnaligned:
+    case vmIntrinsics::_getIntUnaligned:
+    case vmIntrinsics::_getLongUnaligned:
+    case vmIntrinsics::_putShortUnaligned:
+    case vmIntrinsics::_putCharUnaligned:
+    case vmIntrinsics::_putIntUnaligned:
+    case vmIntrinsics::_putLongUnaligned:
+
+    case vmIntrinsics::_getReferenceVolatile:
+    case vmIntrinsics::_getBooleanVolatile:
+    case vmIntrinsics::_getByteVolatile:
+    case vmIntrinsics::_getShortVolatile:
+    case vmIntrinsics::_getCharVolatile:
+    case vmIntrinsics::_getIntVolatile:
+    case vmIntrinsics::_getLongVolatile:
+    case vmIntrinsics::_getFloatVolatile:
+    case vmIntrinsics::_getDoubleVolatile:
+    case vmIntrinsics::_putReferenceVolatile:
+    case vmIntrinsics::_putBooleanVolatile:
+    case vmIntrinsics::_putByteVolatile:
+    case vmIntrinsics::_putShortVolatile:
+    case vmIntrinsics::_putCharVolatile:
+    case vmIntrinsics::_putIntVolatile:
+    case vmIntrinsics::_putLongVolatile:
+    case vmIntrinsics::_putFloatVolatile:
+    case vmIntrinsics::_putDoubleVolatile:
+    case vmIntrinsics::_getReferenceAcquire:
+    case vmIntrinsics::_getBooleanAcquire:
+    case vmIntrinsics::_getByteAcquire:
+    case vmIntrinsics::_getShortAcquire:
+    case vmIntrinsics::_getCharAcquire:
+    case vmIntrinsics::_getIntAcquire:
+    case vmIntrinsics::_getLongAcquire:
+    case vmIntrinsics::_getFloatAcquire:
+    case vmIntrinsics::_getDoubleAcquire:
+    case vmIntrinsics::_putReferenceRelease:
+    case vmIntrinsics::_putBooleanRelease:
+    case vmIntrinsics::_putByteRelease:
+    case vmIntrinsics::_putShortRelease:
+    case vmIntrinsics::_putCharRelease:
+    case vmIntrinsics::_putIntRelease:
+    case vmIntrinsics::_putLongRelease:
+    case vmIntrinsics::_putFloatRelease:
+    case vmIntrinsics::_putDoubleRelease:
+    case vmIntrinsics::_getReferenceOpaque:
+    case vmIntrinsics::_getBooleanOpaque:
+    case vmIntrinsics::_getByteOpaque:
+    case vmIntrinsics::_getShortOpaque:
+    case vmIntrinsics::_getCharOpaque:
+    case vmIntrinsics::_getIntOpaque:
+    case vmIntrinsics::_getLongOpaque:
+    case vmIntrinsics::_getFloatOpaque:
+    case vmIntrinsics::_getDoubleOpaque:
+    case vmIntrinsics::_putReferenceOpaque:
+    case vmIntrinsics::_putBooleanOpaque:
+    case vmIntrinsics::_putByteOpaque:
+    case vmIntrinsics::_putShortOpaque:
+    case vmIntrinsics::_putCharOpaque:
+    case vmIntrinsics::_putIntOpaque:
+    case vmIntrinsics::_putLongOpaque:
+    case vmIntrinsics::_putFloatOpaque:
+    case vmIntrinsics::_putDoubleOpaque:
+      return lower_unsafe_memory_access(id);
 
     case vmIntrinsics::_notify:
     case vmIntrinsics::_notifyAll:
@@ -737,6 +1259,7 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     // fence
     case vmIntrinsics::_loadFence:
     case vmIntrinsics::_storeFence:
+    case vmIntrinsics::_storeStoreFence:
     case vmIntrinsics::_fullFence:
       return lower_llvm_fence(id);
 
@@ -833,11 +1356,35 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     case vmIntrinsics::_inflateStringB:
       return lower_string_intrinsic(id);
 
+    case vmIntrinsics::_encodeISOArray:
+    case vmIntrinsics::_encodeByteISOArray:
+    case vmIntrinsics::_encodeAsciiArray:
+    case vmIntrinsics::_countPositives:
+    case vmIntrinsics::_isDigit:
+    case vmIntrinsics::_isLowerCase:
+    case vmIntrinsics::_isUpperCase:
+    case vmIntrinsics::_isWhitespace:
+      return lower_character_intrinsic(id);
+
     // arraycopy
     case vmIntrinsics::_equalsB:
       return lower_arrayequals(T_BYTE);
     case vmIntrinsics::_equalsC:
       return lower_arrayequals(T_CHAR);
+
+    case vmIntrinsics::_updateCRC32:
+      return lower_update_crc32();
+    case vmIntrinsics::_updateBytesCRC32:
+    case vmIntrinsics::_updateByteBufferCRC32:
+    case vmIntrinsics::_updateBytesCRC32C:
+    case vmIntrinsics::_updateDirectByteBufferCRC32C:
+    case vmIntrinsics::_updateBytesAdler32:
+    case vmIntrinsics::_updateByteBufferAdler32:
+      return lower_update_checksum(id);
+
+    case vmIntrinsics::_base64_encodeBlock:
+    case vmIntrinsics::_base64_decodeBlock:
+      return lower_base64(id);
 
     case vmIntrinsics::_md5_implCompress:
     case vmIntrinsics::_sha_implCompress:
@@ -845,6 +1392,15 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     case vmIntrinsics::_sha5_implCompress:
     case vmIntrinsics::_sha3_implCompress:
       return lower_digestBase_implCompress(id);
+
+    case vmIntrinsics::_multiplyToLen:
+    case vmIntrinsics::_squareToLen:
+    case vmIntrinsics::_mulAdd:
+    case vmIntrinsics::_montgomeryMultiply:
+    case vmIntrinsics::_montgomerySquare:
+    case vmIntrinsics::_bigIntegerRightShiftWorker:
+    case vmIntrinsics::_bigIntegerLeftShiftWorker:
+      return lower_big_integer(id);
 
     // Multi-block digest compression (per-receiver-algorithm guarded).
     case vmIntrinsics::_digestBase_implCompressMB:
@@ -899,6 +1455,952 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
 }
 
 // =============================================================================
+// Unsafe memory access
+// =============================================================================
+
+static bool base_is_null_or_unknown(llvm::Value* base) {
+  return llvm::isa<llvm::ConstantPointerNull>(base) ||
+         llvm::isa<llvm::UndefValue>(base);
+}
+
+static bool base_is_statically_nullable(
+    const llvm::Value* base, const llvm::DataLayout& data_layout) {
+  // PoisonValue is a subclass of UndefValue, so this also rejects poison.
+  if (llvm::isa<llvm::ConstantPointerNull>(base) ||
+      llvm::isa<llvm::UndefValue>(base)) {
+    return true;
+  }
+
+  llvm::SimplifyQuery query(data_layout);
+  return !llvm::isKnownNonZero(base, query);
+}
+
+static llvm::AtomicOrdering llvm_ordering_for(UnsafeAccessKind kind) {
+  switch (kind) {
+    case UnsafeAccessKind::Relaxed:
+      return llvm::AtomicOrdering::Unordered;
+    case UnsafeAccessKind::Opaque:
+      return llvm::AtomicOrdering::Monotonic;
+    case UnsafeAccessKind::Acquire:
+      return llvm::AtomicOrdering::Acquire;
+    case UnsafeAccessKind::Release:
+      return llvm::AtomicOrdering::Release;
+    case UnsafeAccessKind::Volatile:
+      return llvm::AtomicOrdering::SequentiallyConsistent;
+  }
+  return llvm::AtomicOrdering::Unordered;
+}
+
+static llvm::Type* unsafe_unaligned_combine_type(
+    BasicType type, llvm::LLVMContext& context) {
+  switch (type) {
+    case T_SHORT:
+    case T_CHAR:
+      return llvm::Type::getInt16Ty(context);
+    case T_FLOAT:
+    case T_INT:
+      return llvm::Type::getInt32Ty(context);
+    case T_DOUBLE:
+    case T_LONG:
+      return llvm::Type::getInt64Ty(context);
+    default:
+      ShouldNotReachHere();
+      return nullptr;
+  }
+}
+
+static uint64_t unsafe_natural_alignment(BasicType type) {
+  switch (type) {
+    case T_BOOLEAN:
+    case T_BYTE:
+      return 1;
+    case T_SHORT:
+    case T_CHAR:
+      return 2;
+    case T_INT:
+    case T_FLOAT:
+      return 4;
+    case T_LONG:
+    case T_DOUBLE:
+      return 8;
+    default:
+      ShouldNotReachHere();
+      return 1;
+  }
+}
+
+static unsigned int unsafe_known_trailing_zero_bits(
+    llvm::Value* value, const llvm::DataLayout& data_layout) {
+  if (!llvm::isa<llvm::IntegerType>(value->getType())) {
+    return 0;
+  }
+
+  const llvm::KnownBits known = llvm::computeKnownBits(value, data_layout);
+  return known.Zero.countTrailingOnes();
+}
+
+static uint64_t unsafe_proven_alignment(
+    llvm::Value* base, llvm::Value* offset, BasicType type,
+    const llvm::DataLayout& data_layout) {
+  const uint64_t required = unsafe_natural_alignment(type);
+  // Natural Unsafe accesses need at most 8-byte alignment; cap the shift to
+  // avoid undefined behavior for a known-zero i64.
+  const unsigned int trailing_zeros =
+      MIN2(unsafe_known_trailing_zero_bits(offset, data_layout), 6U);
+  const uint64_t offset_alignment =
+      uint64_t(1) << trailing_zeros;
+
+  // A null primitive base denotes a native address, so its alignment is the
+  // alignment of the offset. A mixed base must also support the native case;
+  // Java object alignment cannot improve that address.
+  if (base_is_null_or_unknown(base)) {
+    return MIN2(required, offset_alignment);
+  }
+  return MIN2(required,
+              MIN2((uint64_t) MinObjAlignmentInBytes, offset_alignment));
+}
+
+static uint64_t unsafe_component_shift(unsigned int component_index,
+                                       unsigned int component_count,
+                                       unsigned int component_size) {
+#ifdef VM_LITTLE_ENDIAN
+  return (uint64_t) component_index * component_size * 8;
+#else
+  return (uint64_t) (component_count - 1 - component_index) *
+         component_size * 8;
+#endif
+}
+
+static llvm::Value* offset_is_aligned(llvm::IRBuilder<>& builder,
+                                      llvm::Value* offset,
+                                      uint64_t mask,
+                                      const char* remainder_name,
+                                      const char* predicate_name) {
+  llvm::Value* remainder = builder.CreateAnd(
+      offset, builder.getInt64(mask), remainder_name);
+  return builder.CreateICmpEQ(
+      remainder, builder.getInt64(0), predicate_name);
+}
+
+static llvm::Value* load_unaligned_components(
+    llvm::IRBuilder<>& builder, llvm::Value* address,
+    llvm::Type* component_type, unsigned int component_count,
+    llvm::Type* combine_type, llvm::AtomicOrdering ordering,
+    llvm::LLVMContext& context) {
+  const unsigned int component_size =
+      component_type->getIntegerBitWidth() / 8;
+
+  if (component_count == 1 && component_type == combine_type) {
+    llvm::LoadInst* load = builder.CreateLoad(
+        component_type, address, "unsafe_unaligned_component_load");
+    load->setAtomic(ordering);
+    load->setAlignment(llvm::Align(component_size));
+    return load;
+  }
+
+  llvm::Type* byte_type = llvm::Type::getInt8Ty(context);
+  llvm::Value* result = llvm::ConstantInt::get(combine_type, 0);
+  for (unsigned int i = 0; i < component_count; i++) {
+    llvm::Value* component_address = builder.CreateGEP(
+        byte_type, address, builder.getInt64(i * component_size),
+        "unsafe_unaligned_component_addr");
+    llvm::LoadInst* load = builder.CreateLoad(
+        component_type, component_address, "unsafe_unaligned_component_load");
+    load->setAtomic(ordering);
+    load->setAlignment(llvm::Align(component_size));
+
+    llvm::Value* component_value = load;
+    if (component_type != combine_type) {
+      component_value = builder.CreateZExt(
+          load, combine_type, "unsafe_unaligned_component_value");
+    }
+    llvm::Value* shifted_value = builder.CreateShl(
+        component_value,
+        llvm::ConstantInt::get(
+            combine_type,
+            unsafe_component_shift(i, component_count, component_size)),
+        "unsafe_unaligned_component_shift");
+    result = builder.CreateOr(
+        result, shifted_value, "unsafe_unaligned_component_result");
+  }
+  return result;
+}
+
+static void store_unaligned_components(
+    llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* value,
+    llvm::Type* component_type, unsigned int component_count,
+    llvm::AtomicOrdering ordering, llvm::LLVMContext& context) {
+  const unsigned int component_size =
+      component_type->getIntegerBitWidth() / 8;
+
+  if (component_count == 1 && value->getType() == component_type) {
+    llvm::StoreInst* store = builder.CreateStore(value, address);
+    store->setAtomic(ordering);
+    store->setAlignment(llvm::Align(component_size));
+    return;
+  }
+
+  llvm::Type* byte_type = llvm::Type::getInt8Ty(context);
+  for (unsigned int i = 0; i < component_count; i++) {
+    llvm::Value* shifted_value = builder.CreateLShr(
+        value,
+        llvm::ConstantInt::get(
+            value->getType(),
+            unsafe_component_shift(i, component_count, component_size)),
+        "unsafe_unaligned_component_shift");
+    llvm::Value* component_value = builder.CreateTrunc(
+        shifted_value, component_type, "unsafe_unaligned_component_value");
+    llvm::Value* component_address = builder.CreateGEP(
+        byte_type, address, builder.getInt64(i * component_size),
+        "unsafe_unaligned_component_addr");
+    llvm::StoreInst* store = builder.CreateStore(
+        component_value, component_address);
+    store->setAtomic(ordering);
+    store->setAlignment(llvm::Align(component_size));
+  }
+}
+
+static llvm::Value* load_unaligned_from_address(
+    llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
+    BasicType type, llvm::AtomicOrdering ordering, bool is_unaligned,
+    llvm::LLVMContext& context) {
+  // On 64-bit targets that support unaligned accesses, one scalar load also
+  // preserves the API's component atomicity. Hardware may split an unaligned
+  // access only at a power-of-two cache-line or page boundary. If the offset
+  // is aligned to the required component size, that boundary is aligned to the
+  // same component size, so no component straddles the split.
+#ifdef _LP64
+  if (is_unaligned && UseUnalignedAccesses &&
+      (type == T_SHORT || type == T_CHAR ||
+       type == T_INT || type == T_LONG)) {
+    llvm::Type* whole_type = unsafe_unaligned_combine_type(type, context);
+    llvm::LoadInst* load = builder.CreateLoad(
+        whole_type, address, "unsafe_unaligned_whole_load");
+    // LLVM must keep this as one target memory operation; without volatile it
+    // may narrow the load to the bits used by later instructions. This does
+    // not add Java volatile ordering.
+    load->setVolatile(true);
+    load->setAlignment(llvm::Align(1));
+    switch (type) {
+      case T_SHORT:
+        return builder.CreateSExt(
+            load, JeandleType::java2llvm(type, context),
+            "unsafe_unaligned_get");
+      case T_CHAR:
+        return builder.CreateZExt(
+            load, JeandleType::java2llvm(type, context),
+            "unsafe_unaligned_get");
+      case T_INT:
+      case T_LONG:
+        return load;
+      default:
+        ShouldNotReachHere();
+        return nullptr;
+    }
+  }
+#endif
+
+  llvm::Function* function = builder.GetInsertBlock()->getParent();
+  llvm::BasicBlock* entry = builder.GetInsertBlock();
+  llvm::Type* combine_type = unsafe_unaligned_combine_type(type, context);
+  llvm::Type* i16 = llvm::Type::getInt16Ty(context);
+  llvm::Type* i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type* i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type* i8 = llvm::Type::getInt8Ty(context);
+
+  llvm::Value* result = nullptr;
+  if (type == T_SHORT || type == T_CHAR) {
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_short_offset_even",
+        "unsafe_unaligned_short_even");
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_merge", function);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(even_bb);
+    llvm::Value* even_result = load_unaligned_components(
+        builder, address, i16, 1, combine_type, ordering, context);
+    llvm::BasicBlock* even_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    llvm::Value* odd_result = load_unaligned_components(
+        builder, address, i8, 2, combine_type, ordering, context);
+    llvm::BasicBlock* odd_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+    llvm::PHINode* phi = builder.CreatePHI(
+        combine_type, 2, "unsafe_unaligned_short_value");
+    phi->addIncoming(even_result, even_end);
+    phi->addIncoming(odd_result, odd_end);
+    result = phi;
+  } else if (type == T_INT || type == T_FLOAT) {
+    llvm::Value* aligned4 = offset_is_aligned(
+        builder, offset, 3, "unsafe_unaligned_int_offset_aligned4",
+        "unsafe_unaligned_int_aligned4");
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_int_offset_even",
+        "unsafe_unaligned_int_even");
+    llvm::BasicBlock* aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_aligned4", function);
+    llvm::BasicBlock* check_even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_check_even", function);
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_merge", function);
+    builder.CreateCondBr(aligned4, aligned4_bb, check_even_bb);
+    builder.SetInsertPoint(check_even_bb);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(aligned4_bb);
+    llvm::Value* aligned4_result = load_unaligned_components(
+        builder, address, i32, 1, combine_type, ordering, context);
+    llvm::BasicBlock* aligned4_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(even_bb);
+    llvm::Value* even_result = load_unaligned_components(
+        builder, address, i16, 2, combine_type, ordering, context);
+    llvm::BasicBlock* even_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    llvm::Value* odd_result = load_unaligned_components(
+        builder, address, i8, 4, combine_type, ordering, context);
+    llvm::BasicBlock* odd_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+    llvm::PHINode* phi = builder.CreatePHI(
+        combine_type, 3, "unsafe_unaligned_int_value");
+    phi->addIncoming(aligned4_result, aligned4_end);
+    phi->addIncoming(even_result, even_end);
+    phi->addIncoming(odd_result, odd_end);
+    result = phi;
+  } else if (type == T_LONG || type == T_DOUBLE) {
+    llvm::Value* aligned8 = offset_is_aligned(
+        builder, offset, 7, "unsafe_unaligned_long_offset_aligned8",
+        "unsafe_unaligned_long_aligned8");
+    llvm::Value* aligned4 = offset_is_aligned(
+        builder, offset, 3, "unsafe_unaligned_long_offset_aligned4",
+        "unsafe_unaligned_long_aligned4");
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_long_offset_even",
+        "unsafe_unaligned_long_even");
+    llvm::BasicBlock* aligned8_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_aligned8", function);
+    llvm::BasicBlock* check_aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_check_aligned4", function);
+    llvm::BasicBlock* aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_aligned4", function);
+    llvm::BasicBlock* check_even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_check_even", function);
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_merge", function);
+    builder.CreateCondBr(aligned8, aligned8_bb, check_aligned4_bb);
+
+    builder.SetInsertPoint(aligned8_bb);
+    llvm::Value* aligned8_result = load_unaligned_components(
+        builder, address, i64, 1, combine_type, ordering, context);
+    llvm::BasicBlock* aligned8_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(check_aligned4_bb);
+    builder.CreateCondBr(aligned4, aligned4_bb, check_even_bb);
+
+    builder.SetInsertPoint(aligned4_bb);
+    llvm::Value* aligned4_result = load_unaligned_components(
+        builder, address, i32, 2, combine_type, ordering, context);
+    llvm::BasicBlock* aligned4_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(check_even_bb);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(even_bb);
+    llvm::Value* even_result = load_unaligned_components(
+        builder, address, i16, 4, combine_type, ordering, context);
+    llvm::BasicBlock* even_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    llvm::Value* odd_result = load_unaligned_components(
+        builder, address, i8, 8, combine_type, ordering, context);
+    llvm::BasicBlock* odd_end = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+    llvm::PHINode* phi = builder.CreatePHI(
+        combine_type, 4, "unsafe_unaligned_long_value");
+    phi->addIncoming(aligned8_result, aligned8_end);
+    phi->addIncoming(aligned4_result, aligned4_end);
+    phi->addIncoming(even_result, even_end);
+    phi->addIncoming(odd_result, odd_end);
+    result = phi;
+  } else {
+    ShouldNotReachHere();
+    return nullptr;
+  }
+
+  switch (type) {
+    case T_SHORT:
+      return builder.CreateSExt(
+          result, JeandleType::java2llvm(type, context),
+          "unsafe_unaligned_get");
+    case T_CHAR:
+      return builder.CreateZExt(
+          result, JeandleType::java2llvm(type, context),
+          "unsafe_unaligned_get");
+    case T_INT:
+    case T_LONG:
+      return result;
+    case T_FLOAT:
+      return builder.CreateBitCast(result,
+                                   llvm::Type::getFloatTy(context),
+                                   "unsafe_unaligned_get");
+    case T_DOUBLE:
+      return builder.CreateBitCast(result,
+                                   llvm::Type::getDoubleTy(context),
+                                   "unsafe_unaligned_get");
+    default:
+      ShouldNotReachHere();
+      return nullptr;
+  }
+}
+
+static void store_unaligned_to_address(
+    llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
+    llvm::Value* value, BasicType type, llvm::AtomicOrdering ordering,
+    bool is_unaligned, llvm::LLVMContext& context) {
+  llvm::Function* function = builder.GetInsertBlock()->getParent();
+  llvm::Type* combine_type = unsafe_unaligned_combine_type(type, context);
+  llvm::Type* i16 = llvm::Type::getInt16Ty(context);
+  llvm::Type* i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type* i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type* i8 = llvm::Type::getInt8Ty(context);
+
+  if (type == T_SHORT || type == T_CHAR) {
+    value = builder.CreateTrunc(value, combine_type, "unsafe_unaligned_value");
+  } else if (type == T_FLOAT || type == T_DOUBLE) {
+    value = builder.CreateBitCast(value, combine_type,
+                                  "unsafe_unaligned_value");
+  }
+
+#ifdef _LP64
+  if (is_unaligned && UseUnalignedAccesses &&
+      (type == T_SHORT || type == T_CHAR ||
+       type == T_INT || type == T_LONG)) {
+    // The load boundary argument above also preserves component atomicity
+    // here. Volatile keeps LLVM from narrowing or splitting this into
+    // multiple target memory operations; it does not add Java volatile
+    // ordering.
+    llvm::StoreInst* store = builder.CreateStore(value, address);
+    store->setVolatile(true);
+    store->setAlignment(llvm::Align(1));
+    return;
+  }
+#endif
+
+  if (type == T_SHORT || type == T_CHAR) {
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_short_offset_even",
+        "unsafe_unaligned_short_even");
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_short_merge", function);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(even_bb);
+    store_unaligned_components(
+        builder, address, value, i16, 1, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    store_unaligned_components(
+        builder, address, value, i8, 2, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+  } else if (type == T_INT || type == T_FLOAT) {
+    llvm::Value* aligned4 = offset_is_aligned(
+        builder, offset, 3, "unsafe_unaligned_int_offset_aligned4",
+        "unsafe_unaligned_int_aligned4");
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_int_offset_even",
+        "unsafe_unaligned_int_even");
+    llvm::BasicBlock* aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_aligned4", function);
+    llvm::BasicBlock* check_even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_check_even", function);
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_int_merge", function);
+    builder.CreateCondBr(aligned4, aligned4_bb, check_even_bb);
+    builder.SetInsertPoint(check_even_bb);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(aligned4_bb);
+    store_unaligned_components(
+        builder, address, value, i32, 1, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(even_bb);
+    store_unaligned_components(
+        builder, address, value, i16, 2, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    store_unaligned_components(
+        builder, address, value, i8, 4, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+  } else if (type == T_LONG || type == T_DOUBLE) {
+    llvm::Value* aligned8 = offset_is_aligned(
+        builder, offset, 7, "unsafe_unaligned_long_offset_aligned8",
+        "unsafe_unaligned_long_aligned8");
+    llvm::Value* aligned4 = offset_is_aligned(
+        builder, offset, 3, "unsafe_unaligned_long_offset_aligned4",
+        "unsafe_unaligned_long_aligned4");
+    llvm::Value* even = offset_is_aligned(
+        builder, offset, 1, "unsafe_unaligned_long_offset_even",
+        "unsafe_unaligned_long_even");
+    llvm::BasicBlock* aligned8_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_aligned8", function);
+    llvm::BasicBlock* check_aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_check_aligned4", function);
+    llvm::BasicBlock* aligned4_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_aligned4", function);
+    llvm::BasicBlock* check_even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_check_even", function);
+    llvm::BasicBlock* even_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_even", function);
+    llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_odd", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_unaligned_long_merge", function);
+    builder.CreateCondBr(aligned8, aligned8_bb, check_aligned4_bb);
+
+    builder.SetInsertPoint(aligned8_bb);
+    store_unaligned_components(
+        builder, address, value, i64, 1, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(check_aligned4_bb);
+    builder.CreateCondBr(aligned4, aligned4_bb, check_even_bb);
+
+    builder.SetInsertPoint(aligned4_bb);
+    store_unaligned_components(
+        builder, address, value, i32, 2, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(check_even_bb);
+    builder.CreateCondBr(even, even_bb, odd_bb);
+
+    builder.SetInsertPoint(even_bb);
+    store_unaligned_components(
+        builder, address, value, i16, 4, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(odd_bb);
+    store_unaligned_components(
+        builder, address, value, i8, 8, ordering, context);
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+  } else {
+    ShouldNotReachHere();
+  }
+}
+
+static llvm::Value* load_unsafe_primitive_from_address(
+    llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
+    BasicType type, llvm::AtomicOrdering ordering, uint64_t alignment,
+    bool is_unaligned,
+    llvm::LLVMContext& context) {
+  if (alignment < unsafe_natural_alignment(type)) {
+    assert(ordering == llvm::AtomicOrdering::Unordered,
+           "unaligned Unsafe accesses stronger than plain use fallback");
+    return load_unaligned_from_address(
+        builder, address, offset, type, ordering, is_unaligned, context);
+  }
+
+  llvm::Type* raw_type;
+  const char* name;
+  switch (type) {
+    case T_BOOLEAN:
+    case T_BYTE:
+      raw_type = llvm::Type::getInt8Ty(context);
+      name = type == T_BOOLEAN ? "unsafe_get_boolean_raw" : "unsafe_get";
+      break;
+    case T_SHORT:
+    case T_CHAR:
+      raw_type = llvm::Type::getInt16Ty(context);
+      name = "unsafe_get";
+      break;
+    default:
+      raw_type = JeandleType::java2llvm(type, context);
+      name = "unsafe_get";
+      break;
+  }
+
+  llvm::LoadInst* load = builder.CreateLoad(raw_type, address, name);
+  load->setAtomic(ordering);
+  load->setAlignment(llvm::Align(alignment));
+
+  switch (type) {
+    case T_BOOLEAN:
+      return builder.CreateZExt(
+          builder.CreateICmpNE(load, builder.getInt8(0),
+                               "unsafe_get_boolean_nonzero"),
+          JeandleType::java2llvm(type, context), "unsafe_get_boolean");
+    case T_BYTE:
+      return builder.CreateSExt(
+          load, JeandleType::java2llvm(type, context), "unsafe_get");
+    case T_CHAR:
+      return builder.CreateZExt(
+          load, JeandleType::java2llvm(type, context), "unsafe_get");
+    case T_SHORT:
+      return builder.CreateSExt(
+          load, JeandleType::java2llvm(type, context), "unsafe_get");
+    default:
+      return load;
+  }
+}
+
+static void store_unsafe_primitive_to_address(
+    llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* offset,
+    llvm::Value* value, BasicType type, llvm::AtomicOrdering ordering,
+    uint64_t alignment, bool is_unaligned, llvm::LLVMContext& context) {
+  if (alignment < unsafe_natural_alignment(type)) {
+    assert(ordering == llvm::AtomicOrdering::Unordered,
+           "unaligned Unsafe accesses stronger than plain use fallback");
+    store_unaligned_to_address(
+        builder, address, offset, value, type, ordering, is_unaligned,
+        context);
+    return;
+  }
+
+  switch (type) {
+    case T_BOOLEAN: {
+      value = builder.CreateTrunc(
+          value, llvm::Type::getInt8Ty(context), "unsafe_put_boolean");
+      value = builder.CreateAnd(value, builder.getInt8(1),
+                                "unsafe_put_boolean_normalized");
+      break;
+    }
+    case T_BYTE: {
+      value = builder.CreateTrunc(
+          value, llvm::Type::getInt8Ty(context), "unsafe_put");
+      break;
+    }
+    case T_SHORT:
+    case T_CHAR: {
+      value = builder.CreateTrunc(
+          value, llvm::Type::getInt16Ty(context), "unsafe_put");
+      break;
+    }
+    default:
+      break;
+  }
+
+  llvm::StoreInst* store = builder.CreateStore(value, address);
+  // LLVM lowers a seq_cst store to xchg on x86, which is a read-modify-write
+  // on the destination. C2 uses a release store plus a shared StoreLoad
+  // barrier. Use the equivalent release-store + seq_cst-fence form so the
+  // backend can use the cheaper barrier shape.
+  store->setAtomic(ordering == llvm::AtomicOrdering::SequentiallyConsistent
+                       ? llvm::AtomicOrdering::Release
+                       : ordering);
+  store->setAlignment(llvm::Align(alignment));
+  if (ordering == llvm::AtomicOrdering::SequentiallyConsistent) {
+    builder.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+  }
+}
+
+llvm::Value* JeandleIntrinsicLowering::compute_unsafe_address(
+    llvm::Value* base, llvm::Value* offset, const UnsafeAccessDesc& desc) {
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Type* byte_type = llvm::Type::getInt8Ty(context);
+  llvm::Value* long_offset = builder.CreateIntCast(
+      offset, llvm::Type::getInt64Ty(context), /*isSigned=*/true);
+
+  if (base_is_null_or_unknown(base)) {
+    return builder.CreateIntToPtr(
+        long_offset, llvm::PointerType::get(context, 0), "unsafe_raw_addr");
+  }
+
+  // A non-inbounds GEP keeps an invalid Unsafe offset recoverable as an
+  // implicit-exception/deoptimization site instead of introducing poison.
+  return builder.CreateGEP(byte_type, base, long_offset, "unsafe_addr");
+}
+
+bool JeandleIntrinsicLowering::guard_unsafe_condition(
+    llvm::Value* condition, const char* name) {
+  if (llvm::ConstantInt* constant = llvm::dyn_cast<llvm::ConstantInt>(condition)) {
+    if (constant->isZero()) {
+      return true;
+    }
+    return false;
+  }
+
+  if (_interp->too_many_traps(_interp->_method,
+                              _interp->_bytecodes.cur_bci(),
+                              Deoptimization::Reason_intrinsic)) {
+    return false;
+  }
+
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Function* function = builder.GetInsertBlock()->getParent();
+  llvm::BasicBlock* fail_block = llvm::BasicBlock::Create(
+      context, llvm::Twine(name) + "_fail", function);
+
+  _interp->uncommon_trap(Deoptimization::Reason_intrinsic,
+                         Deoptimization::Action_maybe_recompile,
+                         fail_block);
+  generate_slow_guard(condition, fail_block);
+  _interp->_block->set_tail_llvm_block(
+      _interp->_ir_builder.GetInsertBlock());
+  return true;
+}
+
+void JeandleIntrinsicLowering::lower_unsafe_mixed_primitive_access(
+    llvm::Value* base, llvm::Value* offset, llvm::Value* value,
+    const UnsafeAccessDesc& desc, uint64_t alignment) {
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Function* function = builder.GetInsertBlock()->getParent();
+  llvm::Type* byte_type = llvm::Type::getInt8Ty(context);
+  llvm::Value* long_offset = builder.CreateIntCast(
+      offset, llvm::Type::getInt64Ty(context), /*isSigned=*/true);
+
+  llvm::PointerType* base_type =
+      llvm::cast<llvm::PointerType>(base->getType());
+  llvm::Value* null_base = llvm::ConstantPointerNull::get(base_type);
+  llvm::Value* is_null = builder.CreateICmpEQ(
+      base, null_base, "unsafe_base_null");
+
+  llvm::BasicBlock* native_bb = llvm::BasicBlock::Create(
+      context, "unsafe_native_base", function);
+  llvm::BasicBlock* heap_bb = llvm::BasicBlock::Create(
+      context, "unsafe_java_heap_base", function);
+  llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+      context, "unsafe_base_merge", function);
+  builder.CreateCondBr(is_null, native_bb, heap_bb);
+
+  const llvm::AtomicOrdering ordering = llvm_ordering_for(desc.kind);
+  llvm::Value* native_result = nullptr;
+  llvm::Value* heap_result = nullptr;
+
+  builder.SetInsertPoint(native_bb);
+  llvm::Value* native_address = builder.CreateIntToPtr(
+      long_offset, llvm::PointerType::get(context, 0), "unsafe_raw_addr");
+  if (desc.is_store) {
+    store_unsafe_primitive_to_address(
+        builder, native_address, offset, value, desc.type, ordering,
+        alignment, desc.unaligned, context);
+  } else {
+    native_result = load_unsafe_primitive_from_address(
+        builder, native_address, offset, desc.type, ordering, alignment,
+        desc.unaligned, context);
+  }
+  llvm::BasicBlock* native_end = builder.GetInsertBlock();
+  builder.CreateBr(merge_bb);
+
+  builder.SetInsertPoint(heap_bb);
+  llvm::Value* heap_address = builder.CreateGEP(
+      byte_type, base, long_offset, "unsafe_addr");
+  if (desc.is_store) {
+    store_unsafe_primitive_to_address(
+        builder, heap_address, offset, value, desc.type, ordering,
+        alignment, desc.unaligned, context);
+  } else {
+    heap_result = load_unsafe_primitive_from_address(
+        builder, heap_address, offset, desc.type, ordering, alignment,
+        desc.unaligned, context);
+  }
+  llvm::BasicBlock* heap_end = builder.GetInsertBlock();
+  builder.CreateBr(merge_bb);
+
+  builder.SetInsertPoint(merge_bb);
+  if (!desc.is_store) {
+    llvm::PHINode* result = builder.CreatePHI(
+        JeandleType::java2llvm(desc.type, context), 2, "unsafe_mixed_value");
+    result->addIncoming(native_result, native_end);
+    result->addIncoming(heap_result, heap_end);
+    _interp->_jvm->push(desc.type, result);
+  }
+
+  _interp->_block->set_tail_llvm_block(merge_bb);
+}
+
+bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
+    vmIntrinsics::ID id) {
+  UnsafeAccessDesc desc;
+  if (!classify_unsafe_memory_access(id, desc)) {
+    return false;
+  }
+
+  // Peek before popping so a reference access with a null base can return to
+  // the ordinary Java call without reconstructing the operand stack.
+  const size_t base_depth = desc.is_store ? 2 : 1;
+  llvm::Value* base = _interp->_jvm->peek_value(base_depth).value();
+  llvm::Value* offset = _interp->_jvm->peek_value(desc.is_store ? 1 : 0).value();
+
+  // Mark the compilation before deciding whether this call must fall back.
+  // Even the fallback invoke is an Unsafe access and must preserve the
+  // compilation's unsafe-memory semantics.
+  JeandleCompilation::current()->set_has_unsafe_access(true);
+
+  const bool is_primitive = desc.type != T_OBJECT;
+  const llvm::AtomicOrdering ordering = llvm_ordering_for(desc.kind);
+  uint64_t alignment = is_primitive
+      ? unsafe_proven_alignment(base, offset, desc.type,
+                                _interp->_module.getDataLayout())
+      : 0;
+
+  if (desc.type == T_OBJECT &&
+      base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
+    llvm::IRBuilder<>& builder = _interp->_ir_builder;
+    llvm::PointerType* base_type =
+        llvm::cast<llvm::PointerType>(base->getType());
+    llvm::Value* null_base = llvm::ConstantPointerNull::get(base_type);
+    llvm::Value* is_null = builder.CreateICmpEQ(
+        base, null_base, "unsafe_reference_base_null");
+    if (!guard_unsafe_condition(is_null, "unsafe_reference_null_guard")) {
+      return false;
+    }
+  }
+
+  if (desc.type == T_OBJECT && !desc.is_store) {
+    // Reading java.lang.ref.Reference.referent through Unsafe requires the
+    // G1 loaded-value SATB barrier and a CPUOrder fence. The generic load
+    // below does not provide those semantics, so guard the rare referent case
+    // and deoptimize to the Java implementation.
+    ciKlass* reference_klass = ciEnv::current()->Reference_klass();
+    if (reference_klass == nullptr) {
+      return false;
+    }
+
+    llvm::IRBuilder<>& builder = _interp->_ir_builder;
+    llvm::Value* is_reference = _interp->call_java_op(
+        "jeandle.check_instanceof",
+        {klass_constant_pointer(reference_klass), base});
+    llvm::Value* is_referent_offset = builder.CreateICmpEQ(
+        offset,
+        builder.getInt64(java_lang_ref_Reference::referent_offset()),
+        "unsafe_reference_referent_offset");
+    llvm::Value* is_referent_access = builder.CreateAnd(
+        is_reference, is_referent_offset,
+        "unsafe_reference_referent_access");
+    if (!guard_unsafe_condition(is_referent_access,
+                                "unsafe_reference_referent_guard")) {
+      return false;
+    }
+  }
+
+  // Offset decomposition is safe for plain accesses, but it does not preserve
+  // acquire/release/volatile/coherence semantics as one memory operation.
+  // Use a runtime alignment guard when the offset is not statically known to
+  // be aligned: the fast path emits the direct atomic access, while the cold
+  // path deoptimizes and re-executes the Java Unsafe implementation.
+  if (is_primitive && !desc.unaligned &&
+      ordering != llvm::AtomicOrdering::Unordered &&
+      alignment < unsafe_natural_alignment(desc.type)) {
+    const uint64_t mask = unsafe_natural_alignment(desc.type) - 1;
+    llvm::Value* aligned = offset_is_aligned(
+        _interp->_ir_builder, offset, mask,
+        "unsafe_alignment_remainder", "unsafe_alignment_guard");
+    llvm::Value* unaligned = _interp->_ir_builder.CreateNot(
+        aligned, "unsafe_alignment_unaligned");
+    if (!guard_unsafe_condition(unaligned, "unsafe_alignment_guard")) {
+      return false;
+    }
+    alignment = unsafe_natural_alignment(desc.type);
+  }
+
+  llvm::Value* value = desc.is_store ? _interp->_jvm->pop(desc.type) : nullptr;
+  offset = _interp->_jvm->lpop();
+  base = _interp->_jvm->apop();
+  _interp->_jvm->apop(); // Unsafe receiver
+
+  if (is_primitive && !base_is_null_or_unknown(base) &&
+      base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
+    lower_unsafe_mixed_primitive_access(
+        base, offset, value, desc, alignment);
+    return true;
+  }
+
+  llvm::Value* address = compute_unsafe_address(base, offset, desc);
+  assert(address != nullptr, "reference null base was rejected before popping");
+
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Type* result_type = JeandleType::java2llvm(desc.type, context);
+
+  if (is_primitive) {
+    if (desc.is_store) {
+      store_unsafe_primitive_to_address(
+          builder, address, offset, value, desc.type, ordering, alignment,
+          desc.unaligned, context);
+    } else {
+      _interp->_jvm->push(desc.type, load_unsafe_primitive_from_address(
+          builder, address, offset, desc.type, ordering, alignment,
+          desc.unaligned, context));
+    }
+    _interp->_block->set_tail_llvm_block(builder.GetInsertBlock());
+    return true;
+  }
+
+  if (desc.is_store) {
+    BasicType memory_type = desc.type;
+    if (UseCompressedOops) {
+      memory_type = T_NARROWOOP;
+      value = builder.CreateAddrSpaceCast(
+          value, JeandleType::java2llvm(memory_type, context));
+    }
+    _interp->store_to_address(address, value, memory_type, ordering);
+  } else {
+    BasicType memory_type = desc.type;
+    if (UseCompressedOops) {
+      memory_type = T_NARROWOOP;
+    }
+    llvm::Value* result = _interp->load_from_address(
+        address, memory_type, ordering);
+    if (llvm::Instruction* load = llvm::dyn_cast<llvm::Instruction>(result)) {
+      load->setName("unsafe_get_ref_raw");
+    }
+    if (memory_type == T_NARROWOOP) {
+      result = builder.CreateAddrSpaceCast(
+          result, result_type, "unsafe_get_ref");
+    }
+    _interp->_jvm->push(desc.type, result);
+  }
+
+  return true;
+}
+
+// =============================================================================
 // Shared emit helpers
 // =============================================================================
 
@@ -931,7 +2433,7 @@ llvm::CallBase* JeandleIntrinsicLowering::emit_callsite(llvm::FunctionCallee cal
   }
   RETURN_ON_JEANDLE_ERROR(nullptr);
   annotate_call(site, attrs, is_gc_leaf_entry);
-  if (_target != nullptr) {
+  if (_target != nullptr && site->getType()->isPointerTy()) {
     attach_java_klass_ret_attr(site,
                                _target->signature()->return_type(),
                                *_interp->_context);
@@ -1052,9 +2554,396 @@ bool JeandleIntrinsicLowering::lower_pow() {
 }
 
 // =============================================================================
-// lower_digestBase_implCompress — single-block digest compression (MD5/SHA)
+// BigInteger limb operations
 // =============================================================================
 
+llvm::CallBase* JeandleIntrinsicLowering::emit_big_integer_stub(
+    JeandleRuntimeCalleeFn callee_fn, llvm::ArrayRef<llvm::Value*> args) {
+  llvm::FunctionCallee callee = callee_fn(_interp->_module);
+  llvm::SmallVector<llvm::Value*, 6> stub_args(args);
+  for (unsigned i = 0; i < stub_args.size(); ++i) {
+    if (stub_args[i]->getType()->isIntegerTy()) {
+      // Assembler stubs can consume complete registers. Lengths and indices
+      // are nonnegative; a multiplier limb retains its unsigned bit pattern.
+      stub_args[i] = _interp->_ir_builder.CreateZExtOrTrunc(
+          stub_args[i], callee.getFunctionType()->getParamType(i));
+    }
+  }
+  static constexpr CallSiteAttributeMetadata attrs = {CTRL_NONE, MEM_READ | MEM_WRITE};
+  return emit_callsite(callee, llvm::CallingConv::C, stub_args, attrs,
+                       /*is_gc_leaf_entry=*/true);
+}
+
+bool JeandleIntrinsicLowering::lower_big_integer(vmIntrinsics::ID id) {
+  const char* stub_name = nullptr;
+  JeandleRuntimeCalleeFn callee_fn = nullptr;
+  llvm::SmallVector<SigKind, 6> kinds;
+  BasicType return_type = T_ARRAY;
+  switch (id) {
+    case vmIntrinsics::_multiplyToLen:
+      stub_name = "StubRoutines_multiplyToLen";
+      callee_fn = &JeandleRuntimeRoutine::StubRoutines_multiplyToLen_callee;
+      kinds = {SigKind::IntArray, SigKind::Int, SigKind::IntArray, SigKind::Int, SigKind::IntArray};
+      break;
+    case vmIntrinsics::_squareToLen:
+      stub_name = "StubRoutines_squareToLen";
+      callee_fn = &JeandleRuntimeRoutine::StubRoutines_squareToLen_callee;
+      kinds = {SigKind::IntArray, SigKind::Int, SigKind::IntArray, SigKind::Int};
+      break;
+    case vmIntrinsics::_mulAdd:
+      stub_name = "StubRoutines_mulAdd";
+      callee_fn = &JeandleRuntimeRoutine::StubRoutines_mulAdd_callee;
+      kinds = {SigKind::IntArray, SigKind::IntArray, SigKind::Int, SigKind::Int, SigKind::Int};
+      return_type = T_INT;
+      break;
+    case vmIntrinsics::_montgomeryMultiply:
+      stub_name = "StubRoutines_montgomeryMultiply";
+      callee_fn = &JeandleRuntimeRoutine::StubRoutines_montgomeryMultiply_callee;
+      kinds = {SigKind::IntArray, SigKind::IntArray, SigKind::IntArray,
+               SigKind::Int, SigKind::Long, SigKind::IntArray};
+      break;
+    case vmIntrinsics::_montgomerySquare:
+      stub_name = "StubRoutines_montgomerySquare";
+      callee_fn = &JeandleRuntimeRoutine::StubRoutines_montgomerySquare_callee;
+      kinds = {SigKind::IntArray, SigKind::IntArray, SigKind::Int, SigKind::Long, SigKind::IntArray};
+      break;
+    case vmIntrinsics::_bigIntegerRightShiftWorker:
+    case vmIntrinsics::_bigIntegerLeftShiftWorker:
+      if (id == vmIntrinsics::_bigIntegerRightShiftWorker) {
+        stub_name = "StubRoutines_bigIntegerRightShift";
+        callee_fn = &JeandleRuntimeRoutine::StubRoutines_bigIntegerRightShift_callee;
+      } else {
+        stub_name = "StubRoutines_bigIntegerLeftShift";
+        callee_fn = &JeandleRuntimeRoutine::StubRoutines_bigIntegerLeftShift_callee;
+      }
+      kinds = {SigKind::IntArray, SigKind::IntArray, SigKind::Int, SigKind::Int, SigKind::Int};
+      return_type = T_VOID;
+      break;
+    default:
+      return false;
+  }
+  ciSignature* sig = _target->signature();
+  if (!_target->is_static() || !expect_signature(sig, kinds, return_type) ||
+      JeandleRuntimeRoutine::find_routine_entry(stub_name) == nullptr) {
+    return false;
+  }
+  if (id == vmIntrinsics::_mulAdd) {
+    // Only this wrapper establishes the array and offset preconditions of
+    // the leaf stub. Other callers must retain the complete Java body.
+    const ciMethod* caller = _interp->_method;
+    if (strcmp(caller->holder()->name()->as_utf8(), "java/math/BigInteger") != 0 ||
+        strcmp(caller->name()->as_utf8(), "mulAdd") != 0 ||
+        strcmp(caller->signature()->as_symbol()->as_utf8(), "([I[IIII)I") != 0 ||
+        _interp->_bytecodes.get_declared_method_holder() == nullptr) {
+      return false;
+    }
+  }
+
+  // Keep the invocation's original arguments live until any allocation has
+  // completed. Logical peeks skip the second JVM slot of Montgomery's long.
+  llvm::SmallVector<llvm::Value*, 6> args;
+  for (unsigned i = 0; i < kinds.size(); ++i) {
+    args.push_back(_interp->_jvm->peek_value(kinds.size() - i - 1).value());
+  }
+  llvm::IRBuilder<>& b = _interp->_ir_builder;
+  llvm::Value* result = nullptr;
+  switch (id) {
+    case vmIntrinsics::_multiplyToLen: {
+      llvm::Value* required = b.CreateAdd(args[1], args[3], "multiply.required");
+      llvm::Value* z = args[4];
+      llvm::BasicBlock* capacity_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "multiply.capacity", _interp->_llvm_func);
+      llvm::BasicBlock* allocate_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "multiply.allocate", _interp->_llvm_func);
+      llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "multiply.merge", _interp->_llvm_func);
+      b.CreateCondBr(b.CreateIsNull(z), allocate_bb, capacity_bb);
+      b.SetInsertPoint(capacity_bb);
+      b.CreateCondBr(b.CreateICmpSLT(_interp->emit_array_length(z), required), allocate_bb, merge_bb);
+      b.SetInsertPoint(allocate_bb);
+      llvm::InvokeInst* allocated;
+      {
+        JeandlePreserveReexecuteState reexecute_scope(_interp);
+        _interp->_should_reexecute = true;
+        ciTypeArrayKlass* array_klass = ciTypeArrayKlass::make(T_INT);
+        allocated = _interp->emit_jeandle_newarray(klass_constant_pointer(array_klass), required,
+                                                  nullptr, /*deoptimize_on_exception=*/true);
+        RETURN_ON_JEANDLE_ERROR(true);
+      }
+      llvm::BasicBlock* allocated_bb = b.GetInsertBlock();
+      b.CreateBr(merge_bb);
+      b.SetInsertPoint(merge_bb);
+      _interp->_block->set_tail_llvm_block(merge_bb);
+      llvm::PHINode* z_result = b.CreatePHI(z->getType(), 2, "multiply.result");
+      z_result->addIncoming(z, capacity_bb);
+      z_result->addIncoming(allocated, allocated_bb);
+      result = z_result;
+      // Form derived pointers only after the allocation's possible GC.
+      args = {array_element0_pointer(args[0], T_INT), args[1],
+              array_element0_pointer(args[2], T_INT), args[3],
+              array_element0_pointer(result, T_INT), required};
+      break;
+    }
+    case vmIntrinsics::_squareToLen:
+      result = args[2];
+      args[0] = array_element0_pointer(args[0], T_INT);
+      args[2] = array_element0_pointer(args[2], T_INT);
+      break;
+    case vmIntrinsics::_mulAdd: {
+      llvm::SmallVector<llvm::Value*, 6> java_args(args);
+      for (int i = sig->count() - 1; i >= 0; --i) {
+        _interp->_jvm->pop(JeandleType::actual2computational(sig->type_at(i)->basic_type()));
+      }
+      llvm::BasicBlock* stub_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.stub", _interp->_llvm_func);
+      llvm::BasicBlock* nonpositive_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.nonpositive", _interp->_llvm_func);
+      llvm::BasicBlock* zero_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.zero", _interp->_llvm_func);
+      llvm::BasicBlock* java_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.java", _interp->_llvm_func);
+      llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "mulAdd.merge", _interp->_llvm_func);
+      b.CreateCondBr(b.CreateICmpSGT(args[3], b.getInt32(0)), stub_bb, nonpositive_bb);
+      b.SetInsertPoint(nonpositive_bb);
+      // The checked wrapper permits nonpositive lengths. MIN_VALUE - 1
+      // wraps to MAX_VALUE in the Java loop and must retain its exception.
+      b.CreateCondBr(b.CreateICmpEQ(args[3], b.getInt32(min_jint)), java_bb, zero_bb);
+      b.SetInsertPoint(zero_bb);
+      b.CreateBr(merge_bb);
+      b.SetInsertPoint(stub_bb);
+      args[2] = b.CreateSub(_interp->emit_array_length(args[0]), args[2], "mulAdd.offset");
+      args[0] = array_element0_pointer(args[0], T_INT);
+      args[1] = array_element0_pointer(args[1], T_INT);
+      llvm::CallBase* carry = emit_big_integer_stub(callee_fn, args);
+      llvm::BasicBlock* stub_tail = b.GetInsertBlock();
+      b.CreateBr(merge_bb);
+      b.SetInsertPoint(java_bb);
+      llvm::Value* merged = merge_with_java_fallback(
+          {b.getInt32(0), carry}, {zero_bb, stub_tail}, merge_bb, java_args,
+          /*has_receiver=*/false, "mulAdd.result");
+      RETURN_ON_JEANDLE_ERROR(true);
+      _interp->_jvm->ipush(merged);
+      return true;
+    }
+    case vmIntrinsics::_montgomeryMultiply:
+    case vmIntrinsics::_montgomerySquare:
+      result = args.back();
+      for (unsigned i = 0; i < kinds.size(); ++i) {
+        if (kinds[i] == SigKind::IntArray) {
+          args[i] = array_element0_pointer(args[i], T_INT);
+        }
+      }
+      break;
+    case vmIntrinsics::_bigIntegerRightShiftWorker:
+    case vmIntrinsics::_bigIntegerLeftShiftWorker: {
+      llvm::BasicBlock* stub_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "bigInteger.shift.stub", _interp->_llvm_func);
+      llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(
+          *_interp->_context, "bigInteger.shift.done", _interp->_llvm_func);
+      // Both workers perform no array access for zero iterations. Keep the
+      // branch visible to inlining and LLVM even when the count is dynamic.
+      b.CreateCondBr(b.CreateICmpEQ(args[4], b.getInt32(0)), done_bb, stub_bb);
+      b.SetInsertPoint(stub_bb);
+      args[0] = array_element0_pointer(args[0], T_INT);
+      args[1] = array_element0_pointer(args[1], T_INT);
+      emit_big_integer_stub(callee_fn, args);
+      b.CreateBr(done_bb);
+      b.SetInsertPoint(done_bb);
+      _interp->_block->set_tail_llvm_block(done_bb);
+      for (int i = sig->count() - 1; i >= 0; --i) {
+        _interp->_jvm->pop(JeandleType::actual2computational(sig->type_at(i)->basic_type()));
+      }
+      return true;
+    }
+    default:
+      ShouldNotReachHere();
+  }
+  for (int i = sig->count() - 1; i >= 0; --i) {
+    _interp->_jvm->pop(JeandleType::actual2computational(sig->type_at(i)->basic_type()));
+  }
+  llvm::CallBase* call = emit_big_integer_stub(callee_fn, args);
+  if (return_type == T_ARRAY) {
+    _interp->_jvm->apush(result);
+  } else if (return_type == T_INT) {
+    _interp->_jvm->ipush(call);
+  }
+  return true;
+}
+
+// =============================================================================
+// Checksums and Base64
+// =============================================================================
+
+bool JeandleIntrinsicLowering::lower_update_crc32() {
+  if (!_target->is_static() ||
+      !expect_signature(_target->signature(), {SigKind::Int, SigKind::Int}, T_INT) ||
+      StubRoutines::crc_table_addr() == nullptr) {
+    return false;
+  }
+
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::Value* byte = _interp->_jvm->ipop();
+  llvm::Value* crc = builder.CreateNot(_interp->_jvm->ipop());
+  llvm::Value* index = builder.CreateAnd(builder.CreateXor(crc, byte), builder.getInt32(0xff));
+  llvm::Type* table_type = llvm::PointerType::get(
+      *_interp->_context, llvm::jeandle::AddrSpace::CHeapAddrSpace);
+  llvm::Value* table = builder.CreateIntToPtr(
+      builder.getInt64((intptr_t)StubRoutines::crc_table_addr()), table_type);
+  llvm::Value* element = builder.CreateInBoundsGEP(
+      builder.getInt32Ty(), table, builder.CreateZExt(index, native_word_type(*_interp->_context)));
+  llvm::LoadInst* value = builder.CreateLoad(builder.getInt32Ty(), element, "crc32.byte.value");
+  // The table is a const array fixed before any Java code runs.
+  value->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(*_interp->_context, {}));
+  _interp->_jvm->ipush(builder.CreateNot(
+      builder.CreateXor(value, builder.CreateLShr(crc, builder.getInt32(8)))));
+  return true;
+}
+
+bool JeandleIntrinsicLowering::lower_update_checksum(vmIntrinsics::ID id) {
+  bool direct;
+  bool crc32c = false;
+  const char* stub_name;
+  JeandleRuntimeCalleeFn callee;
+  switch (id) {
+    case vmIntrinsics::_updateBytesCRC32:
+      direct = false;
+      stub_name = "StubRoutines_updateBytesCRC32";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesCRC32_callee;
+      break;
+    case vmIntrinsics::_updateByteBufferCRC32:
+      direct = true;
+      stub_name = "StubRoutines_updateBytesCRC32_direct";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesCRC32_direct_callee;
+      break;
+    case vmIntrinsics::_updateBytesCRC32C:
+      direct = false;
+      crc32c = true;
+      stub_name = "StubRoutines_updateBytesCRC32C";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesCRC32C_callee;
+      break;
+    case vmIntrinsics::_updateDirectByteBufferCRC32C:
+      direct = true;
+      crc32c = true;
+      stub_name = "StubRoutines_updateBytesCRC32C_direct";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesCRC32C_direct_callee;
+      break;
+    case vmIntrinsics::_updateBytesAdler32:
+      direct = false;
+      stub_name = "StubRoutines_updateBytesAdler32";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesAdler32_callee;
+      break;
+    case vmIntrinsics::_updateByteBufferAdler32:
+      direct = true;
+      stub_name = "StubRoutines_updateBytesAdler32_direct";
+      callee = &JeandleRuntimeRoutine::StubRoutines_updateBytesAdler32_direct_callee;
+      break;
+    default:
+      return false;
+  }
+  if (!_target->is_static() ||
+      !expect_signature(_target->signature(),
+                        {SigKind::Int, direct ? SigKind::Long : SigKind::ByteArray,
+                         SigKind::Int, SigKind::Int}, T_INT) ||
+      JeandleRuntimeRoutine::find_routine_entry(stub_name) == nullptr) {
+    return false;
+  }
+
+  // Null checks retain the invocation operands for deoptimization.
+  if (!direct) {
+    _interp->null_check(_interp->_jvm->raw_peek(2).value());
+  }
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::Value* length = _interp->_jvm->ipop();
+  llvm::Value* offset = _interp->_jvm->ipop();
+  llvm::Value* buffer = direct ? _interp->_jvm->lpop() : _interp->_jvm->apop();
+  llvm::Value* state = _interp->_jvm->ipop();
+  if (crc32c) {
+    // CRC32C's final argument is the exclusive end position.
+    length = builder.CreateSub(length, offset);
+  }
+
+  llvm::Value* data;
+  if (direct) {
+    llvm::Type* ptr_type = llvm::PointerType::get(
+        *_interp->_context, llvm::jeandle::AddrSpace::CHeapAddrSpace);
+    data = builder.CreateIntToPtr(buffer, ptr_type);
+    data = builder.CreatePtrAdd(data, builder.CreateSExtOrTrunc(
+        offset, native_word_type(*_interp->_context)));
+  } else {
+    data = array_data_pointer(buffer, T_BYTE, offset);
+  }
+  // Some platform stubs consume the full native register for lengths.
+  // The x86 and AArch64 CRC32C stubs use native tables or CRC instructions.
+  // They do not consume the Java byteTable passed by other compiler callers.
+  llvm::SmallVector<llvm::Value*, 3> args = {
+      state, data, builder.CreateZExtOrTrunc(length, native_word_type(*_interp->_context))};
+  static constexpr CallSiteAttributeMetadata attrs = {CTRL_NONE, MEM_READ};
+  llvm::CallBase* call = emit_callsite(callee(_interp->_module), llvm::CallingConv::C,
+                                       args, attrs, /*is_gc_leaf_entry=*/true);
+  set_stub_memory_effects(call, /*writes=*/false);
+  _interp->_jvm->ipush(call);
+  return true;
+}
+
+bool JeandleIntrinsicLowering::lower_base64(vmIntrinsics::ID id) {
+  bool encode = id == vmIntrinsics::_base64_encodeBlock;
+  // Jeandle's decode kernel is only registered where it replaces the shared
+  // stub (see JeandleRuntimeRoutine::generate_base64_decode_stub).
+  const char* stub_name = encode ? "StubRoutines_base64_encodeBlock"
+                                 : JeandleRuntimeRoutine::_base64_decode_stub;
+  JeandleRuntimeCalleeFn callee = encode
+      ? &JeandleRuntimeRoutine::StubRoutines_base64_encodeBlock_callee
+      : &JeandleRuntimeRoutine::base64_decode_stub_callee;
+  if (!encode && JeandleRuntimeRoutine::find_routine_entry(stub_name) == nullptr) {
+    stub_name = "StubRoutines_base64_decodeBlock";
+    callee = &JeandleRuntimeRoutine::StubRoutines_base64_decodeBlock_callee;
+  }
+  bool signature_ok = encode
+      ? expect_signature(_target->signature(),
+                         {SigKind::ByteArray, SigKind::Int, SigKind::Int,
+                          SigKind::ByteArray, SigKind::Int, SigKind::Boolean}, T_VOID)
+      : expect_signature(_target->signature(),
+                         {SigKind::ByteArray, SigKind::Int, SigKind::Int,
+                          SigKind::ByteArray, SigKind::Int, SigKind::Boolean,
+                          SigKind::Boolean}, T_INT);
+  if (_target->is_static() || !signature_ok ||
+      JeandleRuntimeRoutine::find_routine_entry(stub_name) == nullptr) {
+    return false;
+  }
+
+  _interp->null_check(_interp->_jvm->raw_peek(encode ? 5 : 6).value());
+  _interp->null_check(_interp->_jvm->raw_peek(encode ? 2 : 3).value());
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::Value* mime = encode ? nullptr : _interp->_jvm->ipop();
+  llvm::Value* url = _interp->_jvm->ipop();
+  llvm::Value* dp = _interp->_jvm->ipop();
+  llvm::Value* dst = _interp->_jvm->apop();
+  llvm::Value* sl = _interp->_jvm->ipop();
+  llvm::Value* sp = _interp->_jvm->ipop();
+  llvm::Value* src = _interp->_jvm->apop();
+  _interp->_jvm->apop();  // receiver, checked by invoke()
+
+  llvm::Type* word = native_word_type(*_interp->_context);
+  // Stubs receive element0 and independent offsets, including the source end.
+  llvm::SmallVector<llvm::Value*, 7> args = {
+      array_element0_pointer(src, T_BYTE), builder.CreateZExtOrTrunc(sp, word),
+      builder.CreateZExtOrTrunc(sl, word), array_element0_pointer(dst, T_BYTE),
+      builder.CreateZExtOrTrunc(dp, word), builder.CreateZExtOrTrunc(url, word)};
+  if (!encode) {
+    args.push_back(builder.CreateZExtOrTrunc(mime, word));
+  }
+  static constexpr CallSiteAttributeMetadata attrs = {CTRL_NONE, MEM_READ | MEM_WRITE};
+  llvm::CallBase* result = emit_callsite(callee(_interp->_module), llvm::CallingConv::C,
+                                        args, attrs, /*is_gc_leaf_entry=*/true);
+  set_stub_memory_effects(result, /*writes=*/true);
+  if (!encode) {
+    _interp->_jvm->ipush(result);
+  }
+  return true;
+}
+
+// Single-block digest compression (MD5/SHA).
 bool JeandleIntrinsicLowering::lower_digestBase_implCompress(vmIntrinsics::ID id) {
   ciSignature* sig = _target->signature();
   if (!expect_signature(sig, {SigKind::ByteArray, SigKind::Int}, T_ILLEGAL)) {
@@ -1147,7 +3036,8 @@ bool JeandleIntrinsicLowering::lower_digestBase_implCompress(vmIntrinsics::ID id
     llvm::Value* block_size_addr = _interp->compute_instance_field_address(
         receiver, block_size_field->offset_in_bytes());
     llvm::Value* block_size = _interp->load_from_address(block_size_addr,
-                                                         T_INT, false);
+                                                         T_INT,
+                                                         llvm::AtomicOrdering::Unordered);
     llvm::IRBuilder<>& builder = _interp->_ir_builder;
     block_size = builder.CreateZExtOrTrunc(
         block_size, native_word_type(*_interp->_context));
@@ -1157,8 +3047,15 @@ bool JeandleIntrinsicLowering::lower_digestBase_implCompress(vmIntrinsics::ID id
 }
 
 // =============================================================================
-// Shared crypto-intrinsic helpers
+// Shared stub-intrinsic helpers
 // =============================================================================
+
+void JeandleIntrinsicLowering::set_stub_memory_effects(llvm::CallBase* call, bool writes) {
+  call->setMemoryEffects(llvm::MemoryEffects::argMemOnly(
+                             writes ? llvm::ModRefInfo::ModRef : llvm::ModRefInfo::Ref)
+                             .getWithModRef(llvm::MemoryEffects::Location::InaccessibleMem,
+                                            llvm::ModRefInfo::Ref));
+}
 
 llvm::CallBase* JeandleIntrinsicLowering::emit_crypto_stub(
     JeandleRuntimeCalleeFn callee, llvm::ArrayRef<llvm::Value*> args) {
@@ -1166,11 +3063,7 @@ llvm::CallBase* JeandleIntrinsicLowering::emit_crypto_stub(
       CTRL_NONE, MEM_READ | MEM_WRITE};
   llvm::CallBase* call = emit_callsite(callee(_interp->_module), llvm::CallingConv::C,
                                       args, attrs, /*is_gc_leaf_entry=*/true);
-  // Crypto stubs update only the buffers and state passed by address. Their
-  // masks and round constants are VM-owned tables inaccessible to LLVM IR.
-  // Keep argument memory read/write: input and output buffers may alias.
-  call->setMemoryEffects(llvm::MemoryEffects::inaccessibleOrArgMemOnly()
-      .getWithModRef(llvm::MemoryEffects::Location::InaccessibleMem, llvm::ModRefInfo::Ref));
+  set_stub_memory_effects(call, /*writes=*/true);
   return call;
 }
 
@@ -1188,7 +3081,9 @@ bool JeandleIntrinsicLowering::expect_signature(
       case SigKind::ByteArray:  basic = T_ARRAY;  array_name = "[B"; break;
       case SigKind::IntArray:   basic = T_ARRAY;  array_name = "[I"; break;
       case SigKind::LongArray:  basic = T_ARRAY;  array_name = "[J"; break;
-      case SigKind::Int:        basic = T_INT;    array_name = nullptr; break;
+      case SigKind::Int:        basic = T_INT;     array_name = nullptr; break;
+      case SigKind::Long:       basic = T_LONG;    array_name = nullptr; break;
+      case SigKind::Boolean:    basic = T_BOOLEAN; array_name = nullptr; break;
       case SigKind::Object:     basic = T_OBJECT; array_name = nullptr; break;
       default:                  return false;
     }
@@ -1249,7 +3144,8 @@ llvm::Value* JeandleIntrinsicLowering::load_instance_object_field(
   if (UseCompressedOops && is_reference_type(ref_type)) {
     ref_type = T_NARROWOOP;
   }
-  llvm::Value* value = _interp->load_from_address(field_addr, ref_type, false);
+  llvm::Value* value = _interp->load_from_address(
+      field_addr, ref_type, llvm::AtomicOrdering::Unordered);
   if (ref_type == T_NARROWOOP) {
     value = builder.CreateAddrSpaceCast(
         value, JeandleType::java2llvm(T_OBJECT, *_interp->_context), name);
@@ -1445,8 +3341,8 @@ bool JeandleIntrinsicLowering::lower_digestBase_implCompressMB() {
     } else {
       llvm::Value* block_size_addr = _interp->compute_instance_field_address(
           receiver, branch.block_size_field->offset_in_bytes());
-      llvm::Value* block_size =
-          _interp->load_from_address(block_size_addr, T_INT, false);
+      llvm::Value* block_size = _interp->load_from_address(
+          block_size_addr, T_INT, llvm::AtomicOrdering::Unordered);
       block_size = builder.CreateZExtOrTrunc(block_size, word_type);
       call = emit_crypto_stub(branch.spec->callee,
                            {src_start, state_base, block_size, stub_ofs, stub_limit});
@@ -2243,6 +4139,138 @@ bool JeandleIntrinsicLowering::lower_object_notify(vmIntrinsics::ID id) {
   return true;
 }
 
+bool JeandleIntrinsicLowering::lower_object_size() {
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::Value* object = _interp->_jvm->peek_value(0).value();
+  _interp->null_check(object);
+  _interp->_jvm->apop();
+  _interp->_jvm->lpop(); // Native agent identifier.
+  _interp->_jvm->apop(); // Instrumentation receiver.
+
+  llvm::Value* klass = _interp->load_object_klass(object);
+  llvm::Value* layout = _interp->call_java_op("jeandle.layout_helper", {klass});
+  llvm::BasicBlock* array = llvm::BasicBlock::Create(*_interp->_context, "object_size.array", _interp->_llvm_func);
+  llvm::BasicBlock* instance = llvm::BasicBlock::Create(*_interp->_context, "object_size.instance", _interp->_llvm_func);
+  llvm::BasicBlock* regular = llvm::BasicBlock::Create(*_interp->_context, "object_size.regular", _interp->_llvm_func);
+  llvm::BasicBlock* mirror = llvm::BasicBlock::Create(*_interp->_context, "object_size.mirror", _interp->_llvm_func);
+  llvm::BasicBlock* merge = llvm::BasicBlock::Create(*_interp->_context, "object_size.merge", _interp->_llvm_func);
+  builder.CreateCondBr(builder.CreateICmpSLT(layout, builder.getInt32(0)), array, instance);
+
+  builder.SetInsertPoint(instance);
+  llvm::Value* mirror_klass = builder.CreateIntToPtr(
+      builder.getInt64(reinterpret_cast<uintptr_t>(vmClasses::Class_klass())), builder.getPtrTy());
+  builder.CreateCondBr(builder.CreateICmpEQ(klass, mirror_klass), mirror, regular);
+
+  builder.SetInsertPoint(regular);
+  llvm::Value* instance_size = builder.CreateZExt(
+      builder.CreateAnd(layout, builder.getInt32(~Klass::_lh_instance_slow_path_bit)), builder.getInt64Ty());
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(mirror);
+  // Class mirrors include the represented class's static fields, so their
+  // per-object size in heap words takes precedence over the fixed layout.
+  llvm::Value* mirror_size_address = builder.CreateInBoundsGEP(
+      builder.getInt8Ty(), object, builder.getInt32(java_lang_Class::oop_size_offset()));
+  llvm::LoadInst* mirror_words = builder.CreateLoad(builder.getInt32Ty(), mirror_size_address);
+  mirror_words->setAtomic(llvm::AtomicOrdering::Unordered);
+  mirror_words->setAlignment(llvm::Align(BytesPerInt));
+  llvm::Value* mirror_size = builder.CreateMul(
+      builder.CreateZExt(mirror_words, builder.getInt64Ty()), builder.getInt64(HeapWordSize));
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(array);
+  llvm::Value* length = _interp->call_java_op("jeandle.arraylength", {object});
+  llvm::Value* header = builder.CreateAnd(
+      builder.CreateLShr(layout, Klass::_lh_header_size_shift), Klass::_lh_header_size_mask);
+  llvm::Value* shift = builder.CreateAnd(layout, Klass::_lh_log2_element_size_mask);
+  // Array sizes can exceed signed i32 even though their lengths cannot.
+  llvm::Value* body = builder.CreateShl(builder.CreateZExt(length, builder.getInt64Ty()),
+                                        builder.CreateZExt(shift, builder.getInt64Ty()));
+  llvm::Value* size = builder.CreateAdd(builder.CreateZExt(header, builder.getInt64Ty()), body);
+  const uint64_t mask = MinObjAlignmentInBytes - 1;
+  llvm::Value* array_size = builder.CreateAnd(builder.CreateAdd(size, builder.getInt64(mask)), builder.getInt64(~mask));
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  _interp->_block->set_tail_llvm_block(merge);
+  llvm::PHINode* result = builder.CreatePHI(builder.getInt64Ty(), 3, "object_size");
+  result->addIncoming(instance_size, regular);
+  result->addIncoming(mirror_size, mirror);
+  result->addIncoming(array_size, array);
+  _interp->_jvm->lpush(result);
+  return true;
+}
+
+#if INCLUDE_JVMTI
+bool JeandleIntrinsicLowering::lower_jvmti_notify(vmIntrinsics::ID id) {
+  const bool is_start = id == vmIntrinsics::_notifyJvmtiVThreadStart;
+  const bool is_end = id == vmIntrinsics::_notifyJvmtiVThreadEnd;
+  const bool is_hide = id == vmIntrinsics::_notifyJvmtiVThreadHideFrames;
+  const bool has_hide_argument = !is_start && !is_end;
+  JeandleRuntimeCalleeFn routine = nullptr;
+  switch (id) {
+    case vmIntrinsics::_notifyJvmtiVThreadStart:
+      routine = JeandleRuntimeRoutine::notify_jvmti_vthread_start_callee; break;
+    case vmIntrinsics::_notifyJvmtiVThreadEnd:
+      routine = JeandleRuntimeRoutine::notify_jvmti_vthread_end_callee; break;
+    case vmIntrinsics::_notifyJvmtiVThreadMount:
+      routine = JeandleRuntimeRoutine::notify_jvmti_vthread_mount_callee; break;
+    case vmIntrinsics::_notifyJvmtiVThreadUnmount:
+      routine = JeandleRuntimeRoutine::notify_jvmti_vthread_unmount_callee; break;
+    case vmIntrinsics::_notifyJvmtiVThreadHideFrames:
+      break;
+    default: ShouldNotReachHere(); return false;
+  }
+
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::Value* hide = has_hide_argument
+      ? builder.CreateTrunc(_interp->_jvm->ipop(), builder.getInt8Ty())
+      : builder.getInt8(is_end ? 1 : 0);
+  llvm::Value* vthread = _interp->_jvm->apop();
+  if (!DoJVMTIVirtualThreadTransitions) {
+    return true;
+  }
+  llvm::Value* thread = _interp->call_java_op("jeandle.current_thread", {});
+  auto store_bit = [&](llvm::Value* base, int offset) {
+    llvm::Value* address = builder.CreateInBoundsGEP(builder.getInt8Ty(), base, builder.getInt32(offset));
+    llvm::StoreInst* store = builder.CreateStore(hide, address);
+    store->setAtomic(llvm::AtomicOrdering::Unordered);
+    store->setAlignment(llvm::Align(1));
+  };
+  if (is_hide) {
+    store_bit(thread, in_bytes(JavaThread::is_in_tmp_VTMS_transition_offset()));
+    return true;
+  }
+
+  // Agent attachment may change this flag after the method was compiled.
+  llvm::Value* enabled_address = builder.CreateIntToPtr(
+      builder.getInt64(reinterpret_cast<uintptr_t>(&JvmtiVTMSTransitionDisabler::_VTMS_notify_jvmti_events)),
+      builder.getPtrTy());
+  llvm::LoadInst* enabled = builder.CreateLoad(builder.getInt8Ty(), enabled_address);
+  enabled->setAtomic(llvm::AtomicOrdering::Unordered);
+  enabled->setAlignment(llvm::Align(1));
+  llvm::BasicBlock* fast = llvm::BasicBlock::Create(*_interp->_context, "jvmti.no_events", _interp->_llvm_func);
+  llvm::BasicBlock* slow = llvm::BasicBlock::Create(*_interp->_context, "jvmti.notify", _interp->_llvm_func);
+  llvm::BasicBlock* merge = llvm::BasicBlock::Create(*_interp->_context, "jvmti.merge", _interp->_llvm_func);
+  builder.CreateCondBr(builder.CreateICmpEQ(enabled, builder.getInt8(0)), fast, slow);
+
+  builder.SetInsertPoint(fast);
+  store_bit(thread, in_bytes(JavaThread::is_in_VTMS_transition_offset()));
+  store_bit(vthread, java_lang_Thread::is_in_VTMS_transition_offset());
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(slow);
+  static constexpr CallSiteAttributeMetadata attrs = {
+      CTRL_NEEDS_EXCEPTION_EDGE, MEM_READ | MEM_WRITE | MEM_NEEDS_GC_STATE};
+  emit_callsite(routine(_interp->_module), llvm::CallingConv::Hotspot_JIT, {vthread, hide, thread}, attrs);
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  _interp->_block->set_tail_llvm_block(merge);
+  return true;
+}
+#endif
+
 llvm::Value* JeandleIntrinsicLowering::klass_value_for_mirror(
     llvm::Value* mirror) const {
   return _interp->call_java_op("jeandle.load_mirror_klass", {mirror});
@@ -2640,6 +4668,7 @@ bool JeandleIntrinsicLowering::lower_llvm_fence(vmIntrinsics::ID id) {
   switch (id) {
     case vmIntrinsics::_loadFence:  kind = MemoryBarrierKind::Acquire; break;
     case vmIntrinsics::_storeFence: kind = MemoryBarrierKind::Release; break;
+    case vmIntrinsics::_storeStoreFence: kind = MemoryBarrierKind::StoreStore; break;
     case vmIntrinsics::_fullFence:  kind = MemoryBarrierKind::Full; break;
     default:
       ShouldNotReachHere();
@@ -2949,14 +4978,7 @@ bool JeandleIntrinsicLowering::lower_new_array() {
 
   // Klass-load block: acquire-load the cached array_klass from the mirror.
   builder.SetInsertPoint(klass_load_bb);
-  llvm::GlobalVariable* offset_gv =
-      m.getGlobalVariable("java_lang_Class.array_klass_offset", /*AllowInternal=*/true);
-  llvm::Value* offset = builder.CreateLoad(builder.getInt32Ty(), offset_gv);
-  llvm::Value* klass_field_addr =
-      builder.CreateInBoundsGEP(builder.getInt8Ty(), mirror, offset);
-  llvm::LoadInst* klass = builder.CreateLoad(c_heap_ptr_ty, klass_field_addr);
-  klass->setAtomic(llvm::AtomicOrdering::Acquire);
-  klass->setAlignment(llvm::Align(sizeof(void*)));
+  llvm::Value* klass = _interp->call_java_op("jeandle.load_mirror_array_klass", {mirror});
   llvm::Value* klass_is_null = builder.CreateICmpEQ(
       klass, llvm::ConstantPointerNull::get(c_heap_ptr_ty));
   builder.CreateCondBr(klass_is_null, slow_bb, fast_bb);
@@ -2976,30 +4998,14 @@ bool JeandleIntrinsicLowering::lower_new_array() {
   llvm::Value* log2_esize = builder.CreateAnd(layout_helper, builder.getInt32(0x1f));
   llvm::Value* size_in_bytes = _interp->emit_array_size_in_bytes(
       length, log2_esize, base_offset, MinObjAlignmentInBytes - 1);
-  // Fast-path length cap, mirroring C2's reflective array path: the unscaled
-  // FastAllocateSizeLimit bounds the byte size to <= FastAllocateSizeLimit << LogBytesPerLong
-  // (~1MB) for any element type, so size_in_bytes cannot overflow i32. Larger reflective arrays
-  // fall to the slow path.
-  // TODO: this cap is a flat limit on element count, applied the same way regardless of element
-  // type. Because it isn't scaled by element size, it effectively assumes every element is 8
-  // bytes wide, so arrays of smaller elements (byte[], or reference arrays under compressed oops)
-  // fall back to the slow path far earlier than their real byte size requires. The constant-klass
-  // bytecode path (emit_jeandle_newarray) already scales it by element size:
-  //     FastAllocateSizeLimit << (LogBytesPerLong - log2_esize)
-  // We can do the same here using the log2_esize decoded just above -- one shift, covers every
-  // element type, no extra branching.
-  //
-  // Going further like C2 (speculatively assuming a reference array so the whole layout folds to
-  // constants) isn't worth it here: C2's real gain comes from optimizing the code after the
-  // allocation -- folding a trailing arraycopy's address math and deleting the now-redundant
-  // zeroing. Neither is reachable for us: the zeroing lives inside the opaque jeandle.new_array
-  // helper, and this reflection site just returns the array with no copy to merge with.
-  //
-  // If that after-allocation win is ever worth pursuing, the path forward is not C2's guard but
-  // making the zeroing removable at the call site: expose it as stores the optimizer can see (or
-  // flag the region as already-zeroed) so a following overwrite can delete it, and let the
-  // allocation fuse with the arraycopy.
-  llvm::Value* length_limit = builder.getInt32((int)FastAllocateSizeLimit);
+  // Bound fast allocations by byte size, using the same element-width
+  // scaling as bytecode newarray. The layout helper bounds the shift to
+  // [0, LogBytesPerLong]; the unsigned length guard also rejects negatives.
+  llvm::Value* length_limit_shift = builder.CreateSub(
+      builder.getInt32(LogBytesPerLong), log2_esize, "new_array.length_limit_shift");
+  llvm::Value* length_limit = builder.CreateShl(
+      builder.getInt32((int)FastAllocateSizeLimit), length_limit_shift,
+      "new_array.length_limit");
 
   static constexpr CallSiteAttributeMetadata fast_attrs =
       {CTRL_NEEDS_EXCEPTION_EDGE, MEM_READ | MEM_WRITE};
@@ -3040,6 +5046,100 @@ bool JeandleIntrinsicLowering::lower_new_array() {
   result->addIncoming(fast_call, fast_normal_bb);
   result->addIncoming(slow_call, slow_normal_bb);
 
+  _interp->_jvm->apush(result);
+  return true;
+}
+
+bool JeandleIntrinsicLowering::lower_reflect_array_length() {
+  if (_interp->too_many_traps(_interp->_method, _interp->_bytecodes.cur_bci(),
+                              Deoptimization::Reason_intrinsic)) {
+    return false;
+  }
+
+  JeandlePreserveReexecuteState reexecute_scope(_interp);
+  _interp->_should_reexecute = true;
+  llvm::Value* array = _interp->_jvm->raw_peek(0).value();
+  _interp->null_check(array);
+  llvm::BasicBlock* non_array = generate_non_array_guard(_interp->load_object_klass(array), nullptr);
+  if (non_array != nullptr) {
+    // Reexecute Array.getLength so non-arrays receive IllegalArgumentException.
+    if (_interp->_ir_builder.GetInsertBlock() == nullptr) {
+      _interp->_ir_builder.SetInsertPoint(non_array);
+      _interp->_block->set_tail_llvm_block(non_array);
+      _interp->uncommon_trap(Deoptimization::Reason_intrinsic,
+                             Deoptimization::Action_maybe_recompile);
+      _interp->_block->set(JeandleBasicBlock::always_uncommon_trap);
+      return true;
+    }
+    _interp->uncommon_trap(Deoptimization::Reason_intrinsic,
+                           Deoptimization::Action_maybe_recompile, non_array);
+  }
+  llvm::Value* length = _interp->emit_array_length(array);
+  _interp->_jvm->apop();
+  _interp->_jvm->ipush(length);
+  _interp->_block->set_tail_llvm_block(_interp->_ir_builder.GetInsertBlock());
+  return true;
+}
+
+bool JeandleIntrinsicLowering::lower_unsafe_allocate_array() {
+  llvm::IRBuilder<>& b = _interp->_ir_builder;
+  llvm::LLVMContext& ctx = b.getContext();
+  llvm::Function* f = _interp->_llvm_func;
+  llvm::Value* length = _interp->_jvm->raw_peek(0).value();
+  llvm::Value* mirror = _interp->_jvm->raw_peek(1).value();
+  llvm::Value* receiver = _interp->_jvm->raw_peek(2).value();
+  llvm::BasicBlock* slow = llvm::BasicBlock::Create(ctx, "unsafe_array_slow", f);
+  llvm::BasicBlock* done = llvm::BasicBlock::Create(ctx, "unsafe_array_done", f);
+
+  // The public wrapper validates arguments. The private implementation returns
+  // null for void and nonprimitive mirrors, including a null mirror.
+  generate_slow_guard(b.CreateIsNull(mirror), slow);
+  llvm::Value* klass = _interp->call_java_op("jeandle.load_mirror_array_klass", {mirror});
+  generate_slow_guard(b.CreateIsNull(klass), slow);
+  generate_objArray_guard(klass, slow);
+
+  llvm::Value* fast_result = nullptr;
+  llvm::BasicBlock* fast_control = nullptr;
+  if (b.GetInsertBlock() != nullptr) {
+    // Only primitive payloads may remain uninitialized across a safepoint.
+    // Keep the invoke operands live for reexecution if allocation fails.
+    JeandlePreserveReexecuteState reexecute_scope(_interp);
+    _interp->_should_reexecute = true;
+    fast_result = _interp->emit_jeandle_newarray(
+        klass, length, nullptr, true /* deoptimize_on_exception */,
+        true /* uninitialized */);
+    RETURN_ON_JEANDLE_ERROR(true);
+    fast_control = b.GetInsertBlock();
+    b.CreateBr(done);
+  }
+
+  _interp->_jvm->ipop();
+  _interp->_jvm->apop();
+  _interp->_jvm->apop();
+  b.SetInsertPoint(slow);
+  llvm::CallBase* slow_result;
+  {
+    JeandlePreserveReexecuteState reexecute_scope(_interp);
+    _interp->_should_reexecute = false;
+    slow_result = _interp->emit_java_call(
+        const_cast<ciMethod*>(_target), _interp->_bytecodes.get_declared_method_holder(),
+        _target->signature(), {receiver, mirror, length},
+        true /* has_receiver */, false /* is_method_handle_invoke */,
+        _interp->_bytecodes.cur_bc_raw(), false /* call_does_dispatch */,
+        false /* deoptimize_on_exception */, false /* result_is_non_null */);
+  }
+  RETURN_ON_JEANDLE_ERROR(true);
+  llvm::BasicBlock* slow_control = b.GetInsertBlock();
+  b.CreateBr(done);
+
+  b.SetInsertPoint(done);
+  llvm::PHINode* result = b.CreatePHI(slow_result->getType(), fast_result == nullptr ? 1 : 2,
+                                     "unsafe_array_result");
+  result->addIncoming(slow_result, slow_control);
+  if (fast_result != nullptr) {
+    result->addIncoming(fast_result, fast_control);
+  }
+  _interp->_block->set_tail_llvm_block(done);
   _interp->_jvm->apush(result);
   return true;
 }
@@ -3416,6 +5516,62 @@ bool JeandleIntrinsicLowering::lower_vectorized_mismatch() {
   result->addIncoming(call, stub_done_bb);
   _interp->_block->set_tail_llvm_block(done_bb);
   _interp->_jvm->ipush(result);
+  return true;
+}
+
+// ---- lower_vectorized_hashcode ----
+//
+// ArraysSupport.vectorizedHashCode(Object array, int fromIndex, int length,
+//                                  int initialValue, int basicType) forwards
+// every argument to the jeandle.vectorized_hashcode JavaOp. The op body owns
+// the element interpretation; like C2's inline_vectorizedHashCode, only a
+// compile-time-constant basicType in the set the Java switch implements is
+// intrinsifiable, and anything else replays the Java method (including its
+// IllegalArgumentException). The API is a trusted internal one: as with
+// vectorizedMismatch, no null/range guards are emitted here.
+bool JeandleIntrinsicLowering::lower_vectorized_hashcode() {
+  const char* const op = "jeandle.vectorized_hashcode";
+  llvm::Function* function = _interp->_module.getFunction(op);
+  if (function == nullptr || function->isDeclaration()) {
+    return false;
+  }
+
+  // Operand stack, top to bottom: basicType, initialValue, length,
+  // fromIndex, array. Decline before touching the stack or emitting IR.
+  llvm::Value* basic_type = _interp->_jvm->peek_value(0).value();
+  auto* basic_type_const = llvm::dyn_cast<llvm::ConstantInt>(basic_type);
+  if (basic_type_const == nullptr) {
+    return false;
+  }
+  // The Java constants (ArraysSupport.T_*) share the BasicType numbering.
+  switch (static_cast<BasicType>(static_cast<int>(basic_type_const->getSExtValue()))) {
+    case T_BOOLEAN:
+    case T_CHAR:
+    case T_BYTE:
+    case T_SHORT:
+    case T_INT:
+      break;
+    default:
+      return false;
+  }
+
+  const int nargs = _target->signature()->count();
+  assert(nargs == 5, "vectorizedHashCode has 5 parameters");
+  llvm::SmallVector<llvm::Value*, 5> args;
+  for (int i = 0; i < nargs; ++i) {
+    args.push_back(_interp->_jvm->peek_value(nargs - i - 1).value());
+  }
+  for (int i = nargs - 1; i >= 0; --i) {
+    _interp->_jvm->pop(JeandleType::actual2computational(_target->signature()->type_at(i)->basic_type()));
+  }
+
+  static constexpr CallSiteAttributeMetadata attrs = {CTRL_NONE, MEM_READ};
+  llvm::CallBase* call = _interp->call_java_op(op, args);
+  call->setDoesNotThrow();
+  annotate_call(call, attrs);
+  apply_memory_attr(call, attrs);
+  _interp->_jvm->ipush(call);
+  _interp->_block->set_tail_llvm_block(_interp->_ir_builder.GetInsertBlock());
   return true;
 }
 
@@ -4226,23 +6382,15 @@ void JeandleIntrinsicLowering::emit_clone_copy(llvm::Value* src_base,
 
 // Jeandle counterpart of C2 LibraryCallKit::copy_to_clone().
 //
-// C2 marks the just-created allocation initialization as complete, emits
-// access_clone(), then places a StoreStore/CPUOrder memory barrier. Jeandle
-// cannot model AllocateNode/InitializeNode memory slices here yet. Jeandle
-// represents array and instance payload copies as clone-array/clone-instance
-// calls and expands them to collector-correct stubs later; allocation-
-// initialization fusion remains a separate backend task.
+// C2 completes allocation initialization with access_clone() and a publication
+// barrier. Jeandle retains clone-array/clone-instance operations for PEA and
+// CopySpecialization. The latter can transfer array initialization to a
+// proven complete, uninterrupted payload copy before expanding the operation.
 void JeandleIntrinsicLowering::copy_clone_payload(llvm::Value* obj,
                                                  llvm::Value* alloc_obj,
                                                  llvm::Value* obj_size,
                                                  bool is_array) {
   assert(obj_size != nullptr, "clone size must be available");
-
-  // TODO: Match C2's ReduceBulkZeroing path. Jeandle must expose the fresh
-  // allocation behind alloc_obj, verify that an array clone has a statically
-  // known array source type, mark the allocation complete, and record a
-  // complete_with_arraycopy initialization so the clone copy can own payload
-  // initialization instead of zeroing the same memory first.
 
   emit_clone_copy(obj, alloc_obj, obj_size, is_array);
   RETURN_VOID_ON_JEANDLE_ERROR();
@@ -4314,10 +6462,9 @@ bool JeandleIntrinsicLowering::lower_object_clone() {
       llvm::Value* obj_length =
           _interp->emit_array_length(obj);
       llvm::Value* array_size = nullptr;
-      // TODO: Defer the fast allocation's AllocationInit to copy completion.
-      // Keep publication deferral independent of zeroing: GC-aware copy paths
-      // and PEA-retained allocations must be initialized at safepoints.
-      // Preserve the VM slow allocation's own publication protocol.
+      // Keep initialized storage through PEA. CopySpecialization can transfer
+      // initialization to a complete copy after proving no intervening
+      // safepoint or observation; the slow allocator retains its own protocol.
       llvm::InvokeInst* alloc_obj = _interp->emit_jeandle_newarray(
           obj_klass, obj_length, &array_size,
           true /* deoptimize_on_exception */);
@@ -4570,6 +6717,13 @@ bool JeandleIntrinsicLowering::lower_arrays_copy_of(bool is_copy_of_range) {
   if (!_interp->too_many_traps(_interp->_method,
                               _interp->_bytecodes.cur_bci(),
                               Deoptimization::Reason_class_check)) {
+    llvm::BasicBlock* class_check =
+        llvm::BasicBlock::Create(ctx, "copyof_class_check", f);
+    llvm::BasicBlock* class_check_pass =
+        llvm::BasicBlock::Create(ctx, "copyof_class_check_pass", f);
+    // An empty copy cannot fail a store check, even for incompatible arrays.
+    b.CreateCondBr(b.CreateICmpEQ(moved, b.getInt32(0)), class_check_pass, class_check);
+    b.SetInsertPoint(class_check);
     llvm::BasicBlock* class_check_fail =
         llvm::BasicBlock::Create(ctx, "copyof_class_check_fail", f);
     llvm::Value* is_subtype = _interp->call_java_op(
@@ -4584,13 +6738,14 @@ bool JeandleIntrinsicLowering::lower_arrays_copy_of(bool is_copy_of_range) {
     } else {
       class_check_fail->eraseFromParent();
     }
+    b.CreateBr(class_check_pass);
+    b.SetInsertPoint(class_check_pass);
     validated = true;
   }
 
-  // TODO: Defer fast-allocation publication to copy completion independently
-  // of zeroing. Bulk-zeroing elimination must preserve null padding, handle
-  // zero-length and checked/slow copies, and keep PEA-retained allocations
-  // GC-safe with correct default slots before replay.
+  // Keep default slots available to PEA and checked copies. The post-PEA
+  // CopySpecialization pass can transfer initialization to a validated copy
+  // and clear only its uncopied tail before publication.
   llvm::InvokeInst* newcopy = _interp->emit_jeandle_newarray(
       klass_node, length);
   RETURN_ON_JEANDLE_ERROR(true);

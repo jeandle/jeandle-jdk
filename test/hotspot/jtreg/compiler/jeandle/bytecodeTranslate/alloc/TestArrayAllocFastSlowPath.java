@@ -35,6 +35,8 @@ import jdk.test.lib.process.ProcessTools;
 
 public class TestArrayAllocFastSlowPath {
 
+    private static volatile Object escapedArray;
+
     public static void main(String[] args) throws Exception {
         if (args.length == 1) {
             // Child process mode
@@ -49,6 +51,7 @@ public class TestArrayAllocFastSlowPath {
             } else if (args[0].equals("typearray_over_limit")) {
                 Asserts.assertEquals(allocate_large_int_array(300_000), 300_000);
             }
+            Asserts.assertNotNull(escapedArray);
             return;
         }
 
@@ -63,11 +66,13 @@ public class TestArrayAllocFastSlowPath {
 
     public static int allocate_int_array() {
         int[] a = new int[8];
+        escapedArray = a;
         return a.length;
     }
 
     public static int allocate_object_array() {
         Object[] a = new Object[4];
+        escapedArray = a;
         return a.length;
     }
 
@@ -77,6 +82,7 @@ public class TestArrayAllocFastSlowPath {
     // keeps a large length from wrapping the i32 size computation.
     public static int allocate_large_int_array(int n) {
         int[] a = new int[n];
+        escapedArray = a;
         return a.length;
     }
 
@@ -85,6 +91,7 @@ public class TestArrayAllocFastSlowPath {
         long sum = 0;
         for (int i = 0; i < loop; i++) {
             int[] a = new int[1024];
+            escapedArray = a;
             sum += a.length;
         }
         return sum;
@@ -94,6 +101,7 @@ public class TestArrayAllocFastSlowPath {
         long sum = 0;
         for (int i = 0; i < loop; i++) {
             Object[] a = new Object[256];
+            escapedArray = a;
             sum += a.length;
         }
         return sum;

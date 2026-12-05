@@ -905,11 +905,13 @@ void JeandleAbstractInterpreter::initialize_VM_state_from_osr_buffer(JeandleVMSt
       llvm::Value* lock_object_addr = _ir_builder.CreateInBoundsGEP(llvm::Type::getInt8Ty(*_context),
                                                                     osr_buffer,
                                                                     _ir_builder.getInt64(monitors_addr_offset - (index * 2) * wordSize));
-      llvm::Value* lock_object = load_from_address(lock_object_addr, T_OBJECT, false);
+      llvm::Value* lock_object = load_from_address(
+          lock_object_addr, T_OBJECT, llvm::AtomicOrdering::Unordered);
       llvm::Value* displaced_hdr_addr = _ir_builder.CreateInBoundsGEP(llvm::Type::getInt8Ty(*_context),
                                                                       osr_buffer,
                                                                       _ir_builder.getInt64(monitors_addr_offset - (index * 2 + 1) * wordSize));
-      llvm::Value* displaced_hdr = load_from_address(displaced_hdr_addr, T_ADDRESS, false);
+      llvm::Value* displaced_hdr = load_from_address(
+          displaced_hdr_addr, T_ADDRESS, llvm::AtomicOrdering::Unordered);
 
       llvm::Value* lock = entry_block_ir_builder.CreateAlloca(_ir_builder.getIntPtrTy(_module.getDataLayout()),
                                                               llvm::jeandle::AddrSpace::CHeapAddrSpace,
@@ -917,7 +919,8 @@ void JeandleAbstractInterpreter::initialize_VM_state_from_osr_buffer(JeandleVMSt
                                                               "BasicLock");
       add_basic_lock_slot(lock);
       assert(basic_lock_slot_at(initial_jvm->locks_size()) == lock, "unbalanced monitors");
-      store_to_address(lock, displaced_hdr, T_ADDRESS, false);
+      store_to_address(lock, displaced_hdr, T_ADDRESS,
+                       llvm::AtomicOrdering::Unordered);
 
       if (index == 0 && _method->is_synchronized()) {
         _sync_lock.set_object(TypedValue(BasicType::T_OBJECT, lock_object));
@@ -985,7 +988,8 @@ void JeandleAbstractInterpreter::initialize_VM_state_from_osr_buffer(JeandleVMSt
                                                             osr_buffer,
                                                             _ir_builder.getInt64(locals_addr_offset - (index + index_offset) * wordSize));
     // Only live, typed interpreter slots contain initialized Java values.
-    llvm::Value* local = load_from_address(local_addr, local_type, false, true /* is_java_value */);
+    llvm::Value* local = load_from_address(
+        local_addr, local_type, llvm::AtomicOrdering::Unordered, true /* is_java_value */);
     initial_jvm->set_locals_at(index, TypedValue(local_type, local));
   }
 
@@ -1146,6 +1150,17 @@ void JeandleAbstractInterpreter::interpret() {
 
   // Create branch from the entry block.
   _ir_builder.SetInsertPoint(_block_builder->entry_block()->tail_llvm_block());
+  if (_parse_context.is_inlinee()) {
+    // LLVM may resolve a virtual target only after parsing its caller. At
+    // this boundary the concrete method and its entry locals are available.
+    JeandleIntrinsicLowering lowering(this);
+    if (lowering.lower_inlinee() && log_is_enabled(Debug, jeandle)) {
+      ResourceMark rm;
+      stringStream ss;
+      _method->print_name(&ss);
+      log_debug(jeandle)("Method `%s` is parsed as intrinsic inlinee", ss.as_string());
+    }
+  }
   _ir_builder.CreateBr(current->header_llvm_block());
 
   llvm::BasicBlock* incoming = create_loop_check_entry(current, _block_builder->entry_block(),
@@ -2395,9 +2410,7 @@ llvm::InvokeInst* JeandleAbstractInterpreter::emit_java_call(ciMethod* target,
   return invoke;
 }
 
-bool JeandleAbstractInterpreter::try_lower_intrinsic(const ciMethod* target) {
-  const vmIntrinsics::ID id = target->intrinsic_id();
-
+bool JeandleAbstractInterpreter::is_intrinsic_enabled(vmIntrinsics::ID id) {
   // 1) Is this an intrinsic Jeandle can lower?
   if (!JeandleIntrinsicLowering::is_supported(id)) return false;
 
@@ -2409,6 +2422,15 @@ bool JeandleAbstractInterpreter::try_lower_intrinsic(const ciMethod* target) {
         return false;
       }
     }
+  }
+
+  return true;
+}
+
+bool JeandleAbstractInterpreter::try_lower_intrinsic(const ciMethod* target) {
+  const vmIntrinsics::ID id = target->intrinsic_id();
+  if (!is_intrinsic_enabled(id)) {
+    return false;
   }
 
   // 3) Lower. Trap throttling is intrinsic-specific: a lowering may decline,
@@ -2834,6 +2856,9 @@ void JeandleAbstractInterpreter::do_get_xxx(ciField* field, bool is_static) {
 
   bool is_volatile = field->is_volatile();
   BasicType bt = field->layout_type();
+  llvm::AtomicOrdering ordering = is_volatile
+      ? llvm::AtomicOrdering::SequentiallyConsistent
+      : llvm::AtomicOrdering::Unordered;
   if (UseCompressedOops && is_reference_type(bt)) {
     bt = T_NARROWOOP;
   }
@@ -2848,7 +2873,7 @@ void JeandleAbstractInterpreter::do_get_xxx(ciField* field, bool is_static) {
     llvm::cast<llvm::CallBase>(value)->addRetAttr(llvm::Attribute::NoUndef);
     bt = T_OBJECT; // The JavaOp performs compressed-oop decoding itself.
   } else {
-    value = load_from_address(addr, bt, is_volatile, true /* is_java_value */);
+    value = load_from_address(addr, bt, ordering, true /* is_java_value */);
   }
 
   // Attach java-klass metadata to the actual field load before decoding.
@@ -2902,12 +2927,15 @@ void JeandleAbstractInterpreter::do_put_xxx(ciField* field, bool is_static) {
 
   bool is_volatile = field->is_volatile();
   BasicType bt = field->layout_type();
+  llvm::AtomicOrdering ordering = is_volatile
+      ? llvm::AtomicOrdering::SequentiallyConsistent
+      : llvm::AtomicOrdering::Unordered;
   if (UseCompressedOops && is_reference_type(bt)) {
     llvm::Type* narrow_oop_type = JeandleType::java2llvm(T_NARROWOOP, *_context);
     value = _ir_builder.CreateAddrSpaceCast(value, narrow_oop_type);
     bt = T_NARROWOOP;
   }
-  store_to_address(addr, value, bt, is_volatile);
+  store_to_address(addr, value, bt, ordering);
   // Like C2 (Parse::do_put_xxx in parse3.cpp), only INSTANCE field writes
   // feed the exit barriers: the freeze orders this object's initialization
   // writes before publication, and the @Stable release orders a freshly
@@ -2934,8 +2962,9 @@ llvm::Value* JeandleAbstractInterpreter::compute_static_field_address(ciInstance
                                        _ir_builder.getInt64(offset));
 }
 
-llvm::Value* JeandleAbstractInterpreter::load_from_address(llvm::Value* addr, BasicType type, bool is_volatile,
-                                                          bool is_java_value) {
+llvm::Value* JeandleAbstractInterpreter::load_from_address(
+    llvm::Value* addr, BasicType type, llvm::AtomicOrdering ordering,
+    bool is_java_value) {
   llvm::Type* expected_ty = JeandleType::java2llvm(type, *_context);
   llvm::LoadInst* load_inst = nullptr;
   llvm::Value* res_inst = nullptr;
@@ -2971,16 +3000,14 @@ llvm::Value* JeandleAbstractInterpreter::load_from_address(llvm::Value* addr, Ba
     load_inst->setMetadata(llvm::LLVMContext::MD_noundef, llvm::MDNode::get(*_context, {}));
   }
 
-  if (is_volatile) {
-    load_inst->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);
-  } else {
-    load_inst->setAtomic(llvm::AtomicOrdering::Unordered);
-  }
+  load_inst->setAtomic(ordering);
 
   return res_inst;
 }
 
-void JeandleAbstractInterpreter::store_to_address(llvm::Value* addr, llvm::Value* value, BasicType type, bool is_volatile) {
+void JeandleAbstractInterpreter::store_to_address(
+    llvm::Value* addr, llvm::Value* value, BasicType type,
+    llvm::AtomicOrdering ordering) {
   llvm::Type* expected_ty = JeandleType::java2llvm(type, *_context);
   assert(value->getType() == expected_ty, "Value type must match field type");
 
@@ -3005,11 +3032,7 @@ void JeandleAbstractInterpreter::store_to_address(llvm::Value* addr, llvm::Value
 
   llvm::StoreInst* store_inst = _ir_builder.CreateStore(value, addr);
 
-  if (is_volatile) {
-    store_inst->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);
-  } else {
-    store_inst->setAtomic(llvm::AtomicOrdering::Unordered);
-  }
+  store_inst->setAtomic(ordering);
 }
 
 void JeandleAbstractInterpreter::add_safepoint_poll() {
