@@ -25,6 +25,14 @@
  * @run main/othervm -Xbatch -XX:CompileThreshold=100 -XX:-TieredCompilation -XX:+UseJeandleCompiler
  *      -XX:+JeandleDumpIR -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestCheckGuards::access
  *      compiler.jeandle.checks.TestCheckGuards widen
+ */
+
+/*
+ * @test id=profileTrapsDisabled
+ * @summary Disabling trap profiling retains ordinary Java checks
+ * @requires vm.debug
+ * @library /test/lib /
+ * @build compiler.jeandle.fileCheck.FileCheck
  * @run main/othervm -Xbatch -XX:CompileThreshold=100 -XX:-TieredCompilation -XX:+UseJeandleCompiler
  *      -XX:-ProfileTraps -XX:+JeandleDumpIR
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestCheckGuards::access

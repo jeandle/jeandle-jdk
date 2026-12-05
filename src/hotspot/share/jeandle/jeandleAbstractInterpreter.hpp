@@ -357,6 +357,22 @@ class JeandleAbstractInterpreter : public StackObj {
   // Cumulative traps
   uint* _trap_hist;
 
+  struct LoopCheckEntry {
+    JeandleBasicBlock* header;
+    JeandleBasicBlock* predecessor;
+    llvm::SmallVector<JeandleBasicBlock*, 8> blocks;
+    int resume_bci;
+    uint64_t count;
+    bool open;
+  };
+  llvm::SmallVector<LoopCheckEntry, 8> _loop_check_entries;
+
+  void prepare_loop_check_entries();
+  llvm::BasicBlock* create_loop_check_entry(JeandleBasicBlock* header, JeandleBasicBlock* predecessor,
+                                          llvm::BasicBlock* incoming, JeandleVMState* state);
+  bool has_loop_check_permission(int bci);
+  bool interpret_pure_bytecode(Bytecodes::Code code);
+
   // Reuse BasicLock stack slots within the current LLVM function: each monitor
   // nesting level maps to a fixed slot. Inline currently cannot reuse BasicLock
   // slots across caller/callee functions because the slot is a function-local

@@ -29,6 +29,9 @@
 ; We use a null personality function for exception handlers.
 @jeandle.personality = global ptr null
 
+; Kept opaque until scoped loop-check optimization consumes the checkpoint.
+declare noundef i1 @jeandle.loop.anchor.condition() nounwind willreturn memory(inaccessiblemem: readwrite)
+
 ; Debug mode
 @DEBUG_MODE = external global i1
 
@@ -723,7 +726,7 @@ define hotspotcc noundef range(i32 0, -2147483648) i32 @jeandle.arraylength(ptr 
 entry:
   %length_offset = load i32, ptr @arrayOopDesc.length_offset_in_bytes
   %length_addr = getelementptr inbounds i8, ptr addrspace(1) %array_oop, i32 %length_offset
-  %length = load atomic i32, ptr addrspace(1) %length_addr unordered, align 4, !range !0
+  %length = load atomic i32, ptr addrspace(1) %length_addr unordered, align 4, !range !0, !noundef !3, !jeandle.array.length !4
   ret i32 %length
 }
 
@@ -3562,3 +3565,4 @@ attributes #0 = { nounwind "gc-leaf-function" }
 !2 = !{!"llvm.licm.disable"}
 
 !3 = !{}
+!4 = !{i32 -1}

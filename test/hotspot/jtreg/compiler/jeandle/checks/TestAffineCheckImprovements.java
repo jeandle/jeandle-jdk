@@ -129,11 +129,14 @@ public class TestAffineCheckImprovements {
         int expectedEffects = effects;
         int expectedHandlers = handlers;
         assertCompiled(method);
+        int predicates = WB.getMethodTrapCount(method, "profile_predicate");
         effects = 0;
         handlers = 0;
         Asserts.assertEquals(testHotHandler(a, end, first, second, scale), expected, "partial sum in handler");
         Asserts.assertEquals(effects, expectedEffects, "partial effects in handler");
         Asserts.assertEquals(handlers, expectedHandlers, "ordinary handler executed");
+        Asserts.assertEquals(WB.getMethodTrapCount(method, "profile_predicate"), predicates,
+                "hot range fallback must not be strengthened by a cold null guard");
         Asserts.assertTrue(WB.isMethodCompiled(method), "hot handler target remains compiled after fallback");
     }
 

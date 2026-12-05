@@ -112,6 +112,37 @@ bool JeandleProfile::has_too_many_recompiles(
          compilation->decompile_count() >= method_cutoff;
 }
 
+ProfilePtrKind JeandleProfile::argument_null_kind_at(int bci, int index) const {
+  if (!UseTypeSpeculation || !ProfileTraps || !UseInterpreter || !is_mature()) {
+    return ProfileMaybeNull;
+  }
+  ciKlass* klass = nullptr;
+  ProfilePtrKind kind = ProfileMaybeNull;
+  if (!_method->argument_profiled_type(bci, index, klass, kind) ||
+      kind == ProfileMaybeNull) {
+    return ProfileMaybeNull;
+  }
+  // An unexecuted call has an empty type entry whose null bit is also clear.
+  // Distinguish that from a polymorphic, but observed, non-null argument.
+  ciProfileData* data = _mdo->bci_to_data(bci);
+  intptr_t raw_type = 0;
+  if (data != nullptr && data->is_CallTypeData()) {
+    auto* call = static_cast<ciCallTypeData*>(data->as_CallTypeData());
+    raw_type = call->argument_type(index);
+  } else if (data != nullptr && data->is_VirtualCallTypeData()) {
+    auto* call = static_cast<ciVirtualCallTypeData*>(data->as_VirtualCallTypeData());
+    raw_type = call->args()->type(index);
+  }
+  if (kind == ProfileNeverNull && TypeEntries::is_type_none(raw_type)) {
+    return ProfileMaybeNull;
+  }
+  Deoptimization::DeoptReason reason = kind == ProfileNeverNull
+      ? Deoptimization::Reason_speculate_null_check
+      : Deoptimization::Reason_speculate_null_assert;
+  return has_trap_at(bci, reason) || has_too_many_traps(reason) ||
+      has_too_many_recompiles(bci, reason) ? ProfileMaybeNull : kind;
+}
+
 static ciMethod* resolve_profile_virtual_target(ciMethod* caller,
                                                 ciMethod* callee,
                                                 ciInstanceKlass* holder,

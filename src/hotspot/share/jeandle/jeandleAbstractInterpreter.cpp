@@ -1089,6 +1089,7 @@ void JeandleAbstractInterpreter::interpret() {
   RETURN_VOID_ON_JEANDLE_ERROR();
 
   accumulate_trap_counts_from_mdo(_method);
+  prepare_loop_check_entries();
 
   if (!is_osr()) {
     if (_method->is_synchronized()) {
@@ -1147,8 +1148,10 @@ void JeandleAbstractInterpreter::interpret() {
   _ir_builder.SetInsertPoint(_block_builder->entry_block()->tail_llvm_block());
   _ir_builder.CreateBr(current->header_llvm_block());
 
+  llvm::BasicBlock* incoming = create_loop_check_entry(current, _block_builder->entry_block(),
+      _block_builder->entry_block()->tail_llvm_block(), _block_builder->entry_block()->VM_state());
   bool merged = current->merge_VM_state_from(_block_builder->entry_block()->VM_state(),
-                                             _block_builder->entry_block()->tail_llvm_block(),
+                                             incoming,
                                              _method, is_osr());
   JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(merged, "failed to create initial VM state");
 
@@ -1211,6 +1214,141 @@ llvm::Value* JeandleAbstractInterpreter::ensure_orig_pc_slot() {
   return slot;
 }
 
+bool JeandleAbstractInterpreter::interpret_pure_bytecode(Bytecodes::Code code) {
+  switch (code) {
+      case Bytecodes::_nop: break;
+
+      // Constants:
+
+      case Bytecodes::_iconst_m1: _jvm->ipush(JeandleType::int_const(_ir_builder, -1)); break;
+      case Bytecodes::_iconst_0: _jvm->ipush(JeandleType::int_const(_ir_builder, 0)); break;
+      case Bytecodes::_iconst_1: _jvm->ipush(JeandleType::int_const(_ir_builder, 1)); break;
+      case Bytecodes::_iconst_2: _jvm->ipush(JeandleType::int_const(_ir_builder, 2)); break;
+      case Bytecodes::_iconst_3: _jvm->ipush(JeandleType::int_const(_ir_builder, 3)); break;
+      case Bytecodes::_iconst_4: _jvm->ipush(JeandleType::int_const(_ir_builder, 4)); break;
+      case Bytecodes::_iconst_5: _jvm->ipush(JeandleType::int_const(_ir_builder, 5)); break;
+
+      case Bytecodes::_lconst_0: _jvm->lpush(JeandleType::long_const(_ir_builder, 0)); break;
+      case Bytecodes::_lconst_1: _jvm->lpush(JeandleType::long_const(_ir_builder, 1)); break;
+
+      case Bytecodes::_fconst_0: _jvm->fpush(JeandleType::float_const(_ir_builder, 0)); break;
+      case Bytecodes::_fconst_1: _jvm->fpush(JeandleType::float_const(_ir_builder, 1)); break;
+      case Bytecodes::_fconst_2: _jvm->fpush(JeandleType::float_const(_ir_builder, 2)); break;
+
+      case Bytecodes::_dconst_0: _jvm->dpush(JeandleType::double_const(_ir_builder, 0)); break;
+      case Bytecodes::_dconst_1: _jvm->dpush(JeandleType::double_const(_ir_builder, 1)); break;
+
+      case Bytecodes::_aconst_null:
+        _jvm->apush(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(JeandleType::java2llvm(BasicType::T_OBJECT, *_context))));
+        break;
+
+      case Bytecodes::_bipush: _jvm->ipush(JeandleType::int_const(_ir_builder, (((signed char*)_bytecodes.cur_bcp())[1]))); break;
+      case Bytecodes::_sipush: _jvm->ipush(JeandleType::int_const(_ir_builder, (short)Bytes::get_Java_u2(_bytecodes.cur_bcp()+1))); break;
+
+      case Bytecodes::_iload_0: _jvm->ipush(_jvm->iload(0)); break;
+      case Bytecodes::_iload_1: _jvm->ipush(_jvm->iload(1)); break;
+      case Bytecodes::_iload_2: _jvm->ipush(_jvm->iload(2)); break;
+      case Bytecodes::_iload_3: _jvm->ipush(_jvm->iload(3)); break;
+      case Bytecodes::_iload: _jvm->ipush(_jvm->iload(_bytecodes.get_index())); break;
+
+      case Bytecodes::_lload_0: _jvm->lpush(_jvm->lload(0)); break;
+      case Bytecodes::_lload_1: _jvm->lpush(_jvm->lload(1)); break;
+      case Bytecodes::_lload_2: _jvm->lpush(_jvm->lload(2)); break;
+      case Bytecodes::_lload_3: _jvm->lpush(_jvm->lload(3)); break;
+      case Bytecodes::_lload: _jvm->lpush(_jvm->lload(_bytecodes.get_index())); break;
+
+      case Bytecodes::_fload_0: _jvm->fpush(_jvm->fload(0)); break;
+      case Bytecodes::_fload_1: _jvm->fpush(_jvm->fload(1)); break;
+      case Bytecodes::_fload_2: _jvm->fpush(_jvm->fload(2)); break;
+      case Bytecodes::_fload_3: _jvm->fpush(_jvm->fload(3)); break;
+      case Bytecodes::_fload: _jvm->fpush(_jvm->fload(_bytecodes.get_index())); break;
+
+      case Bytecodes::_dload_0: _jvm->dpush(_jvm->dload(0)); break;
+      case Bytecodes::_dload_1: _jvm->dpush(_jvm->dload(1)); break;
+      case Bytecodes::_dload_2: _jvm->dpush(_jvm->dload(2)); break;
+      case Bytecodes::_dload_3: _jvm->dpush(_jvm->dload(3)); break;
+      case Bytecodes::_dload: _jvm->dpush(_jvm->dload(_bytecodes.get_index())); break;
+
+      case Bytecodes::_aload_0: _jvm->apush(_jvm->aload(0)); break;
+      case Bytecodes::_aload_1: _jvm->apush(_jvm->aload(1)); break;
+      case Bytecodes::_aload_2: _jvm->apush(_jvm->aload(2)); break;
+      case Bytecodes::_aload_3: _jvm->apush(_jvm->aload(3)); break;
+      case Bytecodes::_aload: _jvm->apush(_jvm->aload(_bytecodes.get_index())); break;
+
+      case Bytecodes::_istore_0: _jvm->istore(0, _jvm->ipop()); break;
+      case Bytecodes::_istore_1: _jvm->istore(1, _jvm->ipop()); break;
+      case Bytecodes::_istore_2: _jvm->istore(2, _jvm->ipop()); break;
+      case Bytecodes::_istore_3: _jvm->istore(3, _jvm->ipop()); break;
+      case Bytecodes::_istore: _jvm->istore(_bytecodes.get_index(), _jvm->ipop()); break;
+
+      case Bytecodes::_lstore_0: _jvm->lstore(0, _jvm->lpop()); break;
+      case Bytecodes::_lstore_1: _jvm->lstore(1, _jvm->lpop()); break;
+      case Bytecodes::_lstore_2: _jvm->lstore(2, _jvm->lpop()); break;
+      case Bytecodes::_lstore_3: _jvm->lstore(3, _jvm->lpop()); break;
+      case Bytecodes::_lstore: _jvm->lstore(_bytecodes.get_index(), _jvm->lpop()); break;
+
+      case Bytecodes::_fstore_0: _jvm->fstore(0, _jvm->fpop()); break;
+      case Bytecodes::_fstore_1: _jvm->fstore(1, _jvm->fpop()); break;
+      case Bytecodes::_fstore_2: _jvm->fstore(2, _jvm->fpop()); break;
+      case Bytecodes::_fstore_3: _jvm->fstore(3, _jvm->fpop()); break;
+      case Bytecodes::_fstore: _jvm->fstore(_bytecodes.get_index(), _jvm->fpop()); break;
+
+      case Bytecodes::_dstore_0: _jvm->dstore(0, _jvm->dpop()); break;
+      case Bytecodes::_dstore_1: _jvm->dstore(1, _jvm->dpop()); break;
+      case Bytecodes::_dstore_2: _jvm->dstore(2, _jvm->dpop()); break;
+      case Bytecodes::_dstore_3: _jvm->dstore(3, _jvm->dpop()); break;
+      case Bytecodes::_dstore: _jvm->dstore(_bytecodes.get_index(), _jvm->dpop()); break;
+
+      case Bytecodes::_astore_0: _jvm->astore(0, _jvm->apop()); break;
+      case Bytecodes::_astore_1: _jvm->astore(1, _jvm->apop()); break;
+      case Bytecodes::_astore_2: _jvm->astore(2, _jvm->apop()); break;
+      case Bytecodes::_astore_3: _jvm->astore(3, _jvm->apop()); break;
+      case Bytecodes::_astore: _jvm->astore(_bytecodes.get_index(), _jvm->apop()); break;
+
+      case Bytecodes::_pop:      // fall through
+      case Bytecodes::_pop2:     // fall through
+      case Bytecodes::_dup:      // fall through
+      case Bytecodes::_dup_x1:   // fall through
+      case Bytecodes::_dup_x2:   // fall through
+      case Bytecodes::_dup2:     // fall through
+      case Bytecodes::_dup2_x1:  // fall through
+      case Bytecodes::_dup2_x2:  // fall through
+      case Bytecodes::_swap: stack_op(code); break;
+
+      case Bytecodes::_iadd: // fall through
+      case Bytecodes::_isub: // fall through
+      case Bytecodes::_imul: // fall through
+      case Bytecodes::_iand: // fall through
+      case Bytecodes::_ior:  // fall through
+      case Bytecodes::_ixor: // fall through
+      case Bytecodes::_ineg: arith_op(BasicType::T_INT, code); break;
+      case Bytecodes::_ishl:  // fall through
+      case Bytecodes::_ishr:  // fall through
+      case Bytecodes::_iushr: shift_op(BasicType::T_INT, code); break;
+      case Bytecodes::_iinc: increment(); break;
+
+      case Bytecodes::_ladd: // fall through
+      case Bytecodes::_lsub: // fall through
+      case Bytecodes::_lmul: // fall through
+      case Bytecodes::_land: // fall through
+      case Bytecodes::_lor:  // fall through
+      case Bytecodes::_lxor: // fall through
+      case Bytecodes::_lneg: arith_op(BasicType::T_LONG, code); break;
+      case Bytecodes::_lshl:  // fall through
+      case Bytecodes::_lshr:  // fall through
+      case Bytecodes::_lushr: shift_op(BasicType::T_LONG, code); break;
+
+      case Bytecodes::_i2l: _jvm->lpush(_ir_builder.CreateSExt(_jvm->ipop(), JeandleType::java2llvm(BasicType::T_LONG, *_context))); break;
+      case Bytecodes::_i2b: _jvm->ipush(_ir_builder.CreateSExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt8Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
+      case Bytecodes::_i2c: _jvm->ipush(_ir_builder.CreateZExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt16Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
+      case Bytecodes::_i2s: _jvm->ipush(_ir_builder.CreateSExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt16Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
+      case Bytecodes::_l2i: _jvm->ipush(_ir_builder.CreateTrunc(_jvm->lpop(), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
+      case Bytecodes::_lcmp: lcmp(); break;
+    default: return false;
+  }
+  return true;
+}
+
 void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
   assert(block != nullptr, "compile a null block");
 
@@ -1262,71 +1400,15 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
           bci2block()[_bytecodes.cur_bci()] == _block &&
           !_block->is_set(JeandleBasicBlock::always_uncommon_trap)) {
     // Handle by opcode, see: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-7.html
+    if (interpret_pure_bytecode(code)) {
+      continue;
+    }
     switch (code) {
-      case Bytecodes::_nop: break;
-
-      // Constants:
-
-      case Bytecodes::_iconst_m1: _jvm->ipush(JeandleType::int_const(_ir_builder, -1)); break;
-      case Bytecodes::_iconst_0: _jvm->ipush(JeandleType::int_const(_ir_builder, 0)); break;
-      case Bytecodes::_iconst_1: _jvm->ipush(JeandleType::int_const(_ir_builder, 1)); break;
-      case Bytecodes::_iconst_2: _jvm->ipush(JeandleType::int_const(_ir_builder, 2)); break;
-      case Bytecodes::_iconst_3: _jvm->ipush(JeandleType::int_const(_ir_builder, 3)); break;
-      case Bytecodes::_iconst_4: _jvm->ipush(JeandleType::int_const(_ir_builder, 4)); break;
-      case Bytecodes::_iconst_5: _jvm->ipush(JeandleType::int_const(_ir_builder, 5)); break;
-
-      case Bytecodes::_lconst_0: _jvm->lpush(JeandleType::long_const(_ir_builder, 0)); break;
-      case Bytecodes::_lconst_1: _jvm->lpush(JeandleType::long_const(_ir_builder, 1)); break;
-
-      case Bytecodes::_fconst_0: _jvm->fpush(JeandleType::float_const(_ir_builder, 0)); break;
-      case Bytecodes::_fconst_1: _jvm->fpush(JeandleType::float_const(_ir_builder, 1)); break;
-      case Bytecodes::_fconst_2: _jvm->fpush(JeandleType::float_const(_ir_builder, 2)); break;
-
-      case Bytecodes::_dconst_0: _jvm->dpush(JeandleType::double_const(_ir_builder, 0)); break;
-      case Bytecodes::_dconst_1: _jvm->dpush(JeandleType::double_const(_ir_builder, 1)); break;
-
-      case Bytecodes::_aconst_null:
-        _jvm->apush(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(JeandleType::java2llvm(BasicType::T_OBJECT, *_context))));
-        break;
-
-      case Bytecodes::_bipush: _jvm->ipush(JeandleType::int_const(_ir_builder, (((signed char*)_bytecodes.cur_bcp())[1]))); break;
-      case Bytecodes::_sipush: _jvm->ipush(JeandleType::int_const(_ir_builder, (short)Bytes::get_Java_u2(_bytecodes.cur_bcp()+1))); break;
-
       case Bytecodes::_ldc:    // fall through
       case Bytecodes::_ldc_w:  // fall through
       case Bytecodes::_ldc2_w: load_constant(); break;
 
       // Loads:
-
-      case Bytecodes::_iload_0: _jvm->ipush(_jvm->iload(0)); break;
-      case Bytecodes::_iload_1: _jvm->ipush(_jvm->iload(1)); break;
-      case Bytecodes::_iload_2: _jvm->ipush(_jvm->iload(2)); break;
-      case Bytecodes::_iload_3: _jvm->ipush(_jvm->iload(3)); break;
-      case Bytecodes::_iload: _jvm->ipush(_jvm->iload(_bytecodes.get_index())); break;
-
-      case Bytecodes::_lload_0: _jvm->lpush(_jvm->lload(0)); break;
-      case Bytecodes::_lload_1: _jvm->lpush(_jvm->lload(1)); break;
-      case Bytecodes::_lload_2: _jvm->lpush(_jvm->lload(2)); break;
-      case Bytecodes::_lload_3: _jvm->lpush(_jvm->lload(3)); break;
-      case Bytecodes::_lload: _jvm->lpush(_jvm->lload(_bytecodes.get_index())); break;
-
-      case Bytecodes::_fload_0: _jvm->fpush(_jvm->fload(0)); break;
-      case Bytecodes::_fload_1: _jvm->fpush(_jvm->fload(1)); break;
-      case Bytecodes::_fload_2: _jvm->fpush(_jvm->fload(2)); break;
-      case Bytecodes::_fload_3: _jvm->fpush(_jvm->fload(3)); break;
-      case Bytecodes::_fload: _jvm->fpush(_jvm->fload(_bytecodes.get_index())); break;
-
-      case Bytecodes::_dload_0: _jvm->dpush(_jvm->dload(0)); break;
-      case Bytecodes::_dload_1: _jvm->dpush(_jvm->dload(1)); break;
-      case Bytecodes::_dload_2: _jvm->dpush(_jvm->dload(2)); break;
-      case Bytecodes::_dload_3: _jvm->dpush(_jvm->dload(3)); break;
-      case Bytecodes::_dload: _jvm->dpush(_jvm->dload(_bytecodes.get_index())); break;
-
-      case Bytecodes::_aload_0: _jvm->apush(_jvm->aload(0)); break;
-      case Bytecodes::_aload_1: _jvm->apush(_jvm->aload(1)); break;
-      case Bytecodes::_aload_2: _jvm->apush(_jvm->aload(2)); break;
-      case Bytecodes::_aload_3: _jvm->apush(_jvm->aload(3)); break;
-      case Bytecodes::_aload: _jvm->apush(_jvm->aload(_bytecodes.get_index())); break;
 
       case Bytecodes::_iaload: do_array_load(T_INT); break;
       case Bytecodes::_laload: do_array_load(T_LONG); break;
@@ -1339,36 +1421,6 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
 
       // Stores:
 
-      case Bytecodes::_istore_0: _jvm->istore(0, _jvm->ipop()); break;
-      case Bytecodes::_istore_1: _jvm->istore(1, _jvm->ipop()); break;
-      case Bytecodes::_istore_2: _jvm->istore(2, _jvm->ipop()); break;
-      case Bytecodes::_istore_3: _jvm->istore(3, _jvm->ipop()); break;
-      case Bytecodes::_istore: _jvm->istore(_bytecodes.get_index(), _jvm->ipop()); break;
-
-      case Bytecodes::_lstore_0: _jvm->lstore(0, _jvm->lpop()); break;
-      case Bytecodes::_lstore_1: _jvm->lstore(1, _jvm->lpop()); break;
-      case Bytecodes::_lstore_2: _jvm->lstore(2, _jvm->lpop()); break;
-      case Bytecodes::_lstore_3: _jvm->lstore(3, _jvm->lpop()); break;
-      case Bytecodes::_lstore: _jvm->lstore(_bytecodes.get_index(), _jvm->lpop()); break;
-
-      case Bytecodes::_fstore_0: _jvm->fstore(0, _jvm->fpop()); break;
-      case Bytecodes::_fstore_1: _jvm->fstore(1, _jvm->fpop()); break;
-      case Bytecodes::_fstore_2: _jvm->fstore(2, _jvm->fpop()); break;
-      case Bytecodes::_fstore_3: _jvm->fstore(3, _jvm->fpop()); break;
-      case Bytecodes::_fstore: _jvm->fstore(_bytecodes.get_index(), _jvm->fpop()); break;
-
-      case Bytecodes::_dstore_0: _jvm->dstore(0, _jvm->dpop()); break;
-      case Bytecodes::_dstore_1: _jvm->dstore(1, _jvm->dpop()); break;
-      case Bytecodes::_dstore_2: _jvm->dstore(2, _jvm->dpop()); break;
-      case Bytecodes::_dstore_3: _jvm->dstore(3, _jvm->dpop()); break;
-      case Bytecodes::_dstore: _jvm->dstore(_bytecodes.get_index(), _jvm->dpop()); break;
-
-      case Bytecodes::_astore_0: _jvm->astore(0, _jvm->apop()); break;
-      case Bytecodes::_astore_1: _jvm->astore(1, _jvm->apop()); break;
-      case Bytecodes::_astore_2: _jvm->astore(2, _jvm->apop()); break;
-      case Bytecodes::_astore_3: _jvm->astore(3, _jvm->apop()); break;
-      case Bytecodes::_astore: _jvm->astore(_bytecodes.get_index(), _jvm->apop()); break;
-
       case Bytecodes::_iastore: do_array_store(T_INT); break;
       case Bytecodes::_lastore: do_array_store(T_LONG); break;
       case Bytecodes::_fastore: do_array_store(T_FLOAT); break;
@@ -1380,44 +1432,12 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
 
       // Stack:
 
-      case Bytecodes::_pop:      // fall through
-      case Bytecodes::_pop2:     // fall through
-      case Bytecodes::_dup:      // fall through
-      case Bytecodes::_dup_x1:   // fall through
-      case Bytecodes::_dup_x2:   // fall through
-      case Bytecodes::_dup2:     // fall through
-      case Bytecodes::_dup2_x1:  // fall through
-      case Bytecodes::_dup2_x2:  // fall through
-      case Bytecodes::_swap: stack_op(code); break;
-
       // Math:
 
-      case Bytecodes::_iadd: // fall through
-      case Bytecodes::_isub: // fall through
-      case Bytecodes::_imul: // fall through
       case Bytecodes::_idiv: // fall through
-      case Bytecodes::_irem: // fall through
-      case Bytecodes::_iand: // fall through
-      case Bytecodes::_ior:  // fall through
-      case Bytecodes::_ixor: // fall through
-      case Bytecodes::_ineg: arith_op(BasicType::T_INT, code); break;
-      case Bytecodes::_ishl:  // fall through
-      case Bytecodes::_ishr:  // fall through
-      case Bytecodes::_iushr: shift_op(BasicType::T_INT, code); break;
-      case Bytecodes::_iinc: increment(); break;
-
-      case Bytecodes::_ladd: // fall through
-      case Bytecodes::_lsub: // fall through
-      case Bytecodes::_lmul: // fall through
+      case Bytecodes::_irem: arith_op(BasicType::T_INT, code); break;
       case Bytecodes::_ldiv: // fall through
-      case Bytecodes::_lrem: // fall through
-      case Bytecodes::_land: // fall through
-      case Bytecodes::_lor:  // fall through
-      case Bytecodes::_lxor: // fall through
-      case Bytecodes::_lneg: arith_op(BasicType::T_LONG, code); break;
-      case Bytecodes::_lshl:  // fall through
-      case Bytecodes::_lshr:  // fall through
-      case Bytecodes::_lushr: shift_op(BasicType::T_LONG, code); break;
+      case Bytecodes::_lrem: arith_op(BasicType::T_LONG, code); break;
 
       case Bytecodes::_fadd: // fall through
       case Bytecodes::_fsub: // fall through
@@ -1435,14 +1455,9 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
 
       // Conversions:
 
-      case Bytecodes::_i2l: _jvm->lpush(_ir_builder.CreateSExt(_jvm->ipop(), JeandleType::java2llvm(BasicType::T_LONG, *_context))); break;
       case Bytecodes::_i2f: _jvm->fpush(_ir_builder.CreateSIToFP(_jvm->ipop(), JeandleType::java2llvm(BasicType::T_FLOAT, *_context))); break;
       case Bytecodes::_i2d: _jvm->dpush(_ir_builder.CreateSIToFP(_jvm->ipop(), JeandleType::java2llvm(BasicType::T_DOUBLE, *_context))); break;
-      case Bytecodes::_i2b: _jvm->ipush(_ir_builder.CreateSExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt8Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
-      case Bytecodes::_i2c: _jvm->ipush(_ir_builder.CreateZExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt16Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
-      case Bytecodes::_i2s: _jvm->ipush(_ir_builder.CreateSExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt16Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
 
-      case Bytecodes::_l2i: _jvm->ipush(_ir_builder.CreateTrunc(_jvm->lpop(), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
       case Bytecodes::_l2f: _jvm->fpush(_ir_builder.CreateSIToFP(_jvm->lpop(), JeandleType::java2llvm(BasicType::T_FLOAT, *_context))); break;
       case Bytecodes::_l2d: _jvm->dpush(_ir_builder.CreateSIToFP(_jvm->lpop(), JeandleType::java2llvm(BasicType::T_DOUBLE, *_context))); break;
 
@@ -1470,7 +1485,6 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
       case Bytecodes::_if_icmpge: if_icmp(llvm::CmpInst::ICMP_SGE); break;
       case Bytecodes::_if_icmple: if_icmp(llvm::CmpInst::ICMP_SLE); break;
 
-      case Bytecodes::_lcmp: lcmp(); break;
 
       case Bytecodes::_fcmpl: fcmp(T_FLOAT, false); break;
       case Bytecodes::_fcmpg: fcmp(T_FLOAT, true); break;
@@ -1580,7 +1594,11 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
       continue;
     }
     // Don't update handlers' VM state here. They are updated by exception throwers.
-    if (!suc->is_exception_handler() && !suc->merge_VM_state_from(block->VM_state(), block->tail_llvm_block(), _method, is_osr())) {
+    llvm::BasicBlock* incoming = block->tail_llvm_block();
+    if (!suc->is_exception_handler()) {
+      incoming = create_loop_check_entry(suc, block, incoming, block->VM_state());
+    }
+    if (!suc->is_exception_handler() && !suc->merge_VM_state_from(block->VM_state(), incoming, _method, is_osr())) {
       JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(false, "failed to merge VM state into successor block");
     }
 
@@ -1606,7 +1624,10 @@ void JeandleAbstractInterpreter::uncommon_trap(Deoptimization::DeoptReason reaso
     // A widened condition may fail even when this bytecode's check succeeds.
     // Record that failed speculation separately, using this original state.
     llvm::Value* predicate_request = _ir_builder.getInt32(Deoptimization::make_trap_request(
-        Deoptimization::Reason_predicate, Deoptimization::Action_reinterpret));
+        (trap_count(Deoptimization::Reason_predicate) == 0 &&
+         _method->method_data()->trap_count(Deoptimization::Reason_predicate) == 0)
+            ? Deoptimization::Reason_predicate : Deoptimization::Reason_profile_predicate,
+        Deoptimization::Action_reinterpret));
     request = _ir_builder.CreateSelect(original_check, predicate_request, request, "check.trap_request");
   }
 
@@ -2158,6 +2179,36 @@ void JeandleAbstractInterpreter::invoke() {
     method_signature = target->signature();
   } else {
     assert(method_signature == target->signature(), "method signature unmatched");
+  }
+
+  // Keep the full invocation stack until all speculative argument guards have
+  // their pre-call state. Reexecution resumes here without replaying effects
+  // that preceded this invocation, including argument evaluation.
+  if (JeandleSpeculativeNullChecks && !Bytecodes::has_optional_appendix(bc)) {
+    int depth = method_signature->size();
+    int profile_index = 0;
+    for (int i = 0; i < method_signature->count(); i++) {
+      ciType* type = method_signature->type_at(i);
+      depth -= type->size();
+      if (!is_reference_type(type->basic_type()) || profile_index >= TypeProfileArgsLimit) {
+        continue;
+      }
+      ProfilePtrKind kind = _profile.argument_null_kind_at(_bytecodes.cur_bci(), profile_index++);
+      llvm::Value* value = _jvm->raw_peek(depth).value();
+      if (kind == ProfileMaybeNull || llvm::isa<llvm::Constant>(value)) {
+        continue;
+      }
+      auto* pass = llvm::BasicBlock::Create(*_context, "argument_null_profile_pass", _llvm_func);
+      auto* fail = llvm::BasicBlock::Create(*_context, "argument_null_profile_fail", _llvm_func);
+      llvm::Value* expected = kind == ProfileNeverNull
+          ? _ir_builder.CreateIsNotNull(value) : _ir_builder.CreateIsNull(value);
+      _ir_builder.CreateCondBr(expected, pass, fail);
+      uncommon_trap(kind == ProfileNeverNull ? Deoptimization::Reason_speculate_null_check
+                                             : Deoptimization::Reason_speculate_null_assert,
+                    Deoptimization::Action_make_not_entrant, fail);
+      _ir_builder.SetInsertPoint(pass);
+      _block->set_tail_llvm_block(pass);
+    }
   }
 
   // Pop arguments from the JVM stack in reverse order, then the receiver.
@@ -3045,6 +3096,8 @@ llvm::Value* JeandleAbstractInterpreter::do_array_load_inner(BasicType basic_typ
   llvm::LoadInst* load_inst = _ir_builder.CreateLoad(load_type, element_address);
   load_inst->setAtomic(llvm::AtomicOrdering::Unordered);
   load_inst->setMetadata(llvm::LLVMContext::MD_noundef, llvm::MDNode::get(*_context, {}));
+  load_inst->setMetadata("jeandle.array.access", llvm::MDNode::get(*_context,
+      llvm::ConstantAsMetadata::get(_ir_builder.getInt32(_bytecodes.cur_bci()))));
   return load_inst;
 }
 
@@ -3123,6 +3176,8 @@ void JeandleAbstractInterpreter::do_array_store_inner(BasicType basic_type, llvm
   llvm::Value* element_address = compute_array_element_address(basic_type, store_type);
   llvm::StoreInst* store_inst = _ir_builder.CreateStore(value, element_address);
   store_inst->setAtomic(llvm::AtomicOrdering::Unordered);
+  store_inst->setMetadata("jeandle.array.access", llvm::MDNode::get(*_context,
+      llvm::ConstantAsMetadata::get(_ir_builder.getInt32(_bytecodes.cur_bci()))));
 }
 
 void JeandleAbstractInterpreter::do_array_store(BasicType basic_type) {
@@ -3549,9 +3604,17 @@ llvm::Value* JeandleAbstractInterpreter::create_check_branch(
   // One failure disables further widening for that method. Without feedback
   // or an interpreter to resume, retain the ordinary throwing check.
   bool hot = builtin_throw_is_hot(reason);
-  bool widen = ProfileTraps && UseInterpreter && !hot &&
-               trap_count(Deoptimization::Reason_predicate) == 0 &&
-               _method->method_data()->trap_count(Deoptimization::Reason_predicate) == 0;
+  Bytecodes::Code code = _bytecodes.cur_bc();
+  bool array_access = (code >= Bytecodes::_iaload && code <= Bytecodes::_saload) ||
+                      (code >= Bytecodes::_iastore && code <= Bytecodes::_sastore);
+  // A widenable null branch can absorb the following bounds failure. Preserve
+  // hot bounds handling by withholding that permission at the same access.
+  bool hot_range = reason == Deoptimization::Reason_null_check && array_access &&
+                   builtin_throw_is_hot(Deoptimization::Reason_range_check);
+  bool legacy = trap_count(Deoptimization::Reason_predicate) == 0 &&
+                _method->method_data()->trap_count(Deoptimization::Reason_predicate) == 0;
+  bool widen = ProfileTraps && UseInterpreter && !hot && !hot_range &&
+               (legacy || has_loop_check_permission(_bytecodes.cur_bci()));
   llvm::Value* condition = ok;
   if (widen) {
     llvm::Function* wc = llvm::Intrinsic::getOrInsertDeclaration(
