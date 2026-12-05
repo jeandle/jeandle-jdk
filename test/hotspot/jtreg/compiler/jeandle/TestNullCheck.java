@@ -19,12 +19,21 @@
  */
 
 /*
- * @test TestNullCheck.java
+ * @test id=default
  * @summary Support null check, which can be optimized into implicit checking.
  *  issue: https://github.com/jeandle/jeandle-jdk/issues/14
  * @library /test/lib /
  * @build compiler.jeandle.fileCheck.FileCheck
- * @run driver TestNullCheck
+ * @run driver TestNullCheck default
+ */
+
+/*
+ * @test id=no-profile
+ * @summary Null checks remain explicit when trap profiling is disabled
+ * @requires vm.debug
+ * @library /test/lib /
+ * @build compiler.jeandle.fileCheck.FileCheck
+ * @run driver TestNullCheck no-profile
  */
 
 import compiler.jeandle.fileCheck.FileCheck;
@@ -54,8 +63,8 @@ public class TestNullCheck {
     public static void main(String[] args) throws Exception {
         Class.forName("MyClass");
 
-        if (args.length == 0) {
-            runVM();
+        if (args.length == 0 || args[0].equals("default") || args[0].equals("no-profile")) {
+            runVM(args.length != 0 && args[0].equals("no-profile"));
         } else if (args[0].equals("testBase")) {
             MyClass myClass = new MyClass();
             Asserts.assertEquals(testInvoke(myClass), 1);
@@ -78,38 +87,42 @@ public class TestNullCheck {
         }
     }
 
-    private static void runVM() throws Exception {
-        OutputAnalyzer output = runTestProcess("testBase");
+    private static void runVM(boolean noProfile) throws Exception {
+        OutputAnalyzer output = runTestProcess("testBase", noProfile);
         output.shouldHaveExitValue(0);
 
-        output = runTestProcess("testInvoke");
+        output = runTestProcess("testInvoke", noProfile);
         output.shouldHaveExitValue(1);
         output.shouldContain(NPE_STRING);
         // The stack of NPE is output after the uncommon trap works.
         output.shouldContain("at TestNullCheck.testInvoke");
         output.shouldContain("at TestNullCheck.main");
 
-        output = runTestProcess("testAccess");
+        output = runTestProcess("testAccess", noProfile);
         output.shouldHaveExitValue(1);
         output.shouldContain(NPE_STRING);
         // Same as above.
         output.shouldContain("at TestNullCheck.testAccess");
         output.shouldContain("at TestNullCheck.main");
 
-        output = runTestProcess("testMulti");
+        output = runTestProcess("testMulti", noProfile);
         output.shouldHaveExitValue(1);
         output.shouldContain(NPE_STRING);
         // Same as above.
         output.shouldContain("at TestNullCheck.testMulti");
         output.shouldContain("at TestNullCheck.main");
 
-        output = runTestProcess("testThrowNull");
+        output = runTestProcess("testThrowNull", noProfile);
         output.shouldHaveExitValue(0);
     }
 
-    private static OutputAnalyzer runTestProcess(String testType) throws Exception {
+    private static OutputAnalyzer runTestProcess(String testType, boolean noProfile) throws Exception {
         List<String> loadCmd = new ArrayList();
         loadCmd.addAll(Arrays.asList(procArgs));
+        if (noProfile) {
+            loadCmd.add(0, "-XX:-ProfileTraps");
+            loadCmd.add(0, "-Dtest.nullCheck.noProfile=true");
+        }
         loadCmd.add(testType);
         String testClassPath = System.getProperty("test.classes", ".");
         String classPathProp = "-Dtest.classes=" + testClassPath;
@@ -123,7 +136,16 @@ public class TestNullCheck {
         String currentDir = System.getProperty("user.dir");
 
         FileCheck fileCheck = new FileCheck(currentDir, method, false);
-        fileCheck.checkPattern("br i1 %[0-9]+, label %bci_[0-9]+_null_check_fail, label %bci_[0-9]+_null_check_pass, !make.implicit");
+        fileCheck.checkPattern("br i1 %[^,]+, label %bci_[0-9]+_null_check_pass, label %bci_[0-9]+_null_check_fail");
+        if (!Boolean.getBoolean("test.nullCheck.noProfile")) {
+            return;
+        }
+        // With trap profiling disabled, null failures must remain explicit.
+        fileCheck.checkNot("!make.implicit");
+        fileCheck.checkNot("jeandle-implicit-null-check");
+        FileCheck optimized = new FileCheck(currentDir, method, true);
+        optimized.checkNot("!make.implicit");
+        optimized.checkNot("jeandle-implicit-null-check");
     }
 
     private static int testInvoke(MyClass myClass) {

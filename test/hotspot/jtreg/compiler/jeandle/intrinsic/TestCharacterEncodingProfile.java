@@ -229,7 +229,7 @@ public class TestCharacterEncodingProfile {
                     if (encodingEnabled) assertEncodingShape(dumps, name, 0, count);
                 }
             }
-            var traps = Pattern.compile("<uncommon_trap [^>]*reason='unstable_if'[^>]*>.*?</uncommon_trap>",
+            var traps = Pattern.compile("<uncommon_trap [^>]*reason='(?:unstable_if|predicate)'[^>]*>.*?</uncommon_trap>",
                     Pattern.DOTALL).matcher(xml);
             var frames = Pattern.compile("<jvms [^>]*method='([^']*)'");
             var trapsPerRoot = new HashMap<String, Integer>();
@@ -250,8 +250,8 @@ public class TestCharacterEncodingProfile {
                     if (rootName == null) {
                         throw new AssertionError("Unexpected encoder trap root: " + root + "; " + dumps);
                     }
-                    // Each compiled wrapper can encounter one formerly unseen
-                    // branch before its independently compiled body deoptimizes.
+                    // Each compiled wrapper can recover through its branch or a
+                    // loop predicate when the formerly unseen encoder path runs.
                     if (trapsPerRoot.merge(rootName, 1, Integer::sum) > 1) {
                         throw new AssertionError("Repeated encoder profile trap for " + rootName
                                 + ": " + traps.group() + "; " + dumps);
@@ -357,6 +357,18 @@ public class TestCharacterEncodingProfile {
             TestCharacterEncodingProfile.class.getMethod("encodeSingleChars", char[].class, byte[].class),
             TestCharacterEncodingProfile.class.getMethod("encodeSingleASCII", char[].class, byte[].class)
         };
+        // Record nullable destinations before requiring compiled rejection paths.
+        chars[1] = 0x100;
+        bytes[2] = (byte) (0x100 >>> (LITTLE ? 0 : 8));
+        bytes[3] = (byte) (0x100 >>> (LITTLE ? 8 : 0));
+        for (int kind = 0; kind < 3; kind++) {
+            if (invokeSingleton(kind, bytes, chars, null) != 0) {
+                throw new AssertionError("Singleton nullable profile seeding");
+            }
+        }
+        chars[1] = 'A';
+        bytes[2] = (byte) ('A' >>> (LITTLE ? 0 : 8));
+        bytes[3] = (byte) ('A' >>> (LITTLE ? 8 : 0));
         for (Method method : methods) {
             compile(method.getName(), method.getParameterTypes());
         }

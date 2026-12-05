@@ -84,6 +84,12 @@
   product(bool, JeandlePrintInlineTree, false,                              \
           "Print Jeandle inline tree before installing compiled code")      \
                                                                             \
+  product(bool, JeandleLoopCheckAnchors, true,                               \
+          "Use bytecode-local recovery checkpoints for loop checks")        \
+                                                                            \
+  product(bool, JeandleSpeculativeNullChecks, true,                          \
+          "Guard observed call argument null profiles before invocation")   \
+                                                                            \
   product(bool, JeandleDoPEA, true,                                         \
           "Run Partial Escape Analysis (PEA) in the Jeandle optimization "  \
           "pipeline")                                                       \

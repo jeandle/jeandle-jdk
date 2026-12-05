@@ -1,0 +1,236 @@
+/*
+ * Copyright (c) 2026, the Jeandle-JDK Authors. All Rights Reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+
+/*
+ * @test
+ * @summary Native-width square, mask, remainder and correlated index proofs preserve Java behavior
+ * @library /test/lib /
+ * @build compiler.jeandle.checks.CheckLoopShape compiler.jeandle.fileCheck.FileCheck
+ *        jdk.test.whitebox.WhiteBox
+ * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
+ * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
+ *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+JeandleDumpIR
+ *      -XX:CompileThreshold=100000000 -XX:-OmitStackTraceInFastThrow
+ *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestResidualCheckProofs::test*
+ *      compiler.jeandle.checks.TestResidualCheckProofs
+ */
+package compiler.jeandle.checks;
+
+import java.lang.reflect.Method;
+import compiler.jeandle.fileCheck.FileCheck;
+import jdk.test.lib.Asserts;
+import jdk.test.whitebox.WhiteBox;
+
+public class TestResidualCheckProofs {
+    private static final WhiteBox WB = WhiteBox.getWhiteBox();
+
+    public static int testSquares(int[] a, int n) {
+        if (n < 0 || n > 46340 || a == null || a.length < n * n) return 0;
+        int sum = 0;
+        for (int i = 0; i < n; i++) sum += a[i * i];
+        return sum;
+    }
+
+    public static int testLongSquares(int[] a, int n) {
+        if (n < 0 || n > 46340 || a == null || a.length < (long) n * n) return 0;
+        int sum = 0;
+        for (int i = 0; i < n; i++) sum += a[(int) ((long) i * i)];
+        return sum;
+    }
+
+    // Match the benchmark's implicit null check and mixed-width square exactly.
+    public static int testProfiledSquares(int[] a, int n) {
+        if (n < 0 || n > 46340 || (long) n * n > a.length) return 0;
+        int sum = 0;
+        for (int i = 0; i < n; i++) sum += a[i * i];
+        return sum;
+    }
+
+    public static int testShortProfiledSquares(int[] a, int n) {
+        if (n < 0 || n > 46340 || (long) n * n > a.length) return 0;
+        int sum = 0;
+        for (int i = 0; i < n; i++) sum += a[i * i];
+        return sum;
+    }
+
+    public static int testMask(int[] a, int i, int mask) {
+        if (mask < 0 || a.length <= mask) return 0;
+        return a[i & mask];
+    }
+
+    public static int testModulo(int[] a, int i, int divisor) {
+        if (i < 0 || divisor <= 0 || a.length < divisor) return 0;
+        return a[i % divisor];
+    }
+
+    public static int testUnsignedModulo(int[] a, int i, int divisor) {
+        if (divisor <= 0 || a.length < divisor) return 0;
+        return a[Integer.remainderUnsigned(i, divisor)];
+    }
+
+    public static int testRelated(int[] a, int i, int n) {
+        if (n < 0 || n > 10000 || i < 0 || i >= n || a.length < n + n) return 0;
+        return a[i + i];
+    }
+
+    public static int testUncheckedModulo(int[] a, int i, int divisor) {
+        return a[i % divisor];
+    }
+
+    public static int testCastAfterSquare(int[] a, int i) {
+        return a[(int) ((long) i * i)];
+    }
+
+    public static int testCastBeforeSquare(int[] a, long i) {
+        return a[(int) i * (int) i];
+    }
+
+    private static Method compiled(String name, Class<?>... types) throws Exception {
+        Method method = TestResidualCheckProofs.class.getDeclaredMethod(name, types);
+        Asserts.assertTrue(WB.enqueueMethodForCompilation(method, 4), "enqueue " + name);
+        Asserts.assertTrue(WB.isMethodCompiled(method), "installed ordinary Jeandle target " + name);
+        System.out.println("INSTALLED " + name);
+        return method;
+    }
+
+    private static void assertSquareBoundsEliminated(Method method) throws Exception {
+        String directory = System.getProperty("user.dir");
+        FileCheck input = new FileCheck(directory, method, false);
+        input.selectFunction("^define .*\\.root");
+        input.checkPattern("icmp ult i32");
+        input.checkPattern("i32 -26");
+        FileCheck result = new FileCheck(directory, method, true);
+        result.selectFunction("^define .*\\.root");
+        // The actual range-failure recovery request is RangeCheck (-26).
+        // Check the complete ordinary root, including unrolled and slow paths.
+        result.checkNotPattern("@__llvm_deoptimize.*i32 -26");
+        result.checkNotPattern("@llvm\\.experimental\\.deoptimize.*i32 -26");
+        // Recovery requests can flow through a select or PHI before the call.
+        result.checkNotPattern("i32 -26");
+        result.checkNotPattern("\\[ -26,");
+        CheckLoopShape.assertElementLoop(method);
+    }
+
+    private static void expect(Class<? extends Throwable> type, Runnable action) {
+        try {
+            action.run();
+        } catch (Throwable actual) {
+            if (type.isInstance(actual)) return;
+            throw new AssertionError("expected " + type.getName(), actual);
+        }
+        throw new AssertionError("missing " + type.getName());
+    }
+
+    public static void main(String[] args) throws Exception {
+        int[] a = new int[1024];
+        for (int i = 0; i < a.length; i++) a[i] = Integer.MAX_VALUE - i * 17;
+        boolean useCompiler = WB.getBooleanVMFlag("UseCompiler");
+        Asserts.assertTrue(useCompiler, "compiler enabled before training");
+        // Keep the real branch profiles interpreted even with mature method counters.
+        WB.setBooleanVMFlag("UseCompiler", false);
+        try {
+            Asserts.assertFalse(WB.getBooleanVMFlag("UseCompiler"), "compiler disabled for training");
+            WB.markMethodProfiled(TestResidualCheckProofs.class.getDeclaredMethod(
+                    "testProfiledSquares", int[].class, int.class));
+            WB.markMethodProfiled(TestResidualCheckProofs.class.getDeclaredMethod(
+                    "testShortProfiledSquares", int[].class, int.class));
+            for (int repeat = 0; repeat < 20000; repeat++) {
+                testProfiledSquares(a, 17);
+                testShortProfiledSquares(a, 2);
+            }
+            Asserts.assertFalse(WB.isMethodCompiled(TestResidualCheckProofs.class.getDeclaredMethod(
+                    "testProfiledSquares", int[].class, int.class)), "normal training is interpreted");
+            Asserts.assertFalse(WB.isMethodCompiled(TestResidualCheckProofs.class.getDeclaredMethod(
+                    "testShortProfiledSquares", int[].class, int.class)), "short training is interpreted");
+        } finally {
+            WB.setBooleanVMFlag("UseCompiler", useCompiler);
+            Asserts.assertEQ(WB.getBooleanVMFlag("UseCompiler"), Boolean.valueOf(useCompiler),
+                    "compiler restored after training");
+        }
+        Method profiled = compiled("testProfiledSquares", int[].class, int.class);
+        Method shortProfiled = compiled("testShortProfiledSquares", int[].class, int.class);
+        // Exercise the compiled residual loop beyond the short training profile.
+        for (int n : new int[] {2, 3, 17, 32}) {
+            int expected = 0;
+            for (int i = 0; i < n; i++) expected += a[i * i];
+            Asserts.assertEquals(testProfiledSquares(a, n), expected);
+            Asserts.assertEquals(testShortProfiledSquares(a, n), expected);
+        }
+        Asserts.assertTrue(WB.isMethodCompiled(profiled), "normal profile remains installed");
+        Asserts.assertTrue(WB.isMethodCompiled(shortProfiled), "short profile remains installed");
+        assertSquareBoundsEliminated(profiled);
+        assertSquareBoundsEliminated(shortProfiled);
+        Method squares = compiled("testSquares", int[].class, int.class);
+        Method longSquares = compiled("testLongSquares", int[].class, int.class);
+        compiled("testMask", int[].class, int.class, int.class);
+        compiled("testModulo", int[].class, int.class, int.class);
+        compiled("testUnsignedModulo", int[].class, int.class, int.class);
+        compiled("testRelated", int[].class, int.class, int.class);
+        compiled("testUncheckedModulo", int[].class, int.class, int.class);
+        compiled("testCastAfterSquare", int[].class, int.class);
+        compiled("testCastBeforeSquare", int[].class, long.class);
+        for (int repeat = 0; repeat < 100; repeat++) {
+            for (int n : new int[] {-1, 0, 1, 2, 17, 32, 33, 46340, 46341,
+                                     Integer.MIN_VALUE, Integer.MAX_VALUE}) {
+                long reference = 0;
+                if (n >= 0 && n <= 46340 && (long) n * n <= a.length) {
+                    for (int i = 0; i < n; i++) reference += a[(int) ((long) i * i)];
+                }
+                Asserts.assertEquals(testSquares(a, n), (int) reference, "square sum and int wrap");
+                Asserts.assertEquals(testLongSquares(a, n), (int) reference, "extended square sum");
+                Asserts.assertEquals(testProfiledSquares(a, n), (int) reference, "normal micro square sum");
+                Asserts.assertEquals(testShortProfiledSquares(a, n), (int) reference, "short micro square sum");
+                Asserts.assertEquals(testSquares(null, n), 0, "null seed gate");
+                Asserts.assertEquals(testLongSquares(null, n), 0, "long null seed gate");
+            }
+            for (int i : new int[] {Integer.MIN_VALUE, -17, -1, 0, 1, 127, Integer.MAX_VALUE}) {
+                Asserts.assertEquals(testMask(a, i, 127), a[i & 127]);
+                Asserts.assertEquals(testModulo(a, i, 127), i < 0 ? 0 : a[i % 127]);
+                Asserts.assertEquals(testUnsignedModulo(a, i, 127),
+                        a[(int) (Integer.toUnsignedLong(i) % 127L)]);
+                Asserts.assertEquals(testRelated(a, i, 32), i >= 0 && i < 32 ? a[2 * i] : 0);
+            }
+        }
+        Asserts.assertTrue(WB.isMethodCompiled(squares), "square execution remains installed");
+        Asserts.assertTrue(WB.isMethodCompiled(longSquares), "long square execution remains installed");
+        assertSquareBoundsEliminated(squares);
+        assertSquareBoundsEliminated(longSquares);
+        System.out.println("SEMANTICS checked installed square/mask/modulo/related targets");
+        Asserts.assertEquals(testUncheckedModulo(a, Integer.MIN_VALUE, -1), a[0]);
+        expect(ArithmeticException.class, () -> testUncheckedModulo(null, 1, 0));
+        expect(ArrayIndexOutOfBoundsException.class, () -> testUncheckedModulo(a, -1, 7));
+        expect(NullPointerException.class, () -> testUncheckedModulo(null, 1, 7));
+        // 65536 squared wraps to zero after narrowing; 46341 squared becomes negative.
+        Asserts.assertEquals(testCastAfterSquare(a, 65536), a[0]);
+        Asserts.assertEquals(testCastBeforeSquare(a, (1L << 32) + 65536), a[0]);
+        expect(ArrayIndexOutOfBoundsException.class, () -> testCastAfterSquare(a, 46341));
+        expect(ArrayIndexOutOfBoundsException.class, () -> testCastBeforeSquare(a, 46341));
+        Asserts.assertEquals(testModulo(a, 1, 0), 0);
+        Asserts.assertEquals(testUnsignedModulo(a, 1, -1), 0);
+        Asserts.assertEquals(testMask(a, 1, -1), 0);
+        Asserts.assertEquals(testSquares(new int[0], 0), 0);
+        Asserts.assertEquals(testProfiledSquares(new int[0], 0), 0);
+        Asserts.assertEquals(testShortProfiledSquares(new int[0], 0), 0);
+        Asserts.assertEquals(testProfiledSquares(null, -1), 0);
+        Asserts.assertEquals(testShortProfiledSquares(null, 46341), 0);
+        expect(NullPointerException.class, () -> testProfiledSquares(null, 0));
+        expect(NullPointerException.class, () -> testShortProfiledSquares(null, 2));
+        System.out.println("SEMANTICS checked division/null/bounds ordering and modular counterexamples");
+    }
+}

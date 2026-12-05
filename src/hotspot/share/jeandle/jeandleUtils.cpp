@@ -40,6 +40,18 @@
 #include "oops/objArrayKlass.hpp"
 #include "runtime/thread.hpp"
 
+void attach_allocation_result_attrs(llvm::CallBase* call) {
+  call->addRetAttr(llvm::Attribute::NonNull);
+  call->addRetAttr(llvm::Attribute::NoUndef);
+}
+
+void attach_non_null_load_metadata(llvm::LoadInst* load) {
+  assert(load->getType()->isPointerTy(), "must load a pointer");
+  llvm::MDNode* empty = llvm::MDNode::get(load->getContext(), {});
+  load->setMetadata(llvm::LLVMContext::MD_nonnull, empty);
+  load->setMetadata(llvm::LLVMContext::MD_noundef, empty);
+}
+
 // Check if a klass is an interface type that the bytecode verifier does not enforce.
 // This includes interface instance klasses and arrays whose base element is an
 // interface (e.g., MyInterface[], MyInterface[][]). These types should not get
@@ -161,9 +173,14 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
       std::to_string(reinterpret_cast<uintptr_t>(method))));
 
   if (!is_osr_entry) {
+    // Java arguments contain concrete values, including nullable references.
+    for (unsigned i = 0; i < func->arg_size(); i++) {
+      func->addParamAttr(i, llvm::Attribute::NoUndef);
+    }
     // Attach java-klass type attributes to parameters.
     int arg_idx = 0;
     if (!method->is_static()) {
+      func->addParamAttr(arg_idx, llvm::Attribute::NonNull);
       ciInstanceKlass* holder = method->holder();
       // Skip interface types: the verifier does not enforce interface types,
       // so a parameter declared as an interface could hold any Object at runtime.

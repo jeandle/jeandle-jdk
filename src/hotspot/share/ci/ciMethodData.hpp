@@ -522,6 +522,15 @@ public:
   // is not null look for a SpeculativeTrapData if any first.
   ciProfileData* bci_to_data(int bci, ciMethod* m = nullptr);
 
+  enum TrapRecordability {
+    TrapRecordUnavailable,
+    TrapRecordExisting,
+    TrapRecordFreeExtraSlot
+  };
+
+  // A snapshot of ordinary per-bytecode trap capacity; does not reserve a slot.
+  TrapRecordability trap_recordability_at(int bci);
+
   uint overflow_trap_count() const {
     return _orig.overflow_trap_count();
   }

@@ -1,0 +1,95 @@
+/*
+ * Copyright (c) 2026, the Jeandle-JDK Authors. All Rights Reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.
+ */
+package org.openjdk.bench.jeandle.shortosr;
+
+import java.util.concurrent.TimeUnit;
+import org.openjdk.jmh.annotations.*;
+import org.openjdk.jmh.infra.BenchmarkParams;
+import org.openjdk.jmh.infra.Blackhole;
+import org.openjdk.jmh.infra.IterationParams;
+
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
+@Warmup(iterations = 24, time = 250, timeUnit = TimeUnit.MILLISECONDS)
+@Measurement(iterations = 5, time = 500, timeUnit = TimeUnit.MILLISECONDS)
+@Fork(5)
+@Threads(1)
+@State(Scope.Thread)
+public class JeandleShortOSRChecks {
+    @Param({"1", "2", "3", "9", "4097"})
+    public int totalN;
+    public int[] a, c;
+    public long[] b, d;
+    public long calls, checksum, callLimit;
+    private ShortOSRSupport support;
+
+    @Setup(Level.Trial)
+    public void setupTrial(BenchmarkParams params) throws Exception {
+        support = new ShortOSRSupport(params.getBenchmark(), totalN);
+        support.install();
+        a = new int[8192]; c = new int[8192];
+        b = new long[8192]; d = new long[8192];
+    }
+
+    @Setup(Level.Iteration)
+    public void setupIteration(IterationParams params) throws Exception {
+        support.begin(this, params.getType().toString());
+    }
+
+    @TearDown(Level.Iteration)
+    public void teardownIteration() throws Exception {
+        support.end(this);
+    }
+
+    @TearDown(Level.Trial)
+    public void teardownTrial() throws Exception {
+        support.finish();
+    }
+
+    @Benchmark public void readInt(Blackhole bh) {
+        if (calls >= callLimit) throw new IllegalStateException("MDO counter safety call limit reached");
+        int value = ShortOSRKernels.testReadInt(a, totalN);
+        calls++; checksum += value; bh.consume(value);
+    }
+    @Benchmark public void readLong(Blackhole bh) {
+        if (calls >= callLimit) throw new IllegalStateException("MDO counter safety call limit reached");
+        long value = ShortOSRKernels.testReadLong(b, totalN);
+        calls++; checksum += value; bh.consume(value);
+    }
+    @Benchmark public void writeInt(Blackhole bh) {
+        if (calls >= callLimit) throw new IllegalStateException("MDO counter safety call limit reached");
+        ShortOSRKernels.testWriteInt(a, totalN);
+        calls++; bh.consume(a);
+    }
+    @Benchmark public void writeLong(Blackhole bh) {
+        if (calls >= callLimit) throw new IllegalStateException("MDO counter safety call limit reached");
+        ShortOSRKernels.testWriteLong(b, totalN);
+        calls++; bh.consume(b);
+    }
+    @Benchmark public void twoReadInt(Blackhole bh) {
+        if (calls >= callLimit) throw new IllegalStateException("MDO counter safety call limit reached");
+        int value = ShortOSRKernels.testTwoReadInt(a, c, totalN);
+        calls++; checksum += value; bh.consume(value);
+    }
+    @Benchmark public void twoReadLong(Blackhole bh) {
+        if (calls >= callLimit) throw new IllegalStateException("MDO counter safety call limit reached");
+        long value = ShortOSRKernels.testTwoReadLong(b, d, totalN);
+        calls++; checksum += value; bh.consume(value);
+    }
+    @Benchmark public void twoWriteInt(Blackhole bh) {
+        if (calls >= callLimit) throw new IllegalStateException("MDO counter safety call limit reached");
+        ShortOSRKernels.testTwoWriteInt(a, c, totalN);
+        calls++; bh.consume(c);
+    }
+    @Benchmark public void twoWriteLong(Blackhole bh) {
+        if (calls >= callLimit) throw new IllegalStateException("MDO counter safety call limit reached");
+        ShortOSRKernels.testTwoWriteLong(b, d, totalN);
+        calls++; bh.consume(d);
+    }
+}

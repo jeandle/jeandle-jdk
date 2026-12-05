@@ -357,6 +357,22 @@ class JeandleAbstractInterpreter : public StackObj {
   // Cumulative traps
   uint* _trap_hist;
 
+  struct LoopCheckEntry {
+    JeandleBasicBlock* header;
+    JeandleBasicBlock* predecessor;
+    llvm::SmallVector<JeandleBasicBlock*, 8> blocks;
+    int resume_bci;
+    uint64_t count;
+    bool open;
+  };
+  llvm::SmallVector<LoopCheckEntry, 8> _loop_check_entries;
+
+  void prepare_loop_check_entries();
+  llvm::BasicBlock* create_loop_check_entry(JeandleBasicBlock* header, JeandleBasicBlock* predecessor,
+                                          llvm::BasicBlock* incoming, JeandleVMState* state);
+  bool has_loop_check_permission(int bci);
+  bool interpret_pure_bytecode(Bytecodes::Code code);
+
   // Reuse BasicLock stack slots within the current LLVM function: each monitor
   // nesting level maps to a fixed slot. Inline currently cannot reuse BasicLock
   // slots across caller/callee functions because the slot is a function-local
@@ -457,6 +473,7 @@ class JeandleAbstractInterpreter : public StackObj {
 
   llvm::SmallVector<JeandleBasicBlock*>& bci2block() { return _block_builder->bci2block(); }
 
+  llvm::Value* load_oop_constant(ciObject* object);
   TypedValue constant_to_value(ciConstant con);
 
   // Implementation of _get* and _put* bytecodes.
@@ -472,7 +489,7 @@ class JeandleAbstractInterpreter : public StackObj {
   llvm::Value* compute_instance_field_address(llvm::Value* obj, int offset);
   llvm::Value* compute_static_field_address(ciInstanceKlass* holder, int offset);
   llvm::Value* load_from_address(llvm::Value* addr, BasicType type,
-                                 llvm::AtomicOrdering ordering);
+                                 llvm::AtomicOrdering ordering, bool is_java_value = false);
   void store_to_address(llvm::Value* addr, llvm::Value* value, BasicType type,
                         llvm::AtomicOrdering ordering);
 
@@ -503,7 +520,11 @@ class JeandleAbstractInterpreter : public StackObj {
   void throw_exception(llvm::Value* exception_oop, llvm::LandingPadInst* landingpad = nullptr);
   void uncommon_trap_if_should_post_on_exceptions(Deoptimization::DeoptReason reason);
   bool has_exception_handler();
-  void builtin_throw(Deoptimization::DeoptReason reason, llvm::BasicBlock *insert_block);
+  bool builtin_throw_is_hot(Deoptimization::DeoptReason reason);
+  llvm::Value* create_check_branch(llvm::Value* ok, llvm::BasicBlock* pass,
+                                   llvm::BasicBlock* fail, Deoptimization::DeoptReason reason);
+  void builtin_throw(Deoptimization::DeoptReason reason, llvm::BasicBlock* insert_block,
+                     llvm::Value* original_check = nullptr);
 
   void newarray(int element_type);
   void anewarray(int klass_index);
@@ -561,7 +582,8 @@ class JeandleAbstractInterpreter : public StackObj {
 
   void boundary_check(llvm::Value* array_oop, llvm::Value* index);
 
-  void uncommon_trap(Deoptimization::DeoptReason, Deoptimization::DeoptAction, llvm::BasicBlock* insert_block = nullptr);
+  void uncommon_trap(Deoptimization::DeoptReason, Deoptimization::DeoptAction,
+                     llvm::BasicBlock* insert_block = nullptr, llvm::Value* original_check = nullptr);
 
   void return_current(llvm::Value* value);
 

@@ -73,6 +73,12 @@ class JeandleProfile : public StackObj {
   // transforms (unstable-if prune, guarded devirt) must gate on this.
   bool is_mature() const;
 
+  // Observed method entries, or zero when no trustworthy count is available.
+  uint64_t entry_count() const;
+
+  // A revocable null kind for an observed reference argument at a call BCI.
+  ProfilePtrKind argument_null_kind_at(int bci, int index) const;
+
   // Single JDK-side entry point for receiver profile maturity, morphism,
   // target resolution, and speculative trap gating.
   DevirtualizationInfo devirtualization_at(ciMethod* callee,
