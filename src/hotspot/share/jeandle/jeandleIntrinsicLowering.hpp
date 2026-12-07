@@ -122,6 +122,20 @@ struct UnsafeAccessDesc {
   bool unaligned;
 };
 
+enum class UnsafeAtomicKind {
+  CompareAndSet,
+  CompareAndExchange,
+  GetAndAdd,
+  GetAndSet
+};
+
+struct UnsafeAtomicDesc {
+  BasicType type;
+  UnsafeAtomicKind operation;
+  UnsafeAccessKind ordering;
+  bool weak;
+};
+
 // =============================================================================
 // JeandleRuntimeCalleeFn — function pointer type for runtime stub resolvers.
 // Each resolver materializes the stub/SharedRuntime FunctionCallee in the
@@ -164,6 +178,8 @@ class JeandleIntrinsicLowering : public StackObj {
   // that are not currently classified.
   static bool classify_unsafe_memory_access(vmIntrinsics::ID id,
                                             UnsafeAccessDesc& desc);
+  static bool classify_unsafe_atomic(vmIntrinsics::ID id,
+                                     UnsafeAtomicDesc& desc);
 
  private:
   JeandleAbstractInterpreter* _interp;
@@ -188,12 +204,27 @@ class JeandleIntrinsicLowering : public StackObj {
   // Lower one Unsafe memory access after classification. Returns false when
   // the call must use the ordinary Java fallback.
   bool lower_unsafe_memory_access(vmIntrinsics::ID id);
+  bool lower_unsafe_atomic(vmIntrinsics::ID id);
+  llvm::Value* emit_unsafe_atomic(llvm::Value* address,
+                                  llvm::Value* offset,
+                                  llvm::Value* expected,
+                                  llvm::Value* value,
+                                  const UnsafeAtomicDesc& desc);
+
+  llvm::Value* emit_unsafe_direct_atomic(llvm::Value* address,
+                                         llvm::Value* expected,
+                                         llvm::Value* value,
+                                         const UnsafeAtomicDesc& desc,
+                                         uint64_t alignment);
+  llvm::Value* emit_unsafe_odd_short_atomic(llvm::Value* address,
+                                           llvm::Value* expected,
+                                           llvm::Value* value,
+                                           const UnsafeAtomicDesc& desc);
 
   // Compute the address for an Unsafe base/offset pair. Object bases produce
   // a Java-heap GEP; a null primitive base produces a native pointer.
   llvm::Value* compute_unsafe_address(llvm::Value* base,
-                                      llvm::Value* offset,
-                                      const UnsafeAccessDesc& desc);
+                                      llvm::Value* offset);
 
   // Emit a runtime guard for an Unsafe condition that cannot be proven at
   // compile time. The failing edge deoptimizes with Reason_intrinsic; the
