@@ -1009,7 +1009,7 @@ array_return:
 ; raw derived addresses across safepoints.
 declare hotspotcc void @jeandle.card_table_barrier(ptr addrspace(1) %addr)
 
-define private hotspotcc void @jeandle.g1_satb_enqueue(ptr addrspace(1) %pre_val) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.g1_satb_enqueue(ptr addrspace(1) %pre_val) "lower-phase"="1" "jeandle-java-heap-write"="none" #0 {
 entry:
   %index_offset = load i32, ptr @G1ThreadLocalData.satb_mark_queue_index_offset
   %buffer_offset = load i32, ptr @G1ThreadLocalData.satb_mark_queue_buffer_offset
@@ -1040,7 +1040,7 @@ done:
 }
 
 ; Implementation of Java g1 pre barrier.
-define private hotspotcc void @jeandle.g1_pre_barrier(ptr addrspace(1) %addr) noinline "lower-phase"="9" #0 {
+define private hotspotcc void @jeandle.g1_pre_barrier(ptr addrspace(1) %addr) noinline "lower-phase"="9" "jeandle-java-heap-write"="none" #0 {
 entry:
   %marking_offset = load i32, ptr @G1ThreadLocalData.satb_mark_queue_active_offset
   %marking_adr = inttoptr i32 %marking_offset to ptr addrspace(2)
@@ -1076,7 +1076,7 @@ enqueue:
 }
 
 ; Implementation of Java g1 pre barrier loaded.
-define private hotspotcc void @jeandle.g1_pre_barrier_loaded(ptr addrspace(1) %pre_val) noinline "lower-phase"="9" #0 {
+define private hotspotcc void @jeandle.g1_pre_barrier_loaded(ptr addrspace(1) %pre_val) noinline "lower-phase"="9" "jeandle-java-heap-write"="none" #0 {
 entry:
   %marking_offset = load i32, ptr @G1ThreadLocalData.satb_mark_queue_active_offset
   %marking_adr = inttoptr i32 %marking_offset to ptr addrspace(2)
@@ -1097,7 +1097,7 @@ enqueue:
 }
 
 ; Implementation of Java g1 post barrier.
-define private hotspotcc void @jeandle.g1_post_barrier(ptr addrspace(1) %addr, ptr addrspace(1) captures(none) %oop) noinline "lower-phase"="9" #0 {
+define private hotspotcc void @jeandle.g1_post_barrier(ptr addrspace(1) %addr, ptr addrspace(1) captures(none) %oop) noinline "lower-phase"="9" "jeandle-java-heap-write"="none" #0 {
 entry:
   %index_offset = load i32, ptr @G1ThreadLocalData.dirty_card_queue_index_offset
   %buffer_offset = load i32, ptr @G1ThreadLocalData.dirty_card_queue_buffer_offset
@@ -1163,6 +1163,9 @@ store_in_buffer:
 
 ; Declaration of Java pre barrier.
 declare hotspotcc void @jeandle.pre_barrier(ptr addrspace(1) %addr)
+
+; SATB barrier for an old value supplied by an atomic reference update.
+declare hotspotcc void @jeandle.pre_barrier_loaded(ptr addrspace(1) %oop)
 
 ; Declaration of Java post barrier.
 declare hotspotcc void @jeandle.post_barrier(ptr addrspace(1) %addr, ptr addrspace(1) nocapture %oop)

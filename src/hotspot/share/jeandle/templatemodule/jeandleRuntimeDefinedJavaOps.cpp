@@ -21,8 +21,10 @@
 #include "jeandle/__llvmHeadersBegin__.hpp"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/MDBuilder.h"
 #if defined(RISCV64)
 #include "llvm/IR/IntrinsicsRISCV.h"
 #endif
@@ -609,7 +611,8 @@ DEF_JAVA_OP(safepoint_poll, 1, llvm::Type::getVoidTy(context))
   llvm::Value* poll_word = ir_builder.CreateLoad(intptr_type, poll_word_ptr, true /* is_volatile */);
   llvm::Value* masked = ir_builder.CreateAnd(poll_word, llvm::ConstantInt::get(intptr_type, SafepointMechanism::poll_bit()));
   llvm::Value* need_safepoint = ir_builder.CreateICmpNE(masked, llvm::ConstantInt::get(intptr_type, 0));
-  ir_builder.CreateCondBr(need_safepoint, do_safepoint_block, return_block);
+  llvm::MDNode* weights = llvm::MDBuilder(context).createBranchWeights(1, 9999, /* IsExpected */ true);
+  ir_builder.CreateCondBr(need_safepoint, do_safepoint_block, return_block, weights);
 
   // ***** Do Safepoint Block *****
   ir_builder.SetInsertPoint(do_safepoint_block);
@@ -638,6 +641,7 @@ JAVA_OP_END
 // not track. Keeping them opaque until phase 9 prevents O3 from reusing those
 // raw derived addresses across safepoints.
 DEF_JAVA_OP(card_table_barrier, 9, llvm::Type::getVoidTy(context), llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
+  func->addFnAttr(llvm::jeandle::Attribute::JavaHeapWrite, "none");
   llvm::Value* obj_addr = func->getArg(0);
   llvm::Type* intptr_type = ir_builder.getIntPtrTy(template_module.getDataLayout());
   llvm::Value* obj_ptr = ir_builder.CreatePtrToInt(obj_addr, intptr_type);
@@ -680,6 +684,7 @@ DEF_JAVA_OP(card_table_barrier, 9, llvm::Type::getVoidTy(context), llvm::Pointer
 JAVA_OP_END
 
 DEF_JAVA_OP(pre_barrier, 9, llvm::Type::getVoidTy(context), llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
+  func->addFnAttr(llvm::jeandle::Attribute::JavaHeapWrite, "none");
   // Only serial/G1 GC is supported on jeandle for now
   if (UseG1GC) {
     // TODO: implement ReduceInitialCardMarks
@@ -693,9 +698,24 @@ DEF_JAVA_OP(pre_barrier, 9, llvm::Type::getVoidTy(context), llvm::PointerType::g
   ir_builder.CreateRetVoid();
 JAVA_OP_END
 
+DEF_JAVA_OP(pre_barrier_loaded, 9, llvm::Type::getVoidTy(context),
+            llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
+  func->addFnAttr(llvm::jeandle::Attribute::JavaHeapWrite, "none");
+  if (UseG1GC) {
+    llvm::Function* barrier = template_module.getFunction("jeandle.g1_pre_barrier_loaded");
+    assert(barrier != nullptr, "g1_pre_barrier_loaded function not found");
+    llvm::CallInst* call = ir_builder.CreateCall(barrier, {func->getArg(0)});
+    call->setCallingConv(llvm::CallingConv::Hotspot_JIT);
+  } else {
+    assert(UseSerialGC, "only Serial and G1 GC are supported");
+  }
+  ir_builder.CreateRetVoid();
+JAVA_OP_END
+
 DEF_JAVA_OP(post_barrier, 9, llvm::Type::getVoidTy(context),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
+  func->addFnAttr(llvm::jeandle::Attribute::JavaHeapWrite, "none");
   // Only serial/G1 GC is supported on jeandle for now
   if (UseG1GC) {
     // TODO: implement ReduceInitialCardMarks
@@ -1216,6 +1236,7 @@ bool RuntimeDefinedJavaOps::define_all(llvm::Module& template_module) {
   define_safepoint_poll(template_module);
   define_card_table_barrier(template_module);
   define_pre_barrier(template_module);
+  define_pre_barrier_loaded(template_module);
   define_post_barrier(template_module);
   define_get_class(template_module);
   define_current_thread_obj(template_module);
