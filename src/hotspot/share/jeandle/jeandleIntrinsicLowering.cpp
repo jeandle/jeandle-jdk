@@ -1217,7 +1217,7 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     // agreement for compile-time constant folding: llvm.* lowers to the host
     // libm, whose results can differ from the fdlibm port by 1-2 ulp, and
     // llvm.pow additionally returns 1.0 instead of the specified NaN for
-    // pow(1.0, non-finite) and pow(-1.0, +-inf) (pinned in TestPowDouble).
+    // pow(1.0, non-finite) and pow(-1.0, +-inf).
     case vmIntrinsics::_dsin:
       return lower_dual_path_libm(llvm::Intrinsic::sin,
                                   "StubRoutines_dsin",
