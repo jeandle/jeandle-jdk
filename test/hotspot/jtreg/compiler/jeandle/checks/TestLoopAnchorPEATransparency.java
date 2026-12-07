@@ -153,7 +153,7 @@ public class TestLoopAnchorPEATransparency {
 
     static String peaSnapshot(String window, String method, boolean first) {
         Pattern dump = Pattern.compile("(?m)^;; PEA-DUMP (before|after) iter=(\\d+) function ([^\\n]+)\\n"
-                                       + "(define [\\s\\S]*?^}\\n)");
+                                       + "(?:; Function Attrs:[^\\n]*\\n)?(define [\\s\\S]*?^}\\n)");
         Matcher matcher = dump.matcher(window);
         String selected = null;
         int beforeCount = 0;

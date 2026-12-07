@@ -39,6 +39,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
 
 public class TestNestedClampAndForward {
@@ -92,22 +97,33 @@ public class TestNestedClampAndForward {
                 + "TestNestedClampAndForward_testForward");
         Asserts.assertTrue(start >= 0, "compiled forward root");
         String root = text.substring(start, text.indexOf("\n}", start));
-        String block = "";
-        boolean reload = false;
-        int checks = 0;
-        for (String line : root.split("\n")) {
-            if (line.matches("^[a-zA-Z0-9_.$-]+:.*")) {
-                block = line.substring(0, line.indexOf(':'));
-                reload = false;
+        String value = "(%[a-zA-Z0-9_.$-]+)";
+        Pattern reload = Pattern.compile(value + " = load atomic ptr addrspace\\(");
+        Pattern cmp = Pattern.compile(value + " = icmp (?:eq|ne) ptr addrspace\\([13]\\) "
+                + value + ", null");
+        Pattern nullBranch = Pattern.compile("br i1 " + value + ", .*null_check_fail");
+        int entryChecks = 0;
+        int loopChecks = 0;
+        for (String block : root.split("(?m)^(?=[a-zA-Z0-9_.$-]+:)")) {
+            Set<String> uncheckedLoads = new HashSet<>();
+            reload.matcher(block).results().forEach(match -> uncheckedLoads.add(match.group(1)));
+            Map<String, String> comparedLoads = new HashMap<>();
+            cmp.matcher(block).results().forEach(match -> comparedLoads.put(match.group(1), match.group(2)));
+            var branches = nullBranch.matcher(block);
+            while (branches.find()) {
+                Asserts.assertTrue(uncheckedLoads.remove(comparedLoads.get(branches.group(1))),
+                        "null check must use a fresh receiver load: " + branches.group());
+                if (block.startsWith("entry:")) {
+                    entryChecks++;
+                } else {
+                    loopChecks++;
+                }
             }
-            reload |= line.contains("load atomic ptr addrspace(");
-            if (line.trim().startsWith("br i1 ") && line.contains("null_check_fail")) {
-                Asserts.assertTrue(block.equals("entry") || reload,
-                        "null check on reused reference in " + block);
-                checks++;
-            }
+            Asserts.assertTrue(uncheckedLoads.isEmpty(), "missing null check for " + uncheckedLoads);
         }
-        Asserts.assertEquals(checks, 2, "entry and fresh-reload checks");
+        // Loop unrolling may duplicate the per-iteration reload and its check.
+        Asserts.assertEquals(entryChecks, 1, "one entry check");
+        Asserts.assertTrue(loopChecks > 0, "missing loop reload check");
     }
 
     public static void main(String[] args) throws Exception {
