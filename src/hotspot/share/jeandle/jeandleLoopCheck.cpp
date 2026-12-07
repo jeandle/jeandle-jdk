@@ -161,7 +161,7 @@ static bool may_produce_loop_check(Bytecodes::Code code) {
 }
 
 void JeandleAbstractInterpreter::prepare_loop_check_entries() {
-  if (!JeandleLoopCheckAnchors || !ProfileTraps || !UseInterpreter) {
+  if (!JeandleLoopCheckAnchors || !ProfileTraps || !UseInterpreter || !_block_builder->has_loops()) {
     return;
   }
   // Analyze the bytecode CFG before translation. A private structural graph
@@ -298,10 +298,10 @@ llvm::BasicBlock* JeandleAbstractInterpreter::create_loop_check_entry(
     auto saved_ip = _ir_builder.saveIP();
     ciBytecodeStream saved_codes = _bytecodes;
     JeandleVMState* saved_state = _jvm;
-    JeandleVMState* snapshot = state->copy();
+    std::unique_ptr<JeandleVMState> snapshot(state->copy());
     llvm::BasicBlock* anchor = llvm::BasicBlock::Create(*_context, "loop_anchor", _llvm_func);
     _ir_builder.SetInsertPoint(anchor);
-    _jvm = snapshot;
+    _jvm = snapshot.get();
     _bytecodes.reset_to_bci(header->start_bci());
     bool available = true;
     while (_bytecodes.next() != ciBytecodeStream::EOBC() && _bytecodes.cur_bci() < candidate.resume_bci) {

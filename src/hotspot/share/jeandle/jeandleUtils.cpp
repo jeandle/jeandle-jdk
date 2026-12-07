@@ -186,6 +186,12 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
       // so a parameter declared as an interface could hold any Object at runtime.
       // This matches C2's ignore_interfaces behavior (see type.cpp TypePtr::interfaces).
       if (holder->is_loaded() && !is_unverified_interface(holder)) {
+        // A live receiver includes all inherited instance fields. This lets
+        // LICM speculate plain field loads once their addresses are invariant.
+        func->addParamAttr(arg_idx, llvm::Attribute::getWithDereferenceableBytes(
+            context, holder->layout_helper_size_in_bytes()));
+        func->addParamAttr(arg_idx, llvm::Attribute::getWithAlignment(
+            context, llvm::Align(MinObjAlignmentInBytes)));
         Klass* holder_klass = (Klass*)(holder->constant_encoding());
         func->addParamAttr(arg_idx, llvm::Attribute::get(context,
             llvm::jeandle::Attribute::JavaKlass,

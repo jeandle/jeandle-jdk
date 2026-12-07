@@ -733,23 +733,26 @@ static void store_native_handle(llvm::IRBuilder<>& builder, llvm::Module& module
   store->setAlignment(llvm::Align(HeapWordSize));
 }
 
-DEF_JAVA_OP(current_thread_obj, 1,
-            llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
+static void return_thread_oop(llvm::Function* func, llvm::IRBuilder<>& builder,
+                              llvm::Module& module, ByteSize offset) {
   func->addRetAttr(llvm::Attribute::NonNull);
   func->addRetAttr(llvm::Attribute::NoUndef);
-  llvm::Value* thread = current_java_thread(ir_builder, template_module);
-  llvm::Value* handle = thread_oop_handle(ir_builder, thread, JavaThread::vthread_offset());
+  llvm::Value* thread = current_java_thread(builder, module);
+  llvm::Value* handle = thread_oop_handle(builder, thread, offset);
   attach_non_null_load_metadata(llvm::cast<llvm::LoadInst>(handle));
-  llvm::Value* thread_oop = load_native_handle(ir_builder, handle);
+  llvm::Value* thread_oop = load_native_handle(builder, handle);
   attach_non_null_load_metadata(llvm::cast<llvm::LoadInst>(thread_oop));
-  ir_builder.CreateRet(thread_oop);
+  builder.CreateRet(thread_oop);
+}
+
+DEF_JAVA_OP(current_thread_obj, 1,
+            llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
+  return_thread_oop(func, ir_builder, template_module, JavaThread::vthread_offset());
 JAVA_OP_END
 
 DEF_JAVA_OP(current_carrier_thread_obj, 1,
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
-  llvm::Value* thread = current_java_thread(ir_builder, template_module);
-  ir_builder.CreateRet(load_native_handle(ir_builder,
-      thread_oop_handle(ir_builder, thread, JavaThread::threadObj_offset())));
+  return_thread_oop(func, ir_builder, template_module, JavaThread::threadObj_offset());
 JAVA_OP_END
 
 DEF_JAVA_OP(scoped_value_cache, 1,

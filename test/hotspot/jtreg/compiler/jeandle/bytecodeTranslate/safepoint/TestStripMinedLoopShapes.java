@@ -213,7 +213,10 @@ public class TestStripMinedLoopShapes {
         check("arrayLength", arrayLength(values), refArrayLength(values));
         check("twoRecurrences", twoRecurrences(73), refTwoRecurrences(73));
         check("withContinue", withContinue(61), refWithContinue(61));
-        check("withBreak", withBreak(80, 53), refWithBreak(80, 53));
+        for (int stop : new int[] {Integer.MIN_VALUE, 0, 1, BUDGET, 53, 80, Integer.MAX_VALUE}) {
+            check("withBreak", withBreak(80, stop), refWithBreak(80, stop));
+        }
+        check("withBreakZeroTrip", withBreak(0, 53), 0);
         check("withEarlyReturn", withEarlyReturn(80, 53),
               refWithEarlyReturn(80, 53));
         check("exactBudget", exactBudget(17), refExactBudget(17));
@@ -368,6 +371,10 @@ public class TestStripMinedLoopShapes {
             output, "After", "SafepointBudgetStripMining", suffix(method), 0);
         Asserts.assertTrue(batch.contains(".batch.poll"),
             method + ": missing bounded-counter outer poll");
+        assertOuterAndReturnPolls(output, method);
+    }
+
+    private static void assertOuterAndReturnPolls(String output, String method) {
         String afterElimination = IRDumpParser.extractNthSection(
             output, "After", "SafepointPollElimination", suffix(method), 1);
         Asserts.assertEquals(IRDumpParser.countPolls(afterElimination), 2,
@@ -387,7 +394,8 @@ public class TestStripMinedLoopShapes {
         assertMined(output, "withEarlyReturn");
         assertBudgetMined(output, "decreasingArray");
         assertMined(output, "arrayLength");
-        assertBudgetMined(output, "withBreak");
+        assertMined(output, "withBreak");
+        assertOuterAndReturnPolls(output, "withBreak");
 
         Asserts.assertTrue(minedSection(output, "exactBudget").isEmpty(),
             "exactBudget: a loop of exactly N iterations is within budget");
@@ -414,16 +422,14 @@ public class TestStripMinedLoopShapes {
         for (String method : List.of("exclusiveLess", "notEqualIncreasing",
                                      "strideTwoConstant", "twoRecurrences",
                                      "withContinue", "arrayLength",
-                                     "withEarlyReturn", "overBudget",
+                                     "withBreak", "withEarlyReturn", "overBudget",
                                      "exclusiveDoWhile", "inclusiveDoWhile")) {
             assertTrace(output, method, "strip-mine: wrapped loop");
         }
         assertTrace(output, "strideTwoConstant", "batch-stride=14");
         assertTrace(output, "decreasingArray", "no canonical integer induction");
-        assertTrace(output, "withBreak", "unsupported loop shape");
-        for (String method : List.of("decreasingArray", "withBreak")) {
-            assertTrace(output, method, "bounded-counter batch:");
-        }
+        assertTrace(output, "decreasingArray", "bounded-counter batch:");
+        assertTrace(output, "withBreak", "batch-stride=" + BUDGET);
         assertTrace(output, "exactBudget", "within budget (short loop)");
     }
 }

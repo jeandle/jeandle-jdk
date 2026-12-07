@@ -68,9 +68,12 @@ public final class ShortOSRSupport {
         WB.testSetDontInlineMethod(harnessMethod, true);
         resolved = JVMCI.getRuntime().getHostJVMCIBackend().getMetaAccess().lookupJavaMethod(method);
         verifyBytecodes();
+        String directory = System.getProperty("shortosr.evidence");
+        Path evidenceDir = directory == null ? Files.createTempDirectory("short-osr-")
+                : Files.createDirectories(Path.of(directory));
+        evidence = evidenceDir.resolve("fork-" + pid + ".jsonl");
         initialArtifacts = artifacts();
         artifactSnapshot = hex(MessageDigest.getInstance("SHA-256").digest(json(initialArtifacts).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        evidence = Path.of(System.getProperty("shortosr.evidence"), "fork-" + pid + ".jsonl");
         require(!Files.exists(evidence), "fresh evidence path");
         Map<String,Object> event = event("trial-start");
         event.put("artifacts", initialArtifacts);
@@ -84,8 +87,11 @@ public final class ShortOSRSupport {
         }
         event.put("compiler_directives",directives);
         event.put("os", System.getProperty("os.name") + " " + System.getProperty("os.arch") + " " + System.getProperty("os.version"));
-        event.put("cpu_status", Files.readString(Path.of("/proc/self/status")).lines()
-                .filter(line -> line.startsWith("Cpus_allowed_list:")).findFirst().orElseThrow());
+        Path processStatus = Path.of("/proc/self/status");
+        if (Files.isReadable(processStatus)) {
+            Files.readAllLines(processStatus).stream().filter(line -> line.startsWith("Cpus_allowed_list:"))
+                    .findFirst().ifPresent(line -> event.put("cpu_status", line));
+        }
         event.put("bytecode_verified", true);
         event.put("bytecode_hex", hex(resolved.getCode()));
         write(event);
@@ -94,7 +100,7 @@ public final class ShortOSRSupport {
 
     private void verifyBytecodes() throws Exception {
         Properties expected = new Properties();
-        try (InputStream in = ShortOSRSupport.class.getResourceAsStream("/short-osr-bytecodes.properties")) {
+        try (InputStream in = ShortOSRSupport.class.getResourceAsStream("short-osr-bytecodes.properties")) {
             require(in != null, "frozen bytecode resource"); expected.load(in);
         }
         byte[] code = resolved.getCode();
@@ -149,6 +155,17 @@ public final class ShortOSRSupport {
         require(!WB.isMethodCompilable(method,1,false) && !WB.isMethodCompilable(method,4,false)
                 && !WB.isMethodCompilable(method,4,true), "post-install all-level refusal");
         require(installed.equals(identity()), "installed code retained after refusal");
+        // The first OSR transfer can disarm the nmethod entry barrier. Capture
+        // the code hash used by the timed iterations after that VM patch.
+        int[] beforeEntry = counts();
+        int initialTraps = WB.getMethodTrapCount(method);
+        call(a, b, c, d, 2);
+        int[] afterEntry = counts();
+        Map<String,Object> entered = identity();
+        require(sameNMethod(installed, entered) && afterEntry[0] - beforeEntry[0] == 1
+                && afterEntry[1] - beforeEntry[1] == 1 && initialTraps == WB.getMethodTrapCount(method),
+                "first transfer entered the installed OSR nmethod");
+        installed = entered;
         Object[] nm = WB.getNMethod(method,true);
         initialCode=(byte[])nm[2];
         Files.write(evidence.resolveSibling("code-" + pid + ".bin"),initialCode);
@@ -359,6 +376,11 @@ public final class ShortOSRSupport {
     }
 
     private Map<String,Object> artifacts() throws Exception {
+        // A standalone benchmarks.jar needs no external source or dependency manifest.
+        if (System.getProperty("shortosr.workload") == null) {
+            return map("java_home", System.getProperty("java.home"),
+                    "workload", ShortOSRSupport.class.getProtectionDomain().getCodeSource().getLocation().toString());
+        }
         String maps=Files.readString(Path.of("/proc/self/maps"));
         Set<String> llvm=new TreeSet<>(), jvm=new TreeSet<>();
         for(String line:maps.split("\n")) {
@@ -383,7 +405,7 @@ public final class ShortOSRSupport {
                 }
             }
         }
-        Files.writeString(Path.of(System.getProperty("shortosr.evidence"),"maps-"+pid+".txt"),maps);
+        Files.writeString(evidence.resolveSibling("maps-"+pid+".txt"),maps);
         return map("java",file(Path.of("/proc/self/exe").toRealPath()),"libjvm",file(Path.of(jvm.iterator().next())),
                 "llvm",file(Path.of(llvm.iterator().next())),"workload",file(Path.of(System.getProperty("shortosr.workload"))),
                 "helpers",map("sources",sources,"classes",classes,"dependencies",dependencies));

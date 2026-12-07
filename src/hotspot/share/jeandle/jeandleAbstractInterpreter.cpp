@@ -766,6 +766,7 @@ void BasicBlockBuilder::mark_loops(JeandleBasicBlock* block) {
   if (_visited.at(block_id)) {
     if (_active.at(block_id)) {
       // Reached block via backward branch.
+      _has_loops = true;
       block->set(JeandleBasicBlock::is_loop_header);
     }
     return;
@@ -2215,8 +2216,11 @@ void JeandleAbstractInterpreter::invoke() {
       }
       auto* pass = llvm::BasicBlock::Create(*_context, "argument_null_profile_pass", _llvm_func);
       auto* fail = llvm::BasicBlock::Create(*_context, "argument_null_profile_fail", _llvm_func);
-      llvm::Value* expected = kind == ProfileNeverNull
-          ? _ir_builder.CreateIsNotNull(value) : _ir_builder.CreateIsNull(value);
+      // Keep the profile opaque until the inliner has exposed null tests
+      // that can consume it. The backend drops the guard otherwise.
+      llvm::Function* condition = _module.getFunction("jeandle.argument.null.profile");
+      llvm::Value* expected = _ir_builder.CreateCall(condition,
+          {value, _ir_builder.getInt1(kind == ProfileNeverNull)});
       _ir_builder.CreateCondBr(expected, pass, fail);
       uncommon_trap(kind == ProfileNeverNull ? Deoptimization::Reason_speculate_null_check
                                              : Deoptimization::Reason_speculate_null_assert,

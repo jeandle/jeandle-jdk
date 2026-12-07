@@ -18,7 +18,16 @@ import org.openjdk.jmh.infra.IterationParams;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @Warmup(iterations = 24, time = 250, timeUnit = TimeUnit.MILLISECONDS)
 @Measurement(iterations = 5, time = 500, timeUnit = TimeUnit.MILLISECONDS)
-@Fork(5)
+// Direct JMH runs from the micro image use the sibling jar. The make runner
+// also supplies the absolute path for forks launched from its working directory.
+@Fork(value = 5, jvmArgsPrepend = {
+        "-Xbootclasspath/a:whitebox.jar", "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI",
+        "-XX:+UnlockExperimentalVMOptions", "-XX:+EnableJVMCI", "--add-modules=jdk.internal.vm.ci",
+        "--add-exports=jdk.internal.vm.ci/jdk.vm.ci.meta=ALL-UNNAMED",
+        "--add-exports=jdk.internal.vm.ci/jdk.vm.ci.runtime=ALL-UNNAMED",
+        "-XX:-TieredCompilation", "-Xbatch",
+        "-XX:CompileCommand=CompileThresholdScaling,org.openjdk.bench.jeandle.shortosr.ShortOSRKernels::*,0.0001"
+})
 @Threads(1)
 @State(Scope.Thread)
 public class JeandleShortOSRChecks {

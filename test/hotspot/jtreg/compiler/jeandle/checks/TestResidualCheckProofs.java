@@ -69,6 +69,20 @@ public class TestResidualCheckProofs {
         return sum;
     }
 
+    public static int testBoundedStride(int[] a, int limit, int step) {
+        if (step < 1 || step > 1024) return -1;
+        int end = Math.min(1000000, Math.min(a.length, limit));
+        int sum = 0;
+        for (int i = 0; i < end; i += step) sum += a[i];
+        return sum;
+    }
+
+    public static int testWideEnd(int[] a, long end) {
+        int sum = 0;
+        for (int i = 0; (long) i < end; i++) sum += a[i];
+        return sum;
+    }
+
     public static int testMask(int[] a, int i, int mask) {
         if (mask < 0 || a.length <= mask) return 0;
         return a[i & mask];
@@ -109,7 +123,7 @@ public class TestResidualCheckProofs {
         return method;
     }
 
-    private static void assertSquareBoundsEliminated(Method method) throws Exception {
+    private static void assertBoundsEliminated(Method method) throws Exception {
         String directory = System.getProperty("user.dir");
         FileCheck input = new FileCheck(directory, method, false);
         input.selectFunction("^define .*\\.root");
@@ -153,6 +167,8 @@ public class TestResidualCheckProofs {
             for (int repeat = 0; repeat < 20000; repeat++) {
                 testProfiledSquares(a, 17);
                 testShortProfiledSquares(a, 2);
+                testBoundedStride(a, 120, 1 + repeat % 7);
+                testWideEnd(a, 120L);
             }
             Asserts.assertFalse(WB.isMethodCompiled(TestResidualCheckProofs.class.getDeclaredMethod(
                     "testProfiledSquares", int[].class, int.class)), "normal training is interpreted");
@@ -174,8 +190,24 @@ public class TestResidualCheckProofs {
         }
         Asserts.assertTrue(WB.isMethodCompiled(profiled), "normal profile remains installed");
         Asserts.assertTrue(WB.isMethodCompiled(shortProfiled), "short profile remains installed");
-        assertSquareBoundsEliminated(profiled);
-        assertSquareBoundsEliminated(shortProfiled);
+        assertBoundsEliminated(profiled);
+        assertBoundsEliminated(shortProfiled);
+        Method stride = compiled("testBoundedStride", int[].class, int.class, int.class);
+        Method wide = compiled("testWideEnd", int[].class, long.class);
+        for (int step : new int[] {1, 3, 7, 1024}) {
+            int expected = 0;
+            for (int i = 0; i < a.length; i += step) expected += a[i];
+            Asserts.assertEquals(testBoundedStride(a, Integer.MAX_VALUE, step), expected);
+        }
+        Asserts.assertTrue(WB.isMethodCompiled(stride), "bounded stride remains installed");
+        assertBoundsEliminated(stride);
+        Asserts.assertEquals(testBoundedStride(null, 16, 0), -1);
+        Asserts.assertEquals(testWideEnd(a, a.length), java.util.Arrays.stream(a).sum());
+        Asserts.assertTrue(WB.isMethodCompiled(wide), "wide end remains installed");
+        CheckLoopShape.assertElementLoop(wide);
+        expect(ArrayIndexOutOfBoundsException.class, () -> testWideEnd(a, Long.MAX_VALUE));
+        Asserts.assertEquals(testWideEnd(null, Long.MIN_VALUE), 0);
+        expect(NullPointerException.class, () -> testWideEnd(null, 1));
         Method squares = compiled("testSquares", int[].class, int.class);
         Method longSquares = compiled("testLongSquares", int[].class, int.class);
         compiled("testMask", int[].class, int.class, int.class);
@@ -209,8 +241,8 @@ public class TestResidualCheckProofs {
         }
         Asserts.assertTrue(WB.isMethodCompiled(squares), "square execution remains installed");
         Asserts.assertTrue(WB.isMethodCompiled(longSquares), "long square execution remains installed");
-        assertSquareBoundsEliminated(squares);
-        assertSquareBoundsEliminated(longSquares);
+        assertBoundsEliminated(squares);
+        assertBoundsEliminated(longSquares);
         System.out.println("SEMANTICS checked installed square/mask/modulo/related targets");
         Asserts.assertEquals(testUncheckedModulo(a, Integer.MIN_VALUE, -1), a[0]);
         expect(ArithmeticException.class, () -> testUncheckedModulo(null, 1, 0));

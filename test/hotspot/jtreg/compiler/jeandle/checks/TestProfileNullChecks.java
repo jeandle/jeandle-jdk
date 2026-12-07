@@ -28,6 +28,7 @@
  *      -XX:TypeProfileLevel=222 -XX:-UseOnStackReplacement -XX:+JeandleDumpIR
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestProfileNullChecks::test*
  *      -XX:CompileCommand=inline,compiler.jeandle.checks.TestProfileNullChecks::helper*
+ *      -XX:CompileCommand=dontinline,compiler.jeandle.checks.TestProfileNullChecks::opaque
  *      compiler.jeandle.checks.TestProfileNullChecks
  */
 package compiler.jeandle.checks;
@@ -40,6 +41,8 @@ public class TestProfileNullChecks {
     private static final WhiteBox WB = WhiteBox.getWhiteBox();
     private static volatile int sink;
     private static int effects;
+    static int opaque(Object value) { effects++; return value == null ? 1 : 2; }
+    public static int testForward(Object value) { return opaque(value); }
     static int helper(Object value) { return value == null ? 19 : 23; }
     static int helperWide(long first, Object value, double second, int last) {
         return helper(value) + (int) first + (int) second + last;
@@ -64,11 +67,24 @@ public class TestProfileNullChecks {
             sink = helper(value); sink = helperWide(7L, value, 3.0, 5);
         }
         for (int i = 0; i < 6000; i++) {
+            sink = testForward(object);
             sink = testNever(object); sink = testAlways(null); sink = testWide(null);
         }
         Method never = TestProfileNullChecks.class.getDeclaredMethod("testNever", Object.class);
         Method always = TestProfileNullChecks.class.getDeclaredMethod("testAlways", Object.class);
         Method wide = TestProfileNullChecks.class.getDeclaredMethod("testWide", Object.class);
+        Method forward = TestProfileNullChecks.class.getDeclaredMethod("testForward", Object.class);
+        compile(forward);
+        FileCheck output = new FileCheck(System.getProperty("user.dir"), forward, true);
+        output.selectFunction("define .*TestProfileNullChecks_testForward\\(");
+        output.checkNotPattern("icmp .*null");
+        int forwardTraps = WB.getMethodTrapCount(forward, "speculate_null_check");
+        effects = 0;
+        Asserts.assertEquals(testForward(null), 1);
+        Asserts.assertEquals(effects, 1);
+        Asserts.assertTrue(WB.isMethodCompiled(forward));
+        Asserts.assertEquals(WB.getMethodTrapCount(forward, "speculate_null_check"), forwardTraps);
+
         compile(never); compile(always); compile(wide);
         constantResult(never, 23);
         constantResult(always, 19);

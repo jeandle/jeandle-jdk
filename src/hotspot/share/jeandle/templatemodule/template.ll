@@ -32,6 +32,9 @@
 ; Kept opaque until scoped loop-check optimization consumes the checkpoint.
 declare noundef i1 @jeandle.loop.anchor.condition() nounwind willreturn memory(inaccessiblemem: readwrite)
 
+; Resolved after inlining when the consumers of the profiled argument are known.
+declare noundef i1 @jeandle.argument.null.profile(ptr addrspace(1) nocapture, i1) nounwind willreturn memory(inaccessiblemem: readwrite)
+
 ; Debug mode
 @DEBUG_MODE = external global i1
 
@@ -203,8 +206,11 @@ declare hotspotcc void @jeandle.membar_allocation_init(ptr addrspace(1) captures
 
 declare hotspotcc void @jeandle.clone_payload(ptr addrspace(1), i64, ptr addrspace(1), i64, i64, i1)
 
-; Keep use to lately-used java operations, until it is lowered.
-@llvm.used = appending addrspace(1) global [8 x ptr] [
+; Helpers marked "jeandle.template-helper" have only IR callers. The inline
+; parser can look up other JavaOps by name while materializing a callee.
+; After inlining, LLVM can prune private JavaOps with no live IR users.
+; Keep private entry points that acquire callers from later passes until lowering.
+@llvm.used = appending addrspace(1) global [10 x ptr] [
   ptr @jeandle.card_table_barrier,
   ptr @jeandle.g1_pre_barrier,
   ptr @jeandle.g1_post_barrier,
@@ -212,7 +218,9 @@ declare hotspotcc void @jeandle.clone_payload(ptr addrspace(1), i64, ptr addrspa
   ptr @jeandle.post_barrier,
   ptr @jeandle.encode_heap_oop,
   ptr @jeandle.decode_heap_oop,
-  ptr @jeandle.clone_payload
+  ptr @jeandle.clone_payload,
+  ptr @jeandle.new_array,
+  ptr @jeandle.zero_heap_words
 ], section "llvm.metadata"
 
 declare hotspotcc ptr addrspace(0) @jeandle.decode_klass(i32)
@@ -289,7 +297,7 @@ entry:
   ret i32 %masked
 }
 
-define hotspotcc ptr @jeandle.klass_super(ptr noundef nonnull nocapture readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
+define private hotspotcc ptr @jeandle.klass_super(ptr noundef nonnull nocapture readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
 entry:
   %offset = load i32, ptr @Klass.super_offset
   %address = getelementptr inbounds i8, ptr %klass, i32 %offset
@@ -297,7 +305,7 @@ entry:
   ret ptr %super
 }
 
-define hotspotcc noundef nonnull ptr addrspace(1) @jeandle.klass_mirror(ptr noundef nonnull nocapture readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
+define private hotspotcc noundef nonnull ptr addrspace(1) @jeandle.klass_mirror(ptr noundef nonnull nocapture readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
 entry:
   %offset = load i32, ptr @Klass.java_mirror_offset
   %address = getelementptr inbounds i8, ptr %klass, i32 %offset
@@ -320,7 +328,7 @@ entry:
 ; Resolve the array Klass for a nonnull component mirror. A constant mirror
 ; can use the compiler's ciArrayKlass query; dynamic mirrors use the acquire
 ; load of the cache, with null requesting the Java allocation fallback.
-define hotspotcc ptr @jeandle.load_mirror_array_klass(ptr addrspace(1) nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc ptr @jeandle.load_mirror_array_klass(ptr addrspace(1) nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %offset = load i32, ptr @java_lang_Class.array_klass_offset
   %addr = getelementptr inbounds i8, ptr addrspace(1) %mirror, i32 %offset
@@ -329,7 +337,7 @@ entry:
 }
 
 ; Keep complete Class properties visible until mirror merges are simplified.
-define hotspotcc i32 @jeandle.class_is_array(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_is_array(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -343,7 +351,7 @@ reference:
   ret i32 %result
 }
 
-define hotspotcc i32 @jeandle.class_is_interface(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_is_interface(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -358,7 +366,7 @@ reference:
   ret i32 %result
 }
 
-define hotspotcc i32 @jeandle.class_is_primitive(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_is_primitive(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -366,7 +374,7 @@ entry:
   ret i32 %result
 }
 
-define hotspotcc i32 @jeandle.class_is_hidden(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_is_hidden(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -381,7 +389,7 @@ reference:
   ret i32 %result
 }
 
-define hotspotcc i32 @jeandle.class_get_modifiers(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_get_modifiers(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -398,7 +406,7 @@ reference:
   ret i32 %result
 }
 
-define hotspotcc i32 @jeandle.class_get_access_flags(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_get_access_flags(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -417,7 +425,7 @@ reference:
 }
 
 ; Java superclass semantics remain visible through mirror merges and loops.
-define hotspotcc ptr addrspace(1) @jeandle.class_get_superclass(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc ptr addrspace(1) @jeandle.class_get_superclass(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -461,7 +469,7 @@ null_result:
 ; phase 0 lets ConstantFieldFolding replace the query with true for a constant
 ; Klass already known by the VM to be initialized. Otherwise phase 1 lowers it
 ; to the runtime state load, preserving later class initialization.
-define hotspotcc i1 @jeandle.klass_is_initialized(ptr addrspace(0) noundef nonnull nocapture readonly %klass) noinline "lower-phase"="1" #0 {
+define private hotspotcc i1 @jeandle.klass_is_initialized(ptr addrspace(0) noundef nonnull nocapture readonly %klass) noinline "lower-phase"="1" #0 {
 entry:
   %init_state_offset = load i32, ptr @InstanceKlass.init_state_offset
   %init_state_addr = getelementptr inbounds i8, ptr addrspace(0) %klass, i32 %init_state_offset
@@ -480,7 +488,7 @@ define hotspotcc noundef nonnull ptr addrspace(0) @jeandle.load_array_element_kl
 }
 
 ; This is the slow path for subtype checking when the fast path fails.
-define hotspotcc i1 @jeandle.check_klass_subtype_slow_path(ptr addrspace(0) noundef nonnull nocapture %sub_klass, ptr addrspace(0) noundef nonnull nocapture %super_klass) noinline "lower-phase"="1" #0 {
+define private hotspotcc i1 @jeandle.check_klass_subtype_slow_path(ptr addrspace(0) noundef nonnull nocapture %sub_klass, ptr addrspace(0) noundef nonnull nocapture %super_klass) noinline "lower-phase"="1" #0 {
 entry:
   ; Load secondary_supers array and secondary_super_cache.
   %secondary_supers_offset = load i32, ptr @Klass.secondary_supers_offset
@@ -744,7 +752,7 @@ return_block:
 ; length-header load (e.g. produced by hand-written IR). Non-virtual receivers
 ; are unaffected: the call survives to JavaOperationLower(1) and the same body
 ; is inlined there.
-define hotspotcc noundef range(i32 0, -2147483648) i32 @jeandle.arraylength(ptr addrspace(1) noundef nonnull nocapture readonly %array_oop) noinline willreturn memory(read) "lower-phase"="1" #0 {
+define private hotspotcc noundef range(i32 0, -2147483648) i32 @jeandle.arraylength(ptr addrspace(1) noundef nonnull nocapture readonly %array_oop) noinline willreturn memory(read) "lower-phase"="1" #0 {
 entry:
   %length_offset = load i32, ptr @arrayOopDesc.length_offset_in_bytes
   %length_addr = getelementptr inbounds i8, ptr addrspace(1) %array_oop, i32 %length_offset
@@ -1205,7 +1213,7 @@ check_subtype:
 ; nullopt for header offsets and processLoad marks the array ineligible —
 ; defeating array virtualization for EVERY aastore into an Object[] (the
 ; frontend emits this check for every reference array store).
-define hotspotcc i1 @jeandle.array_store_check(ptr addrspace(1) nocapture %oop, ptr addrspace(1) noundef nonnull nocapture %array_oop) noinline "lower-phase"="1" #0 {
+define private hotspotcc i1 @jeandle.array_store_check(ptr addrspace(1) nocapture %oop, ptr addrspace(1) noundef nonnull nocapture %array_oop) noinline "lower-phase"="1" #0 {
 entry:
   %is_null = icmp eq ptr addrspace(1) %oop, null
   br i1 %is_null, label %return_true, label %check_subtype
@@ -1226,7 +1234,7 @@ check_subtype:
 ; Preserve the semantic call through high-tier optimization, then expand before
 ; O3. The shift is evaluated only in its valid LLVM range.
 declare i32 @llvm.fptosi.sat.i32.f32(float)
-define hotspotcc i32 @jeandle.round.float(float %a) noinline nounwind willreturn memory(none) "gc-leaf-function" "lower-phase"="1" {
+define private hotspotcc i32 @jeandle.round.float(float %a) noinline nounwind willreturn memory(none) "gc-leaf-function" "lower-phase"="1" {
 entry:
   %bits = bitcast float %a to i32
   %raw_exp = lshr i32 %bits, 23
@@ -1250,7 +1258,7 @@ round_cast:
 }
 
 declare i64 @llvm.fptosi.sat.i64.f64(double)
-define hotspotcc i64 @jeandle.round.double(double %a) noinline nounwind willreturn memory(none) "gc-leaf-function" "lower-phase"="1" {
+define private hotspotcc i64 @jeandle.round.double(double %a) noinline nounwind willreturn memory(none) "gc-leaf-function" "lower-phase"="1" {
 entry:
   %bits = bitcast double %a to i64
   %raw_exp = lshr i64 %bits, 52
@@ -1355,7 +1363,7 @@ normal_lrem:
 ; At lower-phase=0 the body's raw klass-header load marks the receiver
 ; ineligible, defeating monitor elision for every value-based-candidate
 ; receiver.
-define hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) noundef nonnull nocapture %obj) "lower-phase"="1" #0 {
+define private hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) noundef nonnull nocapture %obj) "lower-phase"="1" #0 {
 entry:
   %obj_klass = call hotspotcc ptr addrspace(0) @jeandle.load_klass(ptr addrspace(1) %obj)
   %access_flags_offset = load i32, ptr @Klass.access_flags_offset
@@ -1374,7 +1382,7 @@ entry:
 ; load of the object's klass header; resolveAccess returns nullopt for header
 ; offsets and processLoad markIneligible's the object — defeating virtualization
 ; for EVERY allocation (every alloc has this finalizer check).
-define hotspotcc void @jeandle.register_finalizer_if_needed(ptr addrspace(1) noundef nonnull %obj) noinline "lower-phase"="1" {
+define private hotspotcc void @jeandle.register_finalizer_if_needed(ptr addrspace(1) noundef nonnull %obj) noinline "lower-phase"="1" {
 entry:
   %obj_klass = call hotspotcc ptr addrspace(0) @jeandle.load_klass(ptr addrspace(1) %obj)
   %access_flags_offset = load i32, ptr @Klass.access_flags_offset
@@ -1395,7 +1403,7 @@ return:
 }
 
 ; Check if the lock is inflated
-define hotspotcc i1 @jeandle.check_inflated(i64 %mark_word) "lower-phase"="0" #0 {
+define hotspotcc i1 @jeandle.check_inflated(i64 %mark_word) "jeandle.template-helper" "lower-phase"="0" #0 {
 entry:
   %markWord_monitor_value = load i64, ptr @markWord.monitor_value
   %masked_value = and i64 %mark_word, %markWord_monitor_value
@@ -1404,7 +1412,7 @@ entry:
 }
 
 ; Try to acquire the monitor lock when the lock is inflated
-define hotspotcc i1 @jeandle.try_acquire_monitor_lock(i64 %mark_word, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="0" #0 {
+define hotspotcc i1 @jeandle.try_acquire_monitor_lock(i64 %mark_word, ptr addrspace(0) noundef nonnull nocapture %lock) "jeandle.template-helper" "lower-phase"="0" #0 {
 entry:
   %monitor_ptr = inttoptr i64 %mark_word to ptr
   %owner_offset_no_monitor_value = load i32, ptr @ObjectMonitor.owner_offset_no_monitor_value
@@ -1440,7 +1448,7 @@ return_false:
 }
 
 ; Increment held_monitor_count in JavaThread
-define hotspotcc void @jeandle.increment_lock_count() "lower-phase"="0" #0 {
+define hotspotcc void @jeandle.increment_lock_count() "jeandle.template-helper" "lower-phase"="0" #0 {
 entry:
   %held_monitor_count_offset = load i32, ptr @JavaThread.held_monitor_count_offset
   %held_monitor_count_offset_zext = zext i32 %held_monitor_count_offset to i64
@@ -1452,7 +1460,7 @@ entry:
 }
 
 ; Decrement held_monitor_count in JavaThread
-define hotspotcc void @jeandle.decrement_lock_count() "lower-phase"="0" #0 {
+define hotspotcc void @jeandle.decrement_lock_count() "jeandle.template-helper" "lower-phase"="0" #0 {
 entry:
   %held_monitor_count_offset = load i32, ptr @JavaThread.held_monitor_count_offset
   %held_monitor_count_offset_zext = zext i32 %held_monitor_count_offset to i64
@@ -1464,7 +1472,7 @@ entry:
 }
 
 ; clear the lock stack top oop in debug mode
-define hotspotcc void @jeandle.clear_oop_in_lock_stack_top(i32 %lock_stack_top) "lower-phase"="0" #0 {
+define hotspotcc void @jeandle.clear_oop_in_lock_stack_top(i32 %lock_stack_top) "jeandle.template-helper" "lower-phase"="0" #0 {
 entry:
   %is_debug = load i1, ptr @DEBUG_MODE
   br i1 %is_debug, label %debug_path, label %release_path
@@ -1495,7 +1503,7 @@ release_path:
 ; increments held_monitor_count on success; the slow path does NOT (the runtime
 ; routine manages its own counter), preserving the pre-refactor semantics.
 ; Fast path implementation of monitorenter when LockingMode == 0
-define hotspotcc void @jeandle.monitorenter_with_monitor_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorenter_with_monitor_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1520,7 +1528,7 @@ slow_path:
 ; Implementation of monitorenter when LockingMode == 1. Complete JavaOp:
 ; thin-lock fast path (with recursive-owner check); all failures go to slow_path.
 ; Fast path implementation of monitorenter when LockingMode == 1
-define hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1565,7 +1573,7 @@ slow_path:
 ; lightweight-lock fast path (CAS + lock-stack push); all failures (stack full,
 ; CAS lost, inflated-monitor acquire fail) go to slow_path.
 ; Fast path implementation of monitorenter when LockingMode == 2
-define hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1620,7 +1628,7 @@ slow_path:
 ; decrement_lock_count (the pre-refactor user-IR slow path did not either);
 ; the runtime routine handles release on its own.
 ; Fast path implementation of monitorexit when LockingMode == 0
-define hotspotcc void @jeandle.monitorexit_with_monitor_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorexit_with_monitor_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1644,7 +1652,7 @@ slow_path:
 ; recursive-unlock fast path, else inflated release, else thin-unlock CAS;
 ; all failures fall through to slow_path.
 ; Fast path implementation of monitorexit when LockingMode == 1
-define hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %displaced_header_offset = load i32, ptr @BasicLock.displaced_header_offset_in_bytes
   %displaced_header_addr = getelementptr inbounds i8, ptr %lock, i32 %displaced_header_offset
@@ -1685,7 +1693,7 @@ slow_path:
 ; lightweight-unlock fast path (CAS + lock-stack pop); inflated release with an
 ; anonymous-owner guard. All failures fall through to slow_path.
 ; Fast path implementation of monitorexit when LockingMode == 2
-define hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -5105,7 +5113,7 @@ declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) noalias nocapture writeonly
 ;   legalizes <32 x i8> into two <16 x i8> comparisons per iteration, which
 ;   is never worse than the previous 16-byte loop.
 ; =============================================================================
-define hotspotcc i32 @jeandle.memcmp(ptr addrspace(1) nocapture readonly %a, ptr addrspace(1) nocapture readonly %b, i64 noundef %n) "lower-phase"="1" #0 noinline {
+define private hotspotcc i32 @jeandle.memcmp(ptr addrspace(1) nocapture readonly %a, ptr addrspace(1) nocapture readonly %b, i64 noundef %n) "lower-phase"="1" #0 noinline {
 entry:
   %n_is_zero = icmp eq i64 %n, 0
   br i1 %n_is_zero, label %return_zero, label %size_dispatch

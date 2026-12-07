@@ -598,6 +598,12 @@ define SetupRunMicroTestBody
   # Set library path for native dependencies
   $1_JMH_JVM_ARGS := -Djava.library.path=$$(TEST_IMAGE_DIR)/micro/native
 
+  # WhiteBox must be loaded by the bootstrap loader in forks that enable it.
+  $1_MICRO_WHITEBOX := $$(wildcard $$(dir $$($1_MICRO_BENCHMARKS_JAR))whitebox.jar)
+  ifneq ($$($1_MICRO_WHITEBOX), )
+    $1_JMH_JVM_ARGS += -Xbootclasspath/a:$$(abspath $$($1_MICRO_WHITEBOX))
+  endif
+
   ifneq ($$(MICRO_VM_OPTIONS)$$(MICRO_JAVA_OPTIONS), )
     $1_JMH_JVM_ARGS += $$(MICRO_VM_OPTIONS) $$(MICRO_JAVA_OPTIONS)
   endif

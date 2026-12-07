@@ -260,6 +260,7 @@ class BasicBlockBuilder : public JeandleCompilationResourceObj {
   llvm::SmallVector<JeandleBasicBlock*>& bci2block() { return _bci2block; }
 
   JeandleBasicBlock* entry_block() { return _entry_block; }
+  bool has_loops() const { return _has_loops; }
 
   static void connect_block(JeandleBasicBlock* child_block, JeandleBasicBlock* parent_block) {
     assert(child_block != nullptr && parent_block != nullptr, "connecting nullptr");
@@ -280,6 +281,7 @@ class BasicBlockBuilder : public JeandleCompilationResourceObj {
   // For loop marking and ordering.
   ResourceBitMap _active;
   ResourceBitMap _visited;
+  bool _has_loops = false;
   int _next_block_order;
   int _entry_bci;
 
