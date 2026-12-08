@@ -1598,6 +1598,10 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
 }
 
 void JeandleAbstractInterpreter::uncommon_trap(Deoptimization::DeoptReason reason, Deoptimization::DeoptAction action, llvm::BasicBlock* insert_block) {
+  uncommon_trap(Deoptimization::make_trap_request(reason, action), insert_block);
+}
+
+void JeandleAbstractInterpreter::uncommon_trap(int trap_request, llvm::BasicBlock* insert_block) {
   JeandlePreserveReexecuteState reexecute_scope(this);
   _should_reexecute = true;
   auto saved_insert_block = _ir_builder.GetInsertBlock();
@@ -1607,7 +1611,7 @@ void JeandleAbstractInterpreter::uncommon_trap(Deoptimization::DeoptReason reaso
     _ir_builder.SetInsertPoint(insert_block);
   }
 
-  llvm::Value* request = _ir_builder.getInt32(Deoptimization::make_trap_request(reason, action));
+  llvm::Value* request = _ir_builder.getInt32(trap_request);
 
   // Emit the trap via `llvm.experimental.deoptimize.<ret_type>`. LLVM's
   // optimization passes (CFG-simplify, JumpThreading, CVP/SCCP, InstCombine)
@@ -3198,14 +3202,13 @@ void JeandleAbstractInterpreter::do_new() {
   bool will_link;
   ciInstanceKlass* klass = _bytecodes.get_klass(will_link)->as_instance_klass();
 
-  if (!will_link) {
-    uncommon_trap(Deoptimization::Reason_unloaded,
-                  Deoptimization::Action_reinterpret);
+  // The deoptimizer resolves the class in the allocating method's constant pool.
+  if (!will_link || _bytecodes.is_unresolved_klass()) {
+    uncommon_trap(_bytecodes.get_klass_index());
     _block->set(JeandleBasicBlock::always_uncommon_trap);
     return;
-  } else if (klass->is_abstract() || klass->is_interface() ||
-      klass->name() == ciSymbols::java_lang_Class() ||
-      _bytecodes.is_unresolved_klass()) {
+  }
+  if (klass->is_abstract() || klass->is_interface() || klass->name() == ciSymbols::java_lang_Class()) {
     uncommon_trap(Deoptimization::Reason_unhandled,
                   Deoptimization::Action_none);
     _block->set(JeandleBasicBlock::always_uncommon_trap);
