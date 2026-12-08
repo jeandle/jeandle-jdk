@@ -5488,7 +5488,7 @@ bool JeandleIntrinsicLowering::lower_vectorized_mismatch() {
 
     // Tier 2: inline 128-bit vector IR up to the platform medium limit.
     b.SetInsertPoint(medium_bb);
-    medium_result = emit_vectorized_mismatch_medium(a_addr, b_addr, byte_length, scale64);
+    medium_result = emit_vectorized_mismatch_medium(a_addr, b_addr, byte_length, scale64, medium_path_limit);
     medium_done_bb = b.GetInsertBlock();
     b.CreateBr(done_bb);
   } else {
@@ -5658,10 +5658,8 @@ llvm::Value* JeandleIntrinsicLowering::emit_vectorized_mismatch_small(
 }
 
 llvm::Value* JeandleIntrinsicLowering::emit_vectorized_mismatch_medium(
-    llvm::Value* a_addr, llvm::Value* b_addr, llvm::Value* byte_length, llvm::Value* scale) {
-
-  // We are generating a loop that does not have any safepoint.
-  _interp->_module.getOrInsertNamedMetadata(llvm::jeandle::Metadata::SkipSafepointCoverageVerifier);
+    llvm::Value* a_addr, llvm::Value* b_addr, llvm::Value* byte_length, llvm::Value* scale,
+    uint64_t medium_path_limit) {
 
   llvm::LLVMContext& ctx = *_interp->_context;
   llvm::IRBuilder<>& b = _interp->_ir_builder;
@@ -5673,34 +5671,41 @@ llvm::Value* JeandleIntrinsicLowering::emit_vectorized_mismatch_medium(
   llvm::Type* vec_ty = llvm::FixedVectorType::get(i8, vector_bytes);
   llvm::Function* f = _interp->_llvm_func;
 
-  llvm::BasicBlock* pred = b.GetInsertBlock();
-  llvm::BasicBlock* head = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_head", f);
   llvm::BasicBlock* hit = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_hit", f);
-  llvm::BasicBlock* matched = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_matched", f);
-  llvm::BasicBlock* advance = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_advance", f);
   llvm::BasicBlock* done = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_done", f);
-
-  // The final vector load starts at byte_length - 16. When the range is not a
-  // multiple of 16, this overlaps the preceding load and covers the tail
-  // without an out-of-bounds access or a scalar cleanup loop.
-  llvm::Value* last_start = b.CreateSub(
-      byte_length, llvm::ConstantInt::get(i64, vector_bytes),
-      "mismatch_inline_vector_last_start");
-  b.CreateBr(head);
-
-  // Compare one 16-byte window and reduce the per-byte comparison to a mask.
-  b.SetInsertPoint(head);
-  llvm::PHINode* pos = b.CreatePHI(i64, 2, "mismatch_inline_vector_pos");
-  pos->addIncoming(llvm::ConstantInt::get(i64, 0), pred);
-  llvm::Value* a_ptr = b.CreateGEP(i8, a_addr, pos, "mismatch_inline_vector_a_addr");
-  llvm::Value* b_ptr = b.CreateGEP(i8, b_addr, pos, "mismatch_inline_vector_b_addr");
-  llvm::Value* va = b.CreateAlignedLoad(vec_ty, a_ptr, llvm::Align(1),
-                                        "mismatch_inline_vector_a");
-  llvm::Value* vb = b.CreateAlignedLoad(vec_ty, b_ptr, llvm::Align(1),
-                                        "mismatch_inline_vector_b");
-  llvm::Value* byte_diff = b.CreateICmpNE(va, vb, "mismatch_inline_vector_diff");
-  llvm::Value* mask = b.CreateBitCast(byte_diff, i16, "mismatch_inline_vector_mask");
-  b.CreateCondBr(b.CreateICmpNE(mask, llvm::ConstantInt::get(i16, 0)), hit, matched);
+  const unsigned windows = checked_cast<unsigned>((medium_path_limit + vector_bytes - 1) / vector_bytes);
+  llvm::PHINode* pos = llvm::PHINode::Create(i64, windows, "mismatch_inline_vector_pos", hit);
+  llvm::PHINode* mask = llvm::PHINode::Create(i16, windows, "mismatch_inline_vector_mask", hit);
+  llvm::PHINode* result = llvm::PHINode::Create(i32, windows + 1, "mismatch_inline_vector_result", done);
+  llvm::Value* last_start = b.CreateSub(byte_length, b.getInt64(vector_bytes));
+  // The medium tier spans two windows on x86 and at most one SVE vector on
+  // AArch64. Compare the final overlapping window without reading past it.
+  for (unsigned index = 0; index < windows; ++index) {
+    llvm::BasicBlock* load = b.GetInsertBlock();
+    llvm::Value* sequential = b.getInt64(index * vector_bytes);
+    llvm::Value* offset = index == 0 ? sequential
+                                     : b.CreateBinaryIntrinsic(llvm::Intrinsic::umin, sequential, last_start);
+    llvm::Value* a_ptr = b.CreateGEP(i8, a_addr, offset);
+    llvm::Value* b_ptr = b.CreateGEP(i8, b_addr, offset);
+    llvm::Value* va = b.CreateAlignedLoad(vec_ty, a_ptr, llvm::Align(1), "mismatch_inline_vector_a");
+    llvm::Value* vb = b.CreateAlignedLoad(vec_ty, b_ptr, llvm::Align(1), "mismatch_inline_vector_b");
+    llvm::Value* bits = b.CreateBitCast(b.CreateICmpNE(va, vb), i16);
+    pos->addIncoming(offset, load);
+    mask->addIncoming(bits, load);
+    llvm::Value* different = b.CreateICmpNE(bits, b.getInt16(0));
+    if (index + 1 == windows) {
+      b.CreateCondBr(different, hit, done);
+      result->addIncoming(b.getInt32(-1), load);
+    } else {
+      llvm::BasicBlock* matched = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_matched", f);
+      llvm::BasicBlock* next = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_next", f);
+      b.CreateCondBr(different, hit, matched);
+      b.SetInsertPoint(matched);
+      b.CreateCondBr(b.CreateICmpUGE(sequential, last_start), done, next);
+      result->addIncoming(b.getInt32(-1), matched);
+      b.SetInsertPoint(next);
+    }
+  }
 
   // Each bit in the mask represents one byte. cttz therefore gives the first
   // differing byte directly.
@@ -5713,27 +5718,8 @@ llvm::Value* JeandleIntrinsicLowering::emit_vectorized_mismatch_medium(
                                               "mismatch_inline_vector_element_index");
   b.CreateBr(done);
 
-  // Reaching last_start means the entire byte range has been compared.
-  b.SetInsertPoint(matched);
-  b.CreateCondBr(b.CreateICmpEQ(pos, last_start), done, advance);
-
-  // Advance normally when another full vector fits. Otherwise compare the
-  // overlapping final window at last_start.
-  b.SetInsertPoint(advance);
-  llvm::Value* sequential = b.CreateAdd(
-      pos, llvm::ConstantInt::get(i64, vector_bytes),
-      "mismatch_inline_vector_sequential");
-  llvm::Value* sequential_end = b.CreateAdd(
-      sequential, llvm::ConstantInt::get(i64, vector_bytes));
-  llvm::Value* next_pos = b.CreateSelect(b.CreateICmpULE(sequential_end, byte_length), sequential,
-                                         last_start, "mismatch_inline_vector_next");
-  pos->addIncoming(next_pos, advance);
-  b.CreateBr(head);
-
-  b.SetInsertPoint(done);
-  llvm::PHINode* result = b.CreatePHI(i32, 2, "mismatch_inline_vector_result");
   result->addIncoming(element_index, hit);
-  result->addIncoming(llvm::ConstantInt::getSigned(i32, -1), matched);
+  b.SetInsertPoint(done);
   return result;
 }
 

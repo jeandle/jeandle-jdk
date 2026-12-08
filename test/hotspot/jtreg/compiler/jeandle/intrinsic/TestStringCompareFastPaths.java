@@ -119,11 +119,8 @@ public class TestStringCompareFastPaths {
         }
         if (!name.equals("compareToL")
                 && ir.contains("load <32 x i16>")
-                && (!Pattern.compile("%vw32\\.pos[\\w.]* = phi i32").matcher(ir).find()
-                    || !Pattern.compile("%vw32\\.more[\\w.]* = icmp (?:samesign )?"
-                            + "(?:uge i32 %vw32\\.left[\\w.]*, 32|ugt i32 %vw32\\.left[\\w.]*, 31)")
-                            .matcher(ir).find()
-                    || !Pattern.compile("br i1 %vw32\\.more[\\w.]*, label %vw32\\.a\\.select")
+                && (!Pattern.compile("vw32\\.a\\.select[^:]*:[^\\n]*\\n +%[\\w.]+ = phi i(?:32|64)").matcher(ir).find()
+                    || !Pattern.compile("br i1 %vw32\\.more[\\w.]*, label %[^\\n]*vw32\\.a\\.select")
                             .matcher(ir).find())) {
             throw new AssertionError("Wide comparisons repeat the width dispatch: " + name);
         }

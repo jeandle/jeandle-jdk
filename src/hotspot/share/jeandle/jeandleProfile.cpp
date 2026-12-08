@@ -31,6 +31,7 @@
 #include "ci/ciMethod.hpp"
 #include "ci/ciMethodData.hpp"
 #include "ci/ciSymbols.hpp"
+#include "interpreter/invocationCounter.hpp"
 #include "logging/log.hpp"
 #include "oops/methodData.hpp"
 #include "opto/c2_globals.hpp"
@@ -52,10 +53,10 @@ uint64_t JeandleProfile::entry_count() const {
   if (!has_profile() || !is_mature()) {
     return 0;
   }
-  // CI snapshots this count together with the MDO. It substitutes one for
-  // missing counts and max_jint for overflow, so omit those sentinel values.
+  // CI substitutes one for missing counts. HotSpot reports count_limit
+  // when an invocation counter carries, and CI maps overflow to max_jint.
   int count = _method->interpreter_invocation_count();
-  return count > 1 && count < max_jint ? static_cast<uint64_t>(count) : 0;
+  return count > 1 && count < InvocationCounter::count_limit ? static_cast<uint64_t>(count) : 0;
 }
 
 bool JeandleProfile::has_trap_at(int bci,

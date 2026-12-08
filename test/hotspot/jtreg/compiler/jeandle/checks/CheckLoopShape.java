@@ -51,22 +51,26 @@ final class CheckLoopShape {
         return visited;
     }
 
-    static void assertElementLoop(Method method) throws Exception {
-        String prefix = method.getDeclaringClass().getName().replace('.', '_') + "_" + method.getName() + "_";
-        String ir = null;
+    static String ordinaryRoot(Method method) throws Exception {
+        String symbol = method.getDeclaringClass().getName().replace('.', '_') + "_" + method.getName();
+        Pattern definition = Pattern.compile("(?m)^define [^\\n]*?@\"" + Pattern.quote(symbol)
+                + "\\([^\"\\n]*\\.root\"\\([^\\n]*\\n");
         try (var paths = Files.list(Path.of(System.getProperty("user.dir")))) {
-            for (Path path : paths.filter(p -> p.getFileName().toString().startsWith(prefix)
+            for (Path path : paths.filter(p -> p.getFileName().toString().startsWith(symbol + "_")
                     && p.getFileName().toString().endsWith("_optimized.ll"))
                     .sorted(Comparator.reverseOrder()).toList()) {
                 String text = Files.readString(path);
-                Matcher root = Pattern.compile("(?m)^define .*\\.root[^\\n]*\\n").matcher(text);
-                if (root.find() && !root.group().contains("__jeandle_osr")) {
-                    ir = text.substring(root.end(), text.indexOf("\n}", root.end()));
-                    break;
+                Matcher root = definition.matcher(text);
+                if (root.find()) {
+                    return text.substring(root.end(), text.indexOf("\n}", root.end()));
                 }
             }
         }
-        Asserts.assertNotNull(ir, "ordinary root for " + method.getName());
+        throw new AssertionError("missing ordinary root for " + method);
+    }
+
+    static void assertElementLoop(Method method) throws Exception {
+        String ir = ordinaryRoot(method);
         Map<String, List<String>> edges = new HashMap<>();
         Set<String> loads = new HashSet<>();
         String entry = null;

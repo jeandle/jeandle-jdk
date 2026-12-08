@@ -33,9 +33,12 @@
 package compiler.jeandle.checks;
 
 import java.lang.reflect.Method;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.Comparator;
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
 import jdk.test.whitebox.WhiteBox;
 
@@ -142,21 +145,66 @@ public class TestRelatedArrayLengths {
         Asserts.assertEquals(testEqualCycle(a, b, count), expected);
     }
 
+    private static final String VALUE = "(?:%[-.\\w]+|-?\\d+)";
+    private static final Pattern REQUEST = Pattern.compile(
+            "(?:@llvm\\.experimental\\.deoptimize\\.[^(]+\\(|@__llvm_deoptimize(?:\\(|, i32 1, i32 0, ))i32 (" + VALUE + ")");
+    private static final Pattern SELECT_ARM = Pattern.compile(", i32 (" + VALUE + ")");
+    private static final Pattern PHI_ARM = Pattern.compile("\\[ *(" + VALUE + "),");
+    private static final Pattern ELEMENT_LOAD = Pattern.compile("load atomic i32, ptr addrspace\\(1\\) (%[-.\\w]+) ");
+
     private static void checkNoElementTrap(String name, Class<?>... parameters) throws Exception {
         Method target = TestRelatedArrayLengths.class.getDeclaredMethod(name, parameters);
         Asserts.assertTrue(WhiteBox.getWhiteBox().isMethodCompiled(target), name + " ordinary entry compiled");
-        Path dump;
-        try (var paths = Files.list(Path.of(System.getProperty("user.dir")))) {
-            dump = paths.filter(p -> p.getFileName().toString().startsWith(
-                    "compiler_jeandle_checks_TestRelatedArrayLengths_" + name + "_")
-                    && p.getFileName().toString().endsWith("_optimized.ll"))
-                    .max(Comparator.naturalOrder()).orElseThrow();
+        String ir = CheckLoopShape.ordinaryRoot(target);
+        Map<String, String> definitions = new HashMap<>();
+        ArrayDeque<String> requests = new ArrayDeque<>();
+        for (String line : ir.lines().map(String::strip).toList()) {
+            int eq = line.indexOf(" = ");
+            if (line.startsWith("%") && eq > 0) {
+                definitions.put(line.substring(0, eq), line.substring(eq + 3));
+            }
+            if (line.contains("@__llvm_deoptimize") || line.contains("@llvm.experimental.deoptimize.")) {
+                Matcher request = REQUEST.matcher(line);
+                Asserts.assertTrue(request.find(), "unknown deopt call in " + name + ": " + line);
+                requests.add(request.group(1));
+            }
         }
-        String ir = Files.readString(dump);
-        Asserts.assertTrue(ir.contains("load atomic i32"), name + " retains element loads");
-        Asserts.assertFalse(ir.lines().anyMatch(line -> line.contains("deoptimize")
-                && line.contains("i32 -26")), name + " has no element range trap: " + dump);
-        System.out.println("RELATED_ELEMENT_CHECK_REMOVED method=" + name + " ir=" + dump);
+        Matcher load = ELEMENT_LOAD.matcher(ir);
+        boolean element = false;
+        while (load.find()) {
+            String address = definitions.getOrDefault(load.group(1), "");
+            if (address.startsWith("getelementptr ") && address.contains("i32, ptr addrspace(1) %array_element_base")) {
+                element = true;
+                break;
+            }
+        }
+        Asserts.assertTrue(element, name + " retains an indexed int array load");
+        // Follow only the request operand. Constants in frame states and the
+        // condition of a select do not describe the reason for its deopt.
+        var seen = new HashSet<String>();
+        while (!requests.isEmpty()) {
+            String value = requests.removeFirst();
+            if (!seen.add(value)) continue;
+            if (!value.startsWith("%")) {
+                int request = Integer.parseInt(value);
+                // HotSpot packs three action bits followed by five reason bits.
+                Asserts.assertFalse(request < 0 && ((~request >>> 3) & 31) == 3,
+                        name + " retains a range-check request: " + request);
+                continue;
+            }
+            String def = definitions.getOrDefault(value, "");
+            Asserts.assertTrue(def.startsWith("select i1 ") || def.startsWith("phi i32 "),
+                    "unknown request producer in " + name + ": " + value + " = " + def);
+            Matcher arms = (def.startsWith("select ") ? SELECT_ARM : PHI_ARM).matcher(def);
+            int count = 0;
+            while (arms.find()) {
+                requests.add(arms.group(1));
+                count++;
+            }
+            long expected = def.startsWith("select ") ? 2 : def.chars().filter(ch -> ch == '[').count();
+            Asserts.assertTrue(count > 0 && count == expected, "unrecognized request operands: " + def);
+        }
+        System.out.println("RELATED_ELEMENT_CHECK_REMOVED method=" + name);
     }
 
     private static void checkCorrelated(int[] a, int[] b, boolean which, int index) {
@@ -179,18 +227,11 @@ public class TestRelatedArrayLengths {
         Method target = TestRelatedArrayLengths.class.getDeclaredMethod(name,
                 int[].class, int[].class, boolean.class, int.class);
         Asserts.assertTrue(WhiteBox.getWhiteBox().isMethodCompiled(target), name + " ordinary entry compiled");
-        Path dump;
-        try (var paths = Files.list(Path.of(System.getProperty("user.dir")))) {
-            dump = paths.filter(p -> p.getFileName().toString().startsWith(
-                    "compiler_jeandle_checks_TestRelatedArrayLengths_" + name + "_")
-                    && p.getFileName().toString().endsWith("_optimized.ll"))
-                    .max(Comparator.naturalOrder()).orElseThrow();
-        }
-        long reads = Files.readAllLines(dump).stream()
+        long reads = CheckLoopShape.ordinaryRoot(target).lines()
                 .filter(line -> line.contains("load atomic i32") && line.contains("!range")).count();
         Asserts.assertTrue(reads > 0 && reads <= 2,
                 name + " reuses the selected length after the merge: " + reads);
-        System.out.println("RELATED_LENGTH_COMPILED method=" + name + " headerLoads=" + reads + " ir=" + dump);
+        System.out.println("RELATED_LENGTH_COMPILED method=" + name + " headerLoads=" + reads);
     }
 
     private static void expectNull(int[] a, int[] b, boolean which) {

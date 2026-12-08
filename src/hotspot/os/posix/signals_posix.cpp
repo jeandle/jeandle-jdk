@@ -670,7 +670,7 @@ int JVM_HANDLE_XXX_SIGNAL(int sig, siginfo_t* info,
 #ifdef JEANDLE
     if (sig == SIGSEGV && info != nullptr && info->si_code > 0 && pc != nullptr &&
         jt != nullptr && jt->thread_state() == _thread_in_Java) {
-      address stub = jeandle_negative_null_continuation(pc, info->si_addr);
+      address stub = jeandle_negative_null_continuation(pc, PosixSignals::fault_address(info));
       if (stub != nullptr) {
         jt->set_saved_exception_pc(pc);
         os::Posix::ucontext_set_pc(uc, stub);

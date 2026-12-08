@@ -423,7 +423,8 @@ class JeandleIntrinsicLowering : public StackObj {
   llvm::Value* emit_vectorized_mismatch_medium(llvm::Value* a_addr,
                                                llvm::Value* b_addr,
                                                llvm::Value* byte_length,
-                                               llvm::Value* scale);
+                                               llvm::Value* scale,
+                                               uint64_t medium_path_limit);
   bool lower_hash_code(vmIntrinsics::ID id);
 };
 

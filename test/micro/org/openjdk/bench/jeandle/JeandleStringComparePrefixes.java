@@ -33,7 +33,7 @@ import org.openjdk.jmh.annotations.State;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @State(Scope.Thread)
 public class JeandleStringComparePrefixes {
-    @Param({"32", "64", "256"})
+    @Param({"32", "64", "256", "2048"})
     public int length;
 
     @Param({"LATIN1", "UTF16", "LU", "UL"})

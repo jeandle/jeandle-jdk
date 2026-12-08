@@ -36,6 +36,10 @@ public class JeandleRelatedChecks extends JeandleCheckImprovements.MarkedInput {
     private int[] smallA;
     private int[] smallB;
     private int cursor;
+    private int leftSample;
+    private int rightSample;
+    private record Row(int value) {}
+    private Row[] rows;
 
     @Setup
     public void setup() {
@@ -44,6 +48,8 @@ public class JeandleRelatedChecks extends JeandleCheckImprovements.MarkedInput {
         b = new int[3 * count + 7];
         squareValues = new int[count];
         for (int i = 0; i < count; i++) squareValues[i] = 7 * i + 3;
+        rows = new Row[count];
+        for (int i = 0; i < count; i++) rows[i] = new Row(i);
         smallA = new int[8];
         smallB = new int[8];
         for (int i = 0; i < a.length; i++) a[i] = i * 7 + 3;
@@ -151,6 +157,78 @@ public class JeandleRelatedChecks extends JeandleCheckImprovements.MarkedInput {
     @Benchmark
     public int unequalLengthFallback() {
         return equalCycle(a, b, count);
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int floorModLookup(int[] values, int key) {
+        return values.length == 0 ? 0 : values[Math.floorMod(key, values.length)];
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public void sampleLeft(int value) {
+        leftSample = value;
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public void sampleRight(int value) {
+        rightSample = value;
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public void updateSelected(int[] values, int index, int length) {
+        values[index] = length + (leftSample ^ rightSample);
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public int checkedPair(int[] left, int[] right, boolean first, int i, int j) {
+        int[] chosen;
+        int index;
+        int length;
+        if (first) {
+            sampleLeft(left[i]);
+            chosen = left;
+            index = i;
+            length = left.length;
+        } else {
+            sampleRight(right[j]);
+            chosen = right;
+            index = j;
+            length = right.length;
+        }
+        updateSelected(chosen, index, length);
+        return chosen[index] + length;
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int validatedLookup(Row[] source, int slot) {
+        Row[] copy = new Row[source.length];
+        for (int i = 0; i < copy.length; ++i) {
+            Row row = source[i];
+            if (row == null) return -1;
+            copy[i] = row;
+        }
+        if (slot < 0 || slot >= copy.length) return -3;
+        try {
+            return copy[slot].value;
+        } catch (NullPointerException ex) {
+            return -2;
+        }
+    }
+
+    @Benchmark
+    public int snapshot() {
+        return validatedLookup(rows, ++cursor & (count - 1));
+    }
+
+    @Benchmark
+    public int floorModIndex() {
+        return floorModLookup(a, ++cursor * 0x9e3779b9);
+    }
+
+    @Benchmark
+    public int pairedIndex() {
+        int i = ++cursor;
+        return checkedPair(a, b, (i & 1) == 0, i & 7, (i >>> 2) & 7);
     }
 
     @Benchmark

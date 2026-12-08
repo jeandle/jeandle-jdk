@@ -28,6 +28,8 @@
  *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+JeandleDumpIR
  *      -XX:CompileThreshold=100000000 -XX:-OmitStackTraceInFastThrow
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestResidualCheckProofs::test*
+ *      -XX:CompileCommand=compileonly,java.lang.Math::floorMod
+ *      -XX:CompileCommand=inline,java.lang.Math::floorMod
  *      compiler.jeandle.checks.TestResidualCheckProofs
  */
 package compiler.jeandle.checks;
@@ -91,6 +93,11 @@ public class TestResidualCheckProofs {
     public static int testModulo(int[] a, int i, int divisor) {
         if (i < 0 || divisor <= 0 || a.length < divisor) return 0;
         return a[i % divisor];
+    }
+
+    public static int testFloorMod(int[] values, int dividend) {
+        if (values.length == 0) return -1;
+        return values[Math.floorMod(dividend, values.length)];
     }
 
     public static int testUnsignedModulo(int[] a, int i, int divisor) {
@@ -169,6 +176,7 @@ public class TestResidualCheckProofs {
                 testShortProfiledSquares(a, 2);
                 testBoundedStride(a, 120, 1 + repeat % 7);
                 testWideEnd(a, 120L);
+                testFloorMod(a, repeat % 2 == 0 ? repeat : -repeat);
             }
             Asserts.assertFalse(WB.isMethodCompiled(TestResidualCheckProofs.class.getDeclaredMethod(
                     "testProfiledSquares", int[].class, int.class)), "normal training is interpreted");
@@ -179,6 +187,21 @@ public class TestResidualCheckProofs {
             Asserts.assertEQ(WB.getBooleanVMFlag("UseCompiler"), Boolean.valueOf(useCompiler),
                     "compiler restored after training");
         }
+        Method floorMod = compiled("testFloorMod", int[].class, int.class);
+        String floorIR = CheckLoopShape.ordinaryRoot(floorMod);
+        Asserts.assertTrue(floorIR.lines().anyMatch(line -> line.contains("load atomic i32")
+                && line.contains("%array_element_address")), "compiled element access");
+        Asserts.assertFalse(floorIR.contains("i32 -26") || floorIR.contains("[ -26,"),
+                "floorMod index has no range trap");
+        for (int size : new int[] {1, 3, 17, 1024}) {
+            int[] values = java.util.Arrays.copyOf(a, size);
+            for (int key : new int[] {Integer.MIN_VALUE, -size, -1, 0, size, Integer.MAX_VALUE}) {
+                int index = (int) (((long) key % size + size) % size);
+                Asserts.assertEquals(testFloorMod(values, key), values[index]);
+            }
+        }
+        Asserts.assertEquals(testFloorMod(new int[0], -1), -1);
+        expect(NullPointerException.class, () -> testFloorMod(null, 0));
         Method profiled = compiled("testProfiledSquares", int[].class, int.class);
         Method shortProfiled = compiled("testShortProfiledSquares", int[].class, int.class);
         // Exercise the compiled residual loop beyond the short training profile.

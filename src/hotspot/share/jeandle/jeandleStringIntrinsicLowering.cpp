@@ -23,6 +23,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
+#include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "jeandle/jeandleAbstractInterpreter.hpp"
 #include "jeandle/jeandleType.hpp"
 #include "jeandle/jeandleUtils.hpp"
@@ -83,6 +84,11 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
     return false;
   }
 
+  if (llvm::StringRef(op) == "jeandle.string_compare" &&
+      !has_definition("jeandle.string_compare_remaining")) {
+    return false;
+  }
+
   llvm::IRBuilder<>& b = _interp->_ir_builder;
   ciSignature* sig = _target->signature();
   const int nargs = sig->count();
@@ -132,6 +138,11 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
   bool allocate = false;
   llvm::Value* allocation_length = nullptr;
   llvm::Value* equal_lengths = nullptr;
+  llvm::Value* compare_complete = nullptr;
+  llvm::Value* compare_length_difference = nullptr;
+  llvm::Value* compare_count = nullptr;
+  std::optional<llvm::OperandBundleDef> compare_state;
+  llvm::ConstantInt* compare_batch = nullptr;
 
   switch (id) {
     case vmIntrinsics::_equalsL:
@@ -154,7 +165,27 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
       const bool b_utf16 = id == vmIntrinsics::_compareToU || id == vmIntrinsics::_compareToLU;
       llvm::Value* a_count = length(args[0], a_utf16);
       llvm::Value* b_count = length(args[1], b_utf16);
-      operands = {args[0], a_count, args[1], b_count,
+      // Bound the inline leaf's work even when the arrays are very large.
+      // A later poll can restart this read-only operation at the invoke BCI.
+      JeandlePreserveReexecuteState reexecute_scope(_interp);
+      _interp->_should_reexecute = true;
+      compare_state.emplace(_interp->create_current_deopt_bundle());
+      // Bulk loops advance at least 16 code units per iteration. The
+      // scalar tail can take up to three iterations on the final batch.
+      uint64_t interval = llvm::jeandle::getLoopStripMiningIter();
+      unsigned batch = 1024;
+      if (interval != 0 && interval < batch / 16) {
+        batch = checked_cast<unsigned>(interval < 3 ? interval : interval * 16);
+      }
+      compare_batch = b.getInt32(batch);
+      compare_count = b.CreateBinaryIntrinsic(llvm::Intrinsic::umin, a_count, b_count);
+      llvm::Value* prefix = b.CreateBinaryIntrinsic(llvm::Intrinsic::umin, compare_count, compare_batch);
+      compare_complete = b.CreateICmpULE(compare_count, compare_batch);
+      if (a_utf16 == b_utf16) {
+        compare_complete = b.CreateOr(compare_complete, b.CreateICmpEQ(args[0], args[1]));
+      }
+      compare_length_difference = b.CreateSub(a_count, b_count);
+      operands = {args[0], prefix, args[1], prefix,
                   b.getInt32((a_utf16 ? 1 : 0) | (b_utf16 ? 2 : 0))};
       break;
     }
@@ -336,6 +367,24 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
   annotate_call(call, attrs);
   apply_memory_attr(call, attrs);
   llvm::Value* result = call;
+  if (compare_complete != nullptr) {
+    llvm::Value* mismatch = b.CreateICmpNE(call, b.getInt32(0));
+    llvm::BasicBlock* fast = b.GetInsertBlock();
+    llvm::BasicBlock* rest = llvm::BasicBlock::Create(*_interp->_context, "string_compare_remaining",
+                                                       _interp->_llvm_func);
+    llvm::BasicBlock* merge = llvm::BasicBlock::Create(*_interp->_context, "string_compare_done",
+                                                        _interp->_llvm_func);
+    b.CreateCondBr(b.CreateOr(compare_complete, mismatch), merge, rest);
+    b.SetInsertPoint(rest);
+    llvm::CallInst* remaining = _interp->call_java_op("jeandle.string_compare_remaining",
+        {args[0], args[1], compare_count, compare_batch, operands[4]}, {*compare_state});
+    b.CreateBr(merge);
+    b.SetInsertPoint(merge);
+    llvm::PHINode* diff = b.CreatePHI(b.getInt32Ty(), 2, "string_compare_difference");
+    diff->addIncoming(call, fast);
+    diff->addIncoming(remaining, rest);
+    result = b.CreateSelect(b.CreateICmpEQ(diff, b.getInt32(0)), compare_length_difference, diff);
+  }
   if (equal_lengths != nullptr) {
     result = b.CreateAnd(result, b.CreateZExt(equal_lengths, b.getInt32Ty()));
   }

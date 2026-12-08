@@ -761,6 +761,8 @@ entry:
 }
 
 declare hotspotcc ptr @jeandle.current_thread()
+declare hotspotcc void @jeandle.safepoint_poll()
+declare i32 @llvm.umin.i32(i32, i32)
 declare hotspotcc ptr addrspace(1) @new_array(ptr, i32, ptr)
 declare hotspotcc void @SharedRuntime_register_finalizer(ptr, ptr addrspace(1))
 
@@ -1794,6 +1796,38 @@ entry:
   %bu = icmp ne i32 %bbit, 0
   %result = call hotspotcc i32 @jeandle.string_compare_data(ptr addrspace(1) %ap, i32 %aCount, ptr addrspace(1) %bp, i32 %bCount, i1 %au, i1 %bu)
   ret i32 %result
+}
+
+; The first batch has matched. Poll before each remaining batch and derive
+; both data addresses from their Java array bases in address space 1.
+define private hotspotcc i32 @jeandle.string_compare_remaining(ptr addrspace(1) noundef nonnull %a, ptr addrspace(1) noundef nonnull %b, i32 %count, i32 %batch, i32 %encoding) noinline optnone nounwind "lower-phase"="1" {
+entry:
+  %base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.byte
+  %ashift = and i32 %encoding, 1
+  %bshift = lshr i32 %encoding, 1
+  %au = icmp ne i32 %ashift, 0
+  %bu = icmp ne i32 %bshift, 0
+  br label %chunk
+chunk:
+  %start = phi i32 [ %batch, %entry ], [ %end, %matched ]
+  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"() ]
+  %ap = getelementptr i8, ptr addrspace(1) %a, i32 %base
+  %bp = getelementptr i8, ptr addrspace(1) %b, i32 %base
+  %ao = shl i32 %start, %ashift
+  %bo = shl i32 %start, %bshift
+  %ad = getelementptr i8, ptr addrspace(1) %ap, i32 %ao
+  %bd = getelementptr i8, ptr addrspace(1) %bp, i32 %bo
+  %remaining = sub nuw i32 %count, %start
+  %size = call i32 @llvm.umin.i32(i32 %remaining, i32 %batch)
+  %diff = call hotspotcc i32 @jeandle.string_compare_data(ptr addrspace(1) %ad, i32 %size, ptr addrspace(1) %bd, i32 %size, i1 %au, i1 %bu)
+  %equal = icmp eq i32 %diff, 0
+  br i1 %equal, label %matched, label %done
+matched:
+  %end = add nuw i32 %start, %size
+  %more = icmp ult i32 %end, %count
+  br i1 %more, label %chunk, label %done
+done:
+  ret i32 %diff
 }
 
 
@@ -4453,21 +4487,17 @@ first.different:
   ret i32 %first.diff
 encoding.dispatch:
   %utf16 = or i1 %au, %bu
-  br i1 %utf16, label %vector.check, label %latin.check
-latin.check:
-  %latin.pos = phi i32 [ 0, %encoding.dispatch ], [ %latin.next, %latin.advance ], [ %latin64.next, %latin64.advance ]
-  %latin.remaining = sub i32 %n, %latin.pos
-  %latin.wide = icmp uge i32 %latin.remaining, 32
-  br i1 %latin.wide, label %latin.width64, label %vector.check
-latin.width64:
-  ; The 64-byte tier is gated on a constant global so the optimizer removes it
-  ; entirely on targets without AVX-512 VL+BW vectors.
-  %latin.avx512 = load i1, ptr @VM_Version.string_vector_512bit
-  %latin.fits64 = icmp uge i32 %latin.remaining, 64
-  %latin.use64 = and i1 %latin.avx512, %latin.fits64
-  br i1 %latin.use64, label %latin64.load, label %latin.load
+  %avx512 = load i1, ptr @VM_Version.string_vector_512bit
+  br i1 %utf16, label %wide.dispatch, label %latin.dispatch
+latin.dispatch:
+  %blocks64 = lshr i32 %n, 6
+  %fits64 = icmp ne i32 %blocks64, 0
+  %use64 = and i1 %avx512, %fits64
+  br i1 %use64, label %latin64.load, label %latin32.check
 latin64.load:
-  %latin64.off = zext i32 %latin.pos to i64
+  %block64 = phi i32 [ 0, %latin.dispatch ], [ %next64, %latin64.advance ]
+  %latin64.pos = shl i32 %block64, 6
+  %latin64.off = zext i32 %latin64.pos to i64
   %latin64.ap = getelementptr i8, ptr addrspace(1) %a, i64 %latin64.off
   %latin64.bp = getelementptr i8, ptr addrspace(1) %b, i64 %latin64.off
   %latin64.va = load <64 x i8>, ptr addrspace(1) %latin64.ap, align 1
@@ -4482,7 +4512,7 @@ latin64.diff:
   ; the stack, whose store-to-load forwarding stalls on mid-block lanes. The
   ; bytes are in the same cache lines the window loads just touched.
   %latin64.lane = call hotspotcc i32 @jeandle.string_first_lane64(<64 x i1> %latin64.neq)
-  %latin64.mismatch = add i32 %latin.pos, %latin64.lane
+  %latin64.mismatch = add i32 %latin64.pos, %latin64.lane
   %latin64.mismatch64 = zext i32 %latin64.mismatch to i64
   %latin64.ca.ptr = getelementptr i8, ptr addrspace(1) %a, i64 %latin64.mismatch64
   %latin64.cb.ptr = getelementptr i8, ptr addrspace(1) %b, i64 %latin64.mismatch64
@@ -4493,9 +4523,21 @@ latin64.diff:
   %latin64.result = sub i32 %latin64.ca, %latin64.cb
   ret i32 %latin64.result
 latin64.advance:
-  %latin64.next = add i32 %latin.pos, 64
-  br label %latin.check
+  %next64 = add nuw i32 %block64, 1
+  %more64 = icmp ne i32 %next64, %blocks64
+  br i1 %more64, label %latin64.load, label %latin32.check
+latin32.check:
+  %end64 = and i32 %n, -64
+  %tail64 = and i32 %n, 63
+  %base32 = select i1 %avx512, i32 %end64, i32 0
+  %len32 = select i1 %avx512, i32 %tail64, i32 %n
+  %blocks32 = lshr i32 %len32, 5
+  %fits32 = icmp ne i32 %blocks32, 0
+  br i1 %fits32, label %latin.load, label %after32
 latin.load:
+  %block32 = phi i32 [ 0, %latin32.check ], [ %next32, %latin.advance ]
+  %off32 = shl i32 %block32, 5
+  %latin.pos = add i32 %base32, %off32
   %latin.offset = zext i32 %latin.pos to i64
   %latin.ap = getelementptr i8, ptr addrspace(1) %a, i64 %latin.offset
   %latin.bp = getelementptr i8, ptr addrspace(1) %b, i64 %latin.offset
@@ -4519,22 +4561,17 @@ latin.diff:
   %latin.result = sub i32 %latin.ca, %latin.cb
   ret i32 %latin.result
 latin.advance:
-  %latin.next = add i32 %latin.pos, 32
-  br label %latin.check
-vector.check:
-  %pos = phi i32 [ 0, %encoding.dispatch ], [ %latin.pos, %latin.check ], [ %next, %vector.next ], [ %vw32.next, %vw32.repeat ]
-  %remaining = sub i32 %n, %pos
-  %wide = icmp uge i32 %remaining, 16
-  br i1 %wide, label %vw32.check, label %narrow.check
-vw32.check:
-  ; The 32-lane tier sits behind the 16-lane gate so sub-16 compares keep
-  ; their original dispatch depth.
-  %vw32.avx512 = load i1, ptr @VM_Version.string_vector_512bit
-  %vw32.fits = icmp uge i32 %remaining, 32
-  %vw32.use = and i1 %vw32.avx512, %vw32.fits
-  br i1 %vw32.use, label %vw32.a.select, label %vector.load
+  %next32 = add nuw i32 %block32, 1
+  %more32 = icmp ne i32 %next32, %blocks32
+  br i1 %more32, label %latin.load, label %after32
+wide.dispatch:
+  %wide.blocks = lshr i32 %n, 5
+  %wide.fits = icmp ne i32 %wide.blocks, 0
+  %wide.use = and i1 %avx512, %wide.fits
+  br i1 %wide.use, label %vw32.a.select, label %vector.check
 vw32.a.select:
-  %vw32.pos = phi i32 [ %pos, %vw32.check ], [ %vw32.next, %vw32.repeat ]
+  %vw32.block = phi i32 [ 0, %wide.dispatch ], [ %vw32.next, %vw32.repeat ]
+  %vw32.pos = shl i32 %vw32.block, 5
   br i1 %au, label %vw32.a.wide, label %vw32.a.narrow
 vw32.a.wide:
   %vw32.ap = getelementptr i16, ptr addrspace(1) %a, i32 %vw32.pos
@@ -4562,7 +4599,7 @@ vw32.cmp:
   %vw32.ne = icmp ne <32 x i16> %vw32.av, %vw32.bv
   %vw32.bits = bitcast <32 x i1> %vw32.ne to i32
   %vw32.any = icmp ne i32 %vw32.bits, 0
-  br i1 %vw32.any, label %vw32.diff, label %vw32.next.block
+  br i1 %vw32.any, label %vw32.diff, label %vw32.repeat
 vw32.diff:
   ; Scalar reload at the mismatch index; see latin64.diff for the rationale.
   ; load_char widens Latin1 lanes the same way the vector compare did.
@@ -4572,19 +4609,23 @@ vw32.diff:
   %vw32.cb = call hotspotcc i32 @jeandle.string_load_char(ptr addrspace(1) %b, i32 %vw32.mismatch, i1 %bu)
   %vw32.value = sub i32 %vw32.ca, %vw32.cb
   ret i32 %vw32.value
-vw32.next.block:
-  %vw32.next = add i32 %vw32.pos, 32
-  br label %vw32.repeat
 vw32.repeat:
-  ; Keep the full-width scan in its own bounded loop. A short remainder
-  ; returns to the existing width dispatch only when this tier is exhausted.
-  %vw32.left = sub i32 %n, %vw32.next
-  %vw32.more = icmp uge i32 %vw32.left, 32
-  br i1 %vw32.more, label %vw32.a.select, label %vector.check
-; Sub-16 remainders (short candidates in substring verification) compare one
-; 8-wide and then one 4-wide block instead of draining scalarly; the exact
-; difference value is recovered from the first mismatching lane.
+  %vw32.next = add nuw i32 %vw32.block, 1
+  %vw32.more = icmp ne i32 %vw32.next, %wide.blocks
+  br i1 %vw32.more, label %vw32.a.select, label %after32
+after32:
+  %end32 = and i32 %n, -32
+  %tail32 = and i32 %n, 31
+  br label %vector.check
+vector.check:
+  %base16 = phi i32 [ %end32, %after32 ], [ 0, %wide.dispatch ]
+  %len16 = phi i32 [ %tail32, %after32 ], [ %n, %wide.dispatch ]
+  %blocks16 = lshr i32 %len16, 4
+  %fits16 = icmp ne i32 %blocks16, 0
+  br i1 %fits16, label %vector.load, label %narrow.check
 narrow.check:
+  %pos = and i32 %n, -16
+  %remaining = and i32 %n, 15
   %has8 = icmp uge i32 %remaining, 8
   br i1 %has8, label %n8.a.select, label %narrow.check4
 n8.a.select:
@@ -4682,11 +4723,13 @@ n4.diff:
   %n4.value = sub i32 %n4.ca32, %n4.cb32
   ret i32 %n4.value
 n4.equal:
-  %pos4.done = add i32 %pos4v, 4
   br label %tail.check
 vector.load:
-  %va = call hotspotcc <16 x i16> @jeandle.string_load_vector(ptr addrspace(1) %a, i32 %pos, i1 %au)
-  %vb = call hotspotcc <16 x i16> @jeandle.string_load_vector(ptr addrspace(1) %b, i32 %pos, i1 %bu)
+  %block16 = phi i32 [ 0, %vector.check ], [ %next16, %vector.next ]
+  %off16 = shl i32 %block16, 4
+  %vpos = add i32 %base16, %off16
+  %va = call hotspotcc <16 x i16> @jeandle.string_load_vector(ptr addrspace(1) %a, i32 %vpos, i1 %au)
+  %vb = call hotspotcc <16 x i16> @jeandle.string_load_vector(ptr addrspace(1) %b, i32 %vpos, i1 %bu)
   %neq = icmp ne <16 x i16> %va, %vb
   %any = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %neq)
   br i1 %any, label %vector.diff, label %vector.next
@@ -4694,19 +4737,23 @@ vector.diff:
   ; Scalar reload at the mismatch index; see latin64.diff for the rationale.
   ; load_char widens Latin1 lanes the same way the vector compare did.
   %lane = call hotspotcc i32 @jeandle.string_first_lane(<16 x i1> %neq)
-  %mismatch = add i32 %pos, %lane
+  %mismatch = add i32 %vpos, %lane
   %ca.char = call hotspotcc i32 @jeandle.string_load_char(ptr addrspace(1) %a, i32 %mismatch, i1 %au)
   %cb.char = call hotspotcc i32 @jeandle.string_load_char(ptr addrspace(1) %b, i32 %mismatch, i1 %bu)
   %diff = sub i32 %ca.char, %cb.char
   ret i32 %diff
 vector.next:
-  %next = add i32 %pos, 16
-  br label %vector.check
+  %next16 = add nuw i32 %block16, 1
+  %more16 = icmp ne i32 %next16, %blocks16
+  br i1 %more16, label %vector.load, label %narrow.check
 tail.check:
-  %i = phi i32 [ %pos4v, %narrow.check4 ], [ %pos4.done, %n4.equal ], [ %i.next, %tail.next ]
-  %more = icmp ult i32 %i, %n
-  br i1 %more, label %tail.load, label %equal
+  %tail.base = and i32 %n, -4
+  %tail.count = and i32 %n, 3
+  %has.tail = icmp ne i32 %tail.count, 0
+  br i1 %has.tail, label %tail.load, label %equal
 tail.load:
+  %tail.index = phi i32 [ 0, %tail.check ], [ %tail.next.index, %tail.next ]
+  %i = add i32 %tail.base, %tail.index
   %a.char = call hotspotcc i32 @jeandle.string_load_char(ptr addrspace(1) %a, i32 %i, i1 %au)
   %b.char = call hotspotcc i32 @jeandle.string_load_char(ptr addrspace(1) %b, i32 %i, i1 %bu)
   %chars.eq = icmp eq i32 %a.char, %b.char
@@ -4715,8 +4762,9 @@ tail.diff:
   %scalar.diff = sub i32 %a.char, %b.char
   ret i32 %scalar.diff
 tail.next:
-  %i.next = add i32 %i, 1
-  br label %tail.check
+  %tail.next.index = add nuw i32 %tail.index, 1
+  %more = icmp ult i32 %tail.next.index, %tail.count
+  br i1 %more, label %tail.load, label %equal
 equal:
   %length.diff = sub i32 %ac, %bc
   ret i32 %length.diff

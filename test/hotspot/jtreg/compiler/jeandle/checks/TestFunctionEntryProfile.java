@@ -47,6 +47,7 @@ import jdk.test.whitebox.WhiteBox;
 
 public class TestFunctionEntryProfile {
     private static final WhiteBox WB = WhiteBox.getWhiteBox();
+    private static final int COUNT_LIMIT = 1 << 30; // InvocationCounter::count_limit
     private static int effects;
 
     public static int testCold(int value) {
@@ -97,7 +98,7 @@ public class TestFunctionEntryProfile {
         throw new AssertionError("missing target input: " + method.getName() + " osr=" + osr);
     }
 
-    private static void entryProfile(Method method, boolean osr, String ir, boolean expected) {
+    private static long entryProfile(Method method, boolean osr, String ir, boolean expected) {
         String stem = method.getDeclaringClass().getName().replace('.', '_') + "_" + method.getName();
         String header = ir.lines().filter(line -> line.startsWith("define ")
                 && line.contains(stem + "(") && line.contains(".root")
@@ -109,7 +110,27 @@ public class TestFunctionEntryProfile {
                     + " = !\\{!\"function_entry_count\", i64 (\\d+)\\}$").matcher(ir);
             Asserts.assertTrue(count.find(), "real entry-count node referenced by target root");
             long value = Long.parseLong(count.group(1));
-            Asserts.assertTrue(value > 1 && value < Integer.MAX_VALUE, "observed unsaturated entry count");
+            Asserts.assertTrue(value > 1 && value < COUNT_LIMIT, "observed unsaturated entry count: " + value);
+            return value;
+        }
+        return 0;
+    }
+
+    private static void checkCountLimits(Method method) throws Exception {
+        long threshold = WB.getIntxVMFlag("Tier4MinInvocationThreshold");
+        for (int count : new int[] {COUNT_LIMIT - 1, COUNT_LIMIT, COUNT_LIMIT + 1, Integer.MAX_VALUE}) {
+            WB.deoptimizeMethod(method);
+            // markMethodProfiled seeds the MDO invocation counter from this flag.
+            try {
+                WB.setIntxVMFlag("Tier4MinInvocationThreshold", count);
+                WB.markMethodProfiled(method);
+            } finally {
+                WB.setIntxVMFlag("Tier4MinInvocationThreshold", threshold);
+            }
+            Asserts.assertTrue(WB.enqueueMethodForCompilation(method, 4), "compile with count " + count);
+            boolean expected = count < COUNT_LIMIT;
+            long actual = entryProfile(method, false, input(method, false), expected);
+            Asserts.assertEquals(actual, expected ? (long) count : 0L, "entry metadata for count " + count);
         }
     }
 
@@ -140,8 +161,11 @@ public class TestFunctionEntryProfile {
         WB.enqueueMethodForCompilation(cold, 4);
         Asserts.assertTrue(WB.isMethodCompiled(cold), "cold ordinary target compiled");
         String coldInput = input(cold, false);
-        Asserts.assertEquals(testCold(7), 22);
         entryProfile(cold, false, coldInput, false);
+        if (profile) {
+            checkCountLimits(cold);
+        }
+        Asserts.assertEquals(testCold(7), 22);
 
         int[] a = new int[256];
         for (int i = 0; i < a.length; i++) a[i] = i * 37 + 11;
