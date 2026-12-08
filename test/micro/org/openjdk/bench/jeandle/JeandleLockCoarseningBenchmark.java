@@ -71,7 +71,7 @@ import org.openjdk.jmh.annotations.Warmup;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
 @Measurement(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
-@Fork(value = 1, jvmArgs = {"-XX:+UseJeandleCompiler"})
+@Fork(value = 1)
 @State(Scope.Benchmark)
 public class JeandleLockCoarseningBenchmark {
 
