@@ -58,8 +58,7 @@
           "select LLVM intrinsics/host libm for compile-time folding, "     \
           "accepting ulp-level differences and, for Math.pow, the "         \
           "documented deviation where pow(1.0, non-finite) and "            \
-          "pow(-1.0, +-inf) return 1.0 instead of the specified NaN "       \
-          "(pinned in TestPowDouble)")                                      \
+          "pow(-1.0, +-inf) return 1.0 instead of the specified NaN")       \
                                                                             \
   product(ccstr, JeandleLLVMOptions, nullptr,                               \
           "Additional LLVM command line options")                           \

@@ -514,6 +514,7 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
 
     // arraycopy
     case vmIntrinsics::_arraycopy:
+    case vmIntrinsics::_copyMemory:
     case vmIntrinsics::_clone:
     case vmIntrinsics::_copyOf:
     case vmIntrinsics::_copyOfRange:
@@ -1216,7 +1217,7 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     // agreement for compile-time constant folding: llvm.* lowers to the host
     // libm, whose results can differ from the fdlibm port by 1-2 ulp, and
     // llvm.pow additionally returns 1.0 instead of the specified NaN for
-    // pow(1.0, non-finite) and pow(-1.0, +-inf) (pinned in TestPowDouble).
+    // pow(1.0, non-finite) and pow(-1.0, +-inf).
     case vmIntrinsics::_dsin:
       return lower_dual_path_libm(llvm::Intrinsic::sin,
                                   "StubRoutines_dsin",
@@ -1539,6 +1540,8 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     // arraycopy
     case vmIntrinsics::_arraycopy:
       return lower_arraycopy();
+    case vmIntrinsics::_copyMemory:
+      return lower_unsafe_copy_memory();
     case vmIntrinsics::_clone:
       return lower_object_clone();
     case vmIntrinsics::_copyOf:
@@ -2609,6 +2612,32 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
     _interp->_jvm->push(desc.type, result);
   }
 
+  return true;
+}
+
+bool JeandleIntrinsicLowering::lower_unsafe_copy_memory() {
+  if (_target->is_static() || StubRoutines::unsafe_arraycopy() == nullptr) {
+    return false;
+  }
+
+  JeandleCompilation::current()->set_has_unsafe_access(true);
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Value* size = builder.CreateIntCast(
+      _interp->_jvm->lpop(), native_word_type(context), false);
+  llvm::Value* dst_offset = _interp->_jvm->lpop();
+  llvm::Value* dst = _interp->_jvm->apop();
+  llvm::Value* src_offset = _interp->_jvm->lpop();
+  llvm::Value* src = _interp->_jvm->apop();
+  _interp->_jvm->apop(); // Unsafe receiver, checked by invoke().
+
+  // Keep object identities visible to PEA until both bases are materialized.
+  // The phase-1 body brackets only the protected leaf copy with the unsafe flag.
+  // Expose null tests while high-level allocation non-null facts are available.
+  llvm::Value* src_is_null = builder.CreateIsNull(src, "unsafe_copy_src_native");
+  llvm::Value* dst_is_null = builder.CreateIsNull(dst, "unsafe_copy_dst_native");
+  _interp->call_java_op("jeandle.unsafe_copy_memory",
+                        {src, src_offset, dst, dst_offset, size, src_is_null, dst_is_null});
   return true;
 }
 

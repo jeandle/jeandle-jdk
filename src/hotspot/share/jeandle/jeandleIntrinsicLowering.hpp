@@ -204,6 +204,7 @@ class JeandleIntrinsicLowering : public StackObj {
   // Lower one Unsafe memory access after classification. Returns false when
   // the call must use the ordinary Java fallback.
   bool lower_unsafe_memory_access(vmIntrinsics::ID id);
+  bool lower_unsafe_copy_memory();
   bool lower_unsafe_atomic(vmIntrinsics::ID id);
   llvm::Value* emit_unsafe_atomic(llvm::Value* address,
                                   llvm::Value* offset,

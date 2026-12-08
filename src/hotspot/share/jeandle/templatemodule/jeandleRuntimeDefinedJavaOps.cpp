@@ -106,6 +106,77 @@ DEF_JAVA_OP(current_thread, 0, llvm::PointerType::get(context, llvm::jeandle::Ad
   ir_builder.CreateRet(current_thread_ptr);
 JAVA_OP_END
 
+// Materialize the object bases before exposing the dispatcher and unsafe flag
+// stores. PEA treats this phase-1 operation as a conservative escaping call.
+// TODO: Investigate lowering after RS4GC to form raw addresses next to a single
+// protected leaf call and avoid address-space dispatch. Keep heap bases visible
+// to GC until then, without letting raw derived addresses cross a safepoint.
+DEF_JAVA_OP(unsafe_copy_memory, 1, llvm::Type::getVoidTy(context),
+            llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),
+            llvm::Type::getInt64Ty(context),
+            llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),
+            llvm::Type::getInt64Ty(context),
+            llvm::IntegerType::get(context, BitsPerWord),
+            llvm::Type::getInt1Ty(context), llvm::Type::getInt1Ty(context))
+  llvm::Value* src = func->getArg(0);
+  llvm::Value* src_offset = func->getArg(1);
+  llvm::Value* dst = func->getArg(2);
+  llvm::Value* dst_offset = func->getArg(3);
+  llvm::Value* size = func->getArg(4);
+  llvm::Value* src_is_null = func->getArg(5);
+  llvm::Value* dst_is_null = func->getArg(6);
+  llvm::CallInst* thread = ir_builder.CreateCall(template_module.getFunction("jeandle.current_thread"));
+  thread->setCallingConv(llvm::CallingConv::Hotspot_JIT);
+  llvm::Value* flag = ir_builder.CreateInBoundsGEP(
+      ir_builder.getInt8Ty(), thread,
+      ir_builder.getInt32(in_bytes(JavaThread::doing_unsafe_access_offset())),
+      "unsafe_copy_flag");
+  llvm::Value* native_src = ir_builder.CreateIntToPtr(src_offset, ir_builder.getPtrTy());
+  llvm::Value* native_dst = ir_builder.CreateIntToPtr(dst_offset, ir_builder.getPtrTy());
+  // Heap-derived addresses stay in the GC address space through O3 and RS4GC.
+  llvm::Value* heap_src = ir_builder.CreateGEP(ir_builder.getInt8Ty(), src, src_offset);
+  llvm::Value* heap_dst = ir_builder.CreateGEP(ir_builder.getInt8Ty(), dst, dst_offset);
+  llvm::BasicBlock* native_src_bb = llvm::BasicBlock::Create(context, "native_src", func);
+  llvm::BasicBlock* heap_src_bb = llvm::BasicBlock::Create(context, "heap_src", func);
+  llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(context, "done", func);
+  ir_builder.CreateCondBr(src_is_null, native_src_bb, heap_src_bb);
+
+  auto emit_copy = [&](llvm::BasicBlock* source_bb, llvm::Value* source,
+                       llvm::FunctionCallee native_dst_callee,
+                       llvm::FunctionCallee heap_dst_callee) {
+    ir_builder.SetInsertPoint(source_bb);
+    llvm::BasicBlock* native_dst_bb = llvm::BasicBlock::Create(context, "native_dst", func);
+    llvm::BasicBlock* heap_dst_bb = llvm::BasicBlock::Create(context, "heap_dst", func);
+    ir_builder.CreateCondBr(dst_is_null, native_dst_bb, heap_dst_bb);
+    auto emit_leaf = [&](llvm::BasicBlock* block, llvm::Value* destination,
+                         llvm::FunctionCallee callee) {
+      ir_builder.SetInsertPoint(block);
+      // The signal handler observes both volatile writes around the protected stub.
+      ir_builder.CreateStore(ir_builder.getInt8(1), flag, true);
+      // TODO: Refine the leaf's byte-range memory effects to reduce caller
+      // reloads around small copies. Prove the heap/native alias conditions
+      // and account for overlap, TLS flag accesses, debug stub counters and
+      // fault recovery before narrowing effects; argmemonly is not unconditional.
+      llvm::CallInst* call = ir_builder.CreateCall(callee, {source, destination, size});
+      call->setCallingConv(llvm::CallingConv::C);
+      call->setDoesNotThrow();
+      call->addFnAttr(llvm::Attribute::get(context, "gc-leaf-function"));
+      ir_builder.CreateStore(ir_builder.getInt8(0), flag, true);
+      ir_builder.CreateBr(done_bb);
+    };
+    emit_leaf(native_dst_bb, native_dst, native_dst_callee);
+    emit_leaf(heap_dst_bb, heap_dst, heap_dst_callee);
+  };
+  emit_copy(native_src_bb, native_src,
+            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_callee(template_module),
+            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_native_heap_callee(template_module));
+  emit_copy(heap_src_bb, heap_src,
+            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_heap_native_callee(template_module),
+            JeandleRuntimeRoutine::StubRoutines_unsafe_arraycopy_heap_heap_callee(template_module));
+  ir_builder.SetInsertPoint(done_bb);
+  ir_builder.CreateRetVoid();
+JAVA_OP_END
+
 static void emit_allocation_prefetch_loop(llvm::IRBuilder<>& builder,
                                           llvm::Function* function,
                                           llvm::Value* start,
@@ -1158,6 +1229,7 @@ bool RuntimeDefinedJavaOps::define_all(llvm::Module& template_module) {
 
   // Define all runtime defined JavaOps:
   define_current_thread(template_module);
+  define_unsafe_copy_memory(template_module);
   define_allocation_prefetch(template_module);
   define_zero_half_heap_word(template_module);
   define_zero_heap_words(template_module);
