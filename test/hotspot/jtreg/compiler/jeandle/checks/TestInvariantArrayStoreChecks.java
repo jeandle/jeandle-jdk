@@ -238,16 +238,23 @@ public class TestInvariantArrayStoreChecks {
                 if (reachable(other, edges).contains(block)) cycle.add(other);
             }
             boolean cyclic = edges.get(block).stream().anyMatch(next -> reachable(next, edges).contains(block));
-            long branches = cycle.stream().flatMap(b -> blocks.get(b).stream())
-                    .filter(line -> line.startsWith("br i1 ")).count();
-            boolean hasPoll = cycle.stream().flatMap(b -> blocks.get(b).stream())
-                    .anyMatch(line -> line.contains("@llvm.experimental.gc.statepoint"));
-            if (cyclic && !hasPoll) {
-                Asserts.assertEquals(branches, 1L, "every finite main store loop has only its latch: " + block);
+            // A zero strip-mining interval retains the poll in a long store
+            // loop. Its request edge can enter the handler on every iteration.
+            boolean otherCall = cycle.stream().flatMap(b -> blocks.get(b).stream())
+                    .anyMatch(line -> line.contains("@llvm.experimental.gc.statepoint")
+                            && !line.contains("@safepoint_handler,"));
+            long branches = cycle.stream().filter(b ->
+                    blocks.get(b).stream().anyMatch(line -> line.startsWith("br i1 "))
+                    && !(blocks.get(b).stream().anyMatch(line -> line.contains("load volatile i64, ptr addrspace(2)"))
+                            && edges.get(b).stream().anyMatch(succ -> blocks.get(succ).stream()
+                                    .anyMatch(line -> line.contains("@llvm.experimental.gc.statepoint")
+                                            && line.contains("@safepoint_handler,"))))).count();
+            if (cyclic && !otherCall) {
+                Asserts.assertEquals(branches, 1L, "main store loop must have only its latch and poll: " + block);
                 mainLoops++;
             }
         }
-        Asserts.assertTrue(mainLoops > 0, "reachable finite reference-store main loop");
+        Asserts.assertTrue(mainLoops > 0, "reachable reference-store main loop containing only its latch and polling test");
     }
 
     public static void main(String[] args) throws Exception {

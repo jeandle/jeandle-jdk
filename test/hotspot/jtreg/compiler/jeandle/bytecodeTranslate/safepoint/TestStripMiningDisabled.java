@@ -51,9 +51,8 @@ import jdk.test.lib.process.ProcessTools;
  *
  *  - A zero Jeandle budget removes SafepointStripMining from the pipeline,
  *    while a nonzero budget runs it regardless of the C2 flag.
- *  - The strict INT_MAX backedge threshold keeps the runtime-bound pre-test
- *    int loop and the exact-boundary loop polling, while deleting the loop
- *    whose constant maximum is immediately below the threshold.
+ *  - With batching disabled, loops whose maximum exceeds the short-loop
+ *    budget keep polling, including loops with an int induction variable.
  *  - The constant loop becomes deopt-state-only and is deleted atomically by
  *    loop-deletion-prep. Runtime-bound long loops keep one poll (a retained poll cut).
  *
@@ -275,25 +274,24 @@ public class TestStripMiningDisabled {
     }
 
     private static void checkDisabledStructural(String out, String variant) {
-        // The runtime-bound pre-test int loop has a maximum of INT_MAX
-        // backedges, below the full 32-bit iteration-range threshold.
+        // Runtime int bounds can exceed the allowed interval between polls.
         String intSuffix = CLASS + "_countedIntRuntimeBound";
         checkPipelineShape(out, intSuffix, variant);
-        Asserts.assertEquals(pollsInEarlyAfter(out, intSuffix), 1,
-            variant + ": " + intSuffix + ": bounded int loop must leave only its return poll");
+        Asserts.assertEquals(pollsInEarlyAfter(out, intSuffix), 2,
+            variant + ": " + intSuffix + ": runtime-bound int loop must retain both loop and return polls");
 
-        // Both signed-maximum boundaries lie within the full 32-bit policy.
+        // Both signed-maximum boundaries exceed the short-loop budget.
         // The false runtime guard avoids executing billions of iterations
         // without making the branch constant during compilation.
         String belowSuffix = CLASS + "_countedIntBelowExclusiveLimit";
         checkPipelineShape(out, belowSuffix, variant);
-        Asserts.assertEquals(pollsInEarlyAfter(out, belowSuffix), 1,
-            variant + ": " + belowSuffix + ": below-limit loop must leave only the return poll");
+        Asserts.assertEquals(pollsInEarlyAfter(out, belowSuffix), 2,
+            variant + ": " + belowSuffix + ": below-INT_MAX loop must retain both loop and return polls");
 
         String atSuffix = CLASS + "_countedIntAtExclusiveLimit";
         checkPipelineShape(out, atSuffix, variant);
-        Asserts.assertEquals(pollsInEarlyAfter(out, atSuffix), 1,
-            variant + ": " + atSuffix + ": signed-maximum loop must leave only its return poll");
+        Asserts.assertEquals(pollsInEarlyAfter(out, atSuffix), 2,
+            variant + ": " + atSuffix + ": INT_MAX loop must retain both loop and return polls");
 
         // Constant-bounded int loop: its live recurrence is needed only by the
         // loop poll's deopt state, so deletion prep removes the loop and poll
@@ -316,20 +314,20 @@ public class TestStripMiningDisabled {
 
     private static void checkDisabledTrace(String out, String variant) {
         String intSuffix = CLASS + "_countedIntRuntimeBound";
-        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, intSuffix, "retained-poll-cut (kept 0 of 1)"),
-            variant + ": " + intSuffix + ": proven full int range must delete its loop poll");
+        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, intSuffix, "retained-poll-cut (kept 1 of 1)"),
+            variant + ": " + intSuffix + ": runtime-bound int loop must keep its loop poll");
         // Match the pass-header prefix to distinguish mining from cleanup.
         Asserts.assertFalse(IRDumpParser.traceChunkContains(out, intSuffix, "strip-mining<"),
             variant + ": " + intSuffix + ": the strip-mining pass must not run when disabled");
 
         String belowSuffix = CLASS + "_countedIntBelowExclusiveLimit";
         Asserts.assertTrue(IRDumpParser.traceChunkContains(out, belowSuffix,
-                "retained-poll-cut (kept 0 of 1)"),
-            variant + ": " + belowSuffix + ": below-limit loop must delete its loop poll");
+                "retained-poll-cut (kept 1 of 1)"),
+            variant + ": " + belowSuffix + ": below-INT_MAX loop must keep its loop poll");
 
         String atSuffix = CLASS + "_countedIntAtExclusiveLimit";
-        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, atSuffix, "retained-poll-cut (kept 0 of 1)"),
-            variant + ": " + atSuffix + ": signed-maximum loop must delete its loop poll");
+        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, atSuffix, "retained-poll-cut (kept 1 of 1)"),
+            variant + ": " + atSuffix + ": INT_MAX loop must keep its loop poll");
 
         String constSuffix = CLASS + "_countedConst5000";
         Asserts.assertTrue(IRDumpParser.traceChunkContains(out, constSuffix,

@@ -33,11 +33,15 @@
 #include "ci/ciKlass.hpp"
 #include "ci/ciObjArrayKlass.hpp"
 #include "ci/ciType.hpp"
+#include "code/codeCache.hpp"
+#include "code/compiledMethod.hpp"
+#include "code/exceptionHandlerTable.hpp"
 #include "compiler/abstractCompiler.hpp"
 #include "compiler/compilerThread.hpp"
 #include "gc/shared/gc_globals.hpp"
 #include "oops/instanceKlass.hpp"
 #include "oops/objArrayKlass.hpp"
+#include "runtime/os.hpp"
 #include "runtime/thread.hpp"
 
 void attach_allocation_result_attrs(llvm::CallBase* call) {
@@ -270,6 +274,22 @@ std::string JeandleFuncSig::root_method_name(ciMethod* method, bool is_osr_entry
     signature = "__jeandle_osr." + signature;
   }
   return signature;
+}
+
+address jeandle_negative_null_continuation(address pc, void* fault_address) {
+  intptr_t offset = reinterpret_cast<intptr_t>(fault_address);
+  if (offset >= 0 || offset <= -static_cast<intptr_t>(os::vm_page_size())) {
+    return nullptr;
+  }
+  // LLVM accepts displacements on both sides of zero. Only recover a high
+  // address fault when this exact instruction has a Jeandle fault-map entry.
+  CodeBlob* cb = CodeCache::find_blob(pc);
+  if (cb == nullptr || !cb->is_nmethod() || !cb->is_compiled_by_jeandle()) {
+    return nullptr;
+  }
+  CompiledMethod* cm = cb->as_compiled_method();
+  uint handler = ImplicitExceptionTable(cm).continuation_offset(pc - cm->code_begin());
+  return handler == 0 ? nullptr : cm->code_begin() + handler;
 }
 
 bool is_jeandle_compiler_thread(Thread* t) {

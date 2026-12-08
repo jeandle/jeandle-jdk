@@ -22,7 +22,7 @@
 #define SHARE_JEANDLE_ABSTRACT_INTERPRETER_HPP
 
 #include "jeandle/__llvmHeadersBegin__.hpp"
-#include "llvm/IR/BasicBlock.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/IRBuilder.h"
@@ -362,12 +362,12 @@ class JeandleAbstractInterpreter : public StackObj {
   struct LoopCheckEntry {
     JeandleBasicBlock* header;
     JeandleBasicBlock* predecessor;
-    llvm::SmallVector<JeandleBasicBlock*, 8> blocks;
     int resume_bci;
     uint64_t count;
     bool open;
   };
   llvm::SmallVector<LoopCheckEntry, 8> _loop_check_entries;
+  llvm::DenseMap<JeandleBasicBlock*, unsigned> _loop_check_entry_for_block;
 
   void prepare_loop_check_entries();
   llvm::BasicBlock* create_loop_check_entry(JeandleBasicBlock* header, JeandleBasicBlock* predecessor,

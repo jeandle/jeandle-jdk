@@ -108,3 +108,18 @@ original exceptions and partial effects without new deoptimization states.
 The pass versions at most four loops per function, each at most 200 instructions
 and eight candidate checks. Both versions are marked to prevent repeated cloning.
 Use `-jeandle-affine-check-versioning=false` to disable this complementary stage.
+
+### Safepoint verification
+
+With strip mining disabled, Jeandle can remove the last loop poll from an
+innermost loop with a proven bound of at most 1000 iterations. With strip
+mining enabled, `JeandleLoopStripMiningIter` sets this bound and the batch size.
+Finite empty loops can also be deleted together with their polls.
+
+Pass `-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal` to
+verify backedge coverage both after poll transformations and after O3, before
+statepoint rewriting. The final pass checks the lowered poll-word test and
+its handler edge. A loop with no proof, including one whose bound O3 has
+obscured, or exhausted analysis work causes strict verification to fail.
+Use `warn` to collect diagnostics. By default debug builds run the high-tier
+checks in fatal mode. Release builds leave verification off.

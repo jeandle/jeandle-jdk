@@ -25,14 +25,14 @@
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
  * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+JeandleDumpIR
- *      -XX:+UseSerialGC -XX:LoopStripMiningIter=0 -XX:-UseOnStackReplacement
+ *      -XX:+UseSerialGC -XX:JeandleLoopStripMiningIter=8192 -XX:-UseOnStackReplacement
  *      -XX:-OmitStackTraceInFastThrow
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestPostPollIndexChecks::test*
  *      -XX:CompileCommand=dontinline,compiler.jeandle.checks.TestPostPollIndexChecks::mutate
  *      compiler.jeandle.checks.TestPostPollIndexChecks
  * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+JeandleDumpIR
- *      -XX:+UseSerialGC -XX:LoopStripMiningIter=0 -XX:-UseOnStackReplacement
+ *      -XX:+UseSerialGC -XX:JeandleLoopStripMiningIter=8192 -XX:-UseOnStackReplacement
  *      -XX:-JeandleDoPEA -XX:-OmitStackTraceInFastThrow
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestPostPollIndexChecks::test*
  *      -XX:CompileCommand=dontinline,compiler.jeandle.checks.TestPostPollIndexChecks::mutate
@@ -50,14 +50,14 @@ public class TestPostPollIndexChecks {
     static int partial;
 
     public static int testOffset(int[] array, Holder holder, int count) {
-        int n = Math.min(count, array.length);
+        int n = Math.min(4096, Math.min(count, array.length));
         int sum = 0;
         for (int i = 0; i < n; ++i) sum += array[i + holder.offset];
         return sum;
     }
 
     public static int testMutating(int[] array, Holder holder, int count, int trigger, int next) {
-        int n = Math.min(count, array.length);
+        int n = Math.min(4096, Math.min(count, array.length));
         int sum = 0;
         for (int i = 0; i < n; ++i) {
             mutate(holder, i, trigger, next);

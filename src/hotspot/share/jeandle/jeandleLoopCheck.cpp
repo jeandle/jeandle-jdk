@@ -198,7 +198,30 @@ void JeandleAbstractInterpreter::prepare_loop_check_entries() {
   }
   llvm::DominatorTree dt(*graph);
   llvm::LoopInfo loops(dt);
-  for (llvm::Loop* loop : loops.getLoopsInPreorder()) {
+  // Inspect each bytecode block at most once. A check in a nested loop also
+  // makes its enclosing loops candidates for an entry anchor.
+  llvm::SmallPtrSet<llvm::Loop*, 32> useful;
+  for (const auto& pair : forward) {
+    llvm::Loop* loop = loops.getLoopFor(pair.second);
+    if (loop == nullptr || useful.contains(loop)) {
+      continue;
+    }
+    ciBytecodeStream codes(_method);
+    codes.reset_to_bci(pair.first->start_bci());
+    while (codes.next() != ciBytecodeStream::EOBC() && codes.cur_bci() < pair.first->limit_bci()) {
+      if (may_produce_loop_check(codes.cur_bc())) {
+        while (loop != nullptr && useful.insert(loop).second) {
+          loop = loop->getParentLoop();
+        }
+        break;
+      }
+    }
+  }
+  auto preorder = loops.getLoopsInPreorder();
+  for (llvm::Loop* loop : preorder) {
+    if (!useful.contains(loop)) {
+      continue;
+    }
     JeandleBasicBlock* header = backward[loop->getHeader()];
     llvm::BasicBlock* predecessor = loop->getLoopPredecessor();
     if (!header->is_set(JeandleBasicBlock::is_loop_header) ||
@@ -216,19 +239,6 @@ void JeandleAbstractInterpreter::prepare_loop_check_entries() {
     candidate.header = header;
     candidate.predecessor = predecessor == entry ? _block_builder->entry_block() : backward[predecessor];
     candidate.resume_bci = header->start_bci();
-    bool useful = false;
-    for (llvm::BasicBlock* bb : loop->blocks()) {
-      JeandleBasicBlock* block = backward[bb];
-      candidate.blocks.push_back(block);
-      ciBytecodeStream codes(_method);
-      codes.reset_to_bci(block->start_bci());
-      while (codes.next() != ciBytecodeStream::EOBC() && codes.cur_bci() < block->limit_bci()) {
-        useful |= may_produce_loop_check(codes.cur_bc());
-      }
-    }
-    if (!useful) {
-      continue;
-    }
     ciBytecodeStream prefix(_method);
     prefix.reset_to_bci(header->start_bci());
     while (prefix.next() != ciBytecodeStream::EOBC() && prefix.cur_bci() < header->limit_bci()) {
@@ -269,21 +279,33 @@ void JeandleAbstractInterpreter::prepare_loop_check_entries() {
     }
     _loop_check_entries.resize(32);
   }
+  // Map a block to the innermost *selected* entry. Its open state may still
+  // change during translation if its deoptimization state cannot be built.
+  llvm::DenseMap<llvm::Loop*, unsigned> entries;
+  for (unsigned i = 0; i < _loop_check_entries.size(); i++) {
+    entries[loops.getLoopFor(forward[_loop_check_entries[i].header])] = i;
+  }
+  for (llvm::Loop* loop : preorder) {
+    auto parent = entries.find(loop->getParentLoop());
+    if (!entries.count(loop) && parent != entries.end()) {
+      unsigned inherited = parent->second;
+      entries[loop] = inherited;
+    }
+  }
+  for (const auto& pair : forward) {
+    auto match = entries.find(loops.getLoopFor(pair.second));
+    if (match != entries.end()) {
+      _loop_check_entry_for_block[pair.first] = match->second;
+    }
+  }
 }
 
 bool JeandleAbstractInterpreter::has_loop_check_permission(int bci) {
   if (!JeandleLoopCheckAnchors) {
     return false;
   }
-  const LoopCheckEntry* innermost = nullptr;
-  JeandleBasicBlock* block = bci2block()[bci];
-  for (const LoopCheckEntry& candidate : _loop_check_entries) {
-    if (llvm::is_contained(candidate.blocks, block) &&
-        (innermost == nullptr || candidate.blocks.size() < innermost->blocks.size())) {
-      innermost = &candidate;
-    }
-  }
-  return innermost != nullptr && innermost->open &&
+  auto match = _loop_check_entry_for_block.find(bci2block()[bci]);
+  return match != _loop_check_entry_for_block.end() && _loop_check_entries[match->second].open &&
       _method->method_data()->trap_recordability_at(bci) != ciMethodData::TrapRecordUnavailable &&
       !too_many_traps(_method, bci, Deoptimization::Reason_profile_predicate);
 }

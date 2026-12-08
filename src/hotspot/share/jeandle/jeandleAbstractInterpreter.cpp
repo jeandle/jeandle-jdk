@@ -1669,7 +1669,7 @@ void JeandleAbstractInterpreter::uncommon_trap(Deoptimization::DeoptReason reaso
       implicit_null_check = pred->getTerminator()->getMetadata(llvm::LLVMContext::MD_make_implicit) != nullptr;
     }
   }
-  if (implicit_null_check && reason == Deoptimization::Reason_null_check && ProfileTraps && UseInterpreter &&
+  if (ImplicitNullChecks && implicit_null_check && reason == Deoptimization::Reason_null_check && ProfileTraps && UseInterpreter &&
       action != Deoptimization::Action_none && !builtin_throw_is_hot(reason)) {
     call->addFnAttr(llvm::Attribute::get(*_context, llvm::jeandle::Metadata::ImplicitNullCheck));
   }
@@ -3649,11 +3649,18 @@ llvm::Value* JeandleAbstractInterpreter::create_check_branch(
     condition = _ir_builder.CreateAnd(ok, _ir_builder.CreateCall(wc), "check.widenable");
   }
   llvm::BranchInst* branch = _ir_builder.CreateCondBr(condition, pass, fail);
+  if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(ok)) {
+    const char* kind = reason == Deoptimization::Reason_range_check
+        ? llvm::jeandle::Metadata::RangeCheck : llvm::jeandle::Metadata::NullCheck;
+    auto* origin = llvm::MDNode::get(*_context, llvm::ConstantAsMetadata::get(_ir_builder.getInt32(_bytecodes.cur_bci())));
+    cmp->setMetadata(kind, origin);
+    branch->setMetadata(kind, origin);
+  }
   llvm::MDBuilder md_builder(*_context);
   if (!hot) {
     branch->setMetadata(llvm::LLVMContext::MD_prof, md_builder.createBranchWeights(1048575, 1));
   }
-  if (!widen && reason == Deoptimization::Reason_null_check && ProfileTraps && UseInterpreter && !hot) {
+  if (ImplicitNullChecks && !widen && reason == Deoptimization::Reason_null_check && ProfileTraps && UseInterpreter && !hot) {
     branch->setMetadata(llvm::LLVMContext::MD_make_implicit, llvm::MDNode::get(*_context, {}));
   }
   return widen ? ok : nullptr;

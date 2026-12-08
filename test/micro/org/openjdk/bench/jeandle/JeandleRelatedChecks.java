@@ -105,6 +105,33 @@ public class JeandleRelatedChecks extends JeandleCheckImprovements.MarkedInput {
         return sum;
     }
 
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int reverseGuardKernel(int[] values, int i) {
+        int n = values.length;
+        if (i < 0 || i >= n) return 0;
+        return values[n - 1 - i];
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int multiplyHighKernel(int[] values, int bits) {
+        int n = values.length;
+        if (n == 0) return 0;
+        int i = (int) (((long) (bits & Integer.MAX_VALUE) * n) >>> 31);
+        return values[i];
+    }
+
+    @Benchmark
+    public int reverseGuard() {
+        // Sample both sides of the source guard for the power-of-two sizes.
+        int i = (cursor++ & (2 * count - 1)) - (count >>> 1);
+        return reverseGuardKernel(squareValues, i);
+    }
+
+    @Benchmark
+    public int multiplyHigh() {
+        return multiplyHighKernel(a, cursor++ * 0x9e3779b9);
+    }
+
     @Benchmark
     public int nonAffineSquare() {
         return squares(squareValues, count == 8 ? 2 : count == 256 ? 16 : 64);

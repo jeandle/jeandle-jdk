@@ -667,6 +667,17 @@ int JVM_HANDLE_XXX_SIGNAL(int sig, siginfo_t* info,
   // Call platform dependent signal handler.
   if (!signal_was_handled) {
     JavaThread* const jt = (t != nullptr && t->is_Java_thread()) ? JavaThread::cast(t) : nullptr;
+#ifdef JEANDLE
+    if (sig == SIGSEGV && info != nullptr && info->si_code > 0 && pc != nullptr &&
+        jt != nullptr && jt->thread_state() == _thread_in_Java) {
+      address stub = jeandle_negative_null_continuation(pc, info->si_addr);
+      if (stub != nullptr) {
+        jt->set_saved_exception_pc(pc);
+        os::Posix::ucontext_set_pc(uc, stub);
+        return true;
+      }
+    }
+#endif
     signal_was_handled = PosixSignals::pd_hotspot_signal_handler(sig, info, uc, jt);
   }
 

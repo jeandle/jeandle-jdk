@@ -167,10 +167,12 @@ public class TestLoopChecks {
         int[] a = new int[32];
         java.util.Arrays.fill(a, 3);
         int[] pairFirst = new int[32];
+        int[] descending = new int[192];
+        java.util.Arrays.fill(descending, 3);
         for (int n = 0; n < 20000; n++) {
             Asserts.assertEquals(testPairs(pairFirst, a, 32), 96);
             Asserts.assertEquals(testDown2(a, -32, 31), 48);
-            Asserts.assertEquals(testDown3(a, -32, 31), 33);
+            Asserts.assertEquals(testDown3(descending, -192, 191), 192);
             Asserts.assertEquals(testKnownLength(10, 1), 0);
             Asserts.assertEquals(testScale(a, 10, 1), 30);
             Asserts.assertEquals(testStrided(a, 0, 10, 1), 12);
@@ -196,6 +198,7 @@ public class TestLoopChecks {
                 TestLoopChecks.class.getDeclaredMethod("testKnownLength", int.class, int.class));
         Asserts.assertEquals(testDown2(null, 0, 0), 0);
         Asserts.assertEquals(testDown3(null, 0, 0), 0);
+        Asserts.assertEquals(testDown3(a, -32, 31), 33);
         effects = 0;
         try {
             testDown2(a, -36, 31);

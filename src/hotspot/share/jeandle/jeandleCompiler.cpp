@@ -193,7 +193,7 @@ bool JeandleCompiler::initialize_template_buffer() {
 bool JeandleCompiler::initialize_commandline_options() {
     std::vector<std::string> argv_string = {
       "placeholder",
-      "-enable-implicit-null-checks",
+      ImplicitNullChecks ? "-enable-implicit-null-checks=true" : "-enable-implicit-null-checks=false",
       "-imp-null-check-page-size=" + std::to_string(os::vm_page_size()),
       // Drive both short-loop poll elimination and strip mining from the
       // Jeandle-specific iteration budget.

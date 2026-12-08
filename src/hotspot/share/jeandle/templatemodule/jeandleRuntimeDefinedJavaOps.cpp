@@ -537,8 +537,11 @@ DEF_JAVA_OP(safepoint_poll, 1, llvm::Type::getVoidTy(context))
   llvm::Value* poll_word_ptr = ir_builder.CreateIntToPtr(ir_builder.getInt64((uint64_t)JavaThread::polling_word_offset()),
                                                          llvm::PointerType::get(context, llvm::jeandle::AddrSpace::TLSAddrSpace));
   // Do poll.
-  llvm::Value* poll_word = ir_builder.CreateLoad(intptr_type, poll_word_ptr, true /* is_volatile */);
-  llvm::Value* masked = ir_builder.CreateAnd(poll_word, llvm::ConstantInt::get(intptr_type, SafepointMechanism::poll_bit()));
+  llvm::LoadInst* poll_word = ir_builder.CreateLoad(intptr_type, poll_word_ptr, true /* is_volatile */);
+  llvm::Constant* poll_bit = llvm::ConstantInt::get(intptr_type, SafepointMechanism::poll_bit());
+  poll_word->setMetadata(llvm::jeandle::Metadata::PollWord,
+                         llvm::MDNode::get(context, llvm::ConstantAsMetadata::get(poll_bit)));
+  llvm::Value* masked = ir_builder.CreateAnd(poll_word, poll_bit);
   llvm::Value* need_safepoint = ir_builder.CreateICmpNE(masked, llvm::ConstantInt::get(intptr_type, 0));
   ir_builder.CreateCondBr(need_safepoint, do_safepoint_block, return_block);
 

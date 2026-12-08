@@ -39,6 +39,11 @@
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestImplicitNullChecks::testLength
  *      compiler.jeandle.checks.TestImplicitNullChecks cold
  * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
+ *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:CompileThreshold=1000000
+ *      -XX:-ImplicitNullChecks -XX:+JeandleDumpIR -XX:+JeandleDumpObjects
+ *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestImplicitNullChecks::testLength
+ *      compiler.jeandle.checks.TestImplicitNullChecks disabled
+ * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *      -Xcomp -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler
  *      -XX:+JeandleDumpIR -XX:+JeandleDumpObjects
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestImplicitNullChecks::testLength
