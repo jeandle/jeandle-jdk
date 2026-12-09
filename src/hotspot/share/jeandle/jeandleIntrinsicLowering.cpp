@@ -133,6 +133,10 @@ JeandleIntrinsicLowering::JeandleIntrinsicLowering(JeandleAbstractInterpreter* i
 // =============================================================================
 
 bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
+  UnsafeAtomicDesc atomic;
+  if (classify_unsafe_atomic(id, atomic)) {
+    return atomic.type != T_LONG || VM_Version::supports_cx8();
+  }
   // TODO: Add plain Unsafe.getInt/putInt lowering for ScopedValue cache misses,
   // preserving both heap-relative and null-base native-address semantics.
   // CPU feature-dependent intrinsics — arch-specific checks
@@ -510,6 +514,7 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
 
     // arraycopy
     case vmIntrinsics::_arraycopy:
+    case vmIntrinsics::_copyMemory:
     case vmIntrinsics::_clone:
     case vmIntrinsics::_copyOf:
     case vmIntrinsics::_copyOfRange:
@@ -608,6 +613,210 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     case vmIntrinsics::_putCharStringU:
       return true;
 
+    default:
+      return false;
+  }
+}
+
+bool JeandleIntrinsicLowering::classify_unsafe_atomic(
+    vmIntrinsics::ID id, UnsafeAtomicDesc& desc) {
+  switch (id) {
+    case vmIntrinsics::_compareAndSetReference:
+      desc = {T_OBJECT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_compareAndSetByte:
+      desc = {T_BYTE, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_compareAndSetShort:
+      desc = {T_SHORT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_compareAndSetInt:
+      desc = {T_INT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_compareAndSetLong:
+      desc = {T_LONG, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetReferencePlain:
+      desc = {T_OBJECT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetReferenceAcquire:
+      desc = {T_OBJECT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Acquire, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetReferenceRelease:
+      desc = {T_OBJECT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Release, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetReference:
+      desc = {T_OBJECT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Volatile, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetBytePlain:
+      desc = {T_BYTE, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetByteAcquire:
+      desc = {T_BYTE, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Acquire, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetByteRelease:
+      desc = {T_BYTE, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Release, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetByte:
+      desc = {T_BYTE, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Volatile, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetShortPlain:
+      desc = {T_SHORT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetShortAcquire:
+      desc = {T_SHORT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Acquire, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetShortRelease:
+      desc = {T_SHORT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Release, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetShort:
+      desc = {T_SHORT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Volatile, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetIntPlain:
+      desc = {T_INT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetIntAcquire:
+      desc = {T_INT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Acquire, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetIntRelease:
+      desc = {T_INT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Release, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetInt:
+      desc = {T_INT, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Volatile, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetLongPlain:
+      desc = {T_LONG, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Relaxed, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetLongAcquire:
+      desc = {T_LONG, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Acquire, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetLongRelease:
+      desc = {T_LONG, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Release, true};
+      return true;
+    case vmIntrinsics::_weakCompareAndSetLong:
+      desc = {T_LONG, UnsafeAtomicKind::CompareAndSet,
+               UnsafeAccessKind::Volatile, true};
+      return true;
+    case vmIntrinsics::_compareAndExchangeReference:
+      desc = {T_OBJECT, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeReferenceAcquire:
+      desc = {T_OBJECT, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeReferenceRelease:
+      desc = {T_OBJECT, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeByte:
+      desc = {T_BYTE, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeByteAcquire:
+      desc = {T_BYTE, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeByteRelease:
+      desc = {T_BYTE, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeShort:
+      desc = {T_SHORT, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeShortAcquire:
+      desc = {T_SHORT, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeShortRelease:
+      desc = {T_SHORT, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeInt:
+      desc = {T_INT, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeIntAcquire:
+      desc = {T_INT, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeIntRelease:
+      desc = {T_INT, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeLong:
+      desc = {T_LONG, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeLongAcquire:
+      desc = {T_LONG, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Acquire, false};
+      return true;
+    case vmIntrinsics::_compareAndExchangeLongRelease:
+      desc = {T_LONG, UnsafeAtomicKind::CompareAndExchange,
+               UnsafeAccessKind::Release, false};
+      return true;
+    case vmIntrinsics::_getAndAddByte:
+      desc = {T_BYTE, UnsafeAtomicKind::GetAndAdd,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getAndAddShort:
+      desc = {T_SHORT, UnsafeAtomicKind::GetAndAdd,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getAndAddInt:
+      desc = {T_INT, UnsafeAtomicKind::GetAndAdd,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getAndAddLong:
+      desc = {T_LONG, UnsafeAtomicKind::GetAndAdd,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getAndSetReference:
+      desc = {T_OBJECT, UnsafeAtomicKind::GetAndSet,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getAndSetByte:
+      desc = {T_BYTE, UnsafeAtomicKind::GetAndSet,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getAndSetShort:
+      desc = {T_SHORT, UnsafeAtomicKind::GetAndSet,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getAndSetInt:
+      desc = {T_INT, UnsafeAtomicKind::GetAndSet,
+               UnsafeAccessKind::Volatile, false};
+      return true;
+    case vmIntrinsics::_getAndSetLong:
+      desc = {T_LONG, UnsafeAtomicKind::GetAndSet,
+               UnsafeAccessKind::Volatile, false};
+      return true;
     default:
       return false;
   }
@@ -877,6 +1086,10 @@ bool JeandleIntrinsicLowering::classify_unsafe_memory_access(
 
 bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target) {
   _target = target;
+  UnsafeAtomicDesc atomic;
+  if (classify_unsafe_atomic(id, atomic)) {
+    return lower_unsafe_atomic(id);
+  }
   switch (id) {
     // Simple LLVM builtins (grouped by llvm intrinsic)
     case vmIntrinsics::_dabs:
@@ -1004,7 +1217,7 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     // agreement for compile-time constant folding: llvm.* lowers to the host
     // libm, whose results can differ from the fdlibm port by 1-2 ulp, and
     // llvm.pow additionally returns 1.0 instead of the specified NaN for
-    // pow(1.0, non-finite) and pow(-1.0, +-inf) (pinned in TestPowDouble).
+    // pow(1.0, non-finite) and pow(-1.0, +-inf).
     case vmIntrinsics::_dsin:
       return lower_dual_path_libm(llvm::Intrinsic::sin,
                                   "StubRoutines_dsin",
@@ -1327,6 +1540,8 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     // arraycopy
     case vmIntrinsics::_arraycopy:
       return lower_arraycopy();
+    case vmIntrinsics::_copyMemory:
+      return lower_unsafe_copy_memory();
     case vmIntrinsics::_clone:
       return lower_object_clone();
     case vmIntrinsics::_copyOf:
@@ -2137,7 +2352,7 @@ static void store_unsafe_primitive_to_address(
 }
 
 llvm::Value* JeandleIntrinsicLowering::compute_unsafe_address(
-    llvm::Value* base, llvm::Value* offset, const UnsafeAccessDesc& desc) {
+    llvm::Value* base, llvm::Value* offset) {
   llvm::IRBuilder<>& builder = _interp->_ir_builder;
   llvm::LLVMContext& context = *_interp->_context;
   llvm::Type* byte_type = llvm::Type::getInt8Ty(context);
@@ -2351,7 +2566,7 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
     return true;
   }
 
-  llvm::Value* address = compute_unsafe_address(base, offset, desc);
+  llvm::Value* address = compute_unsafe_address(base, offset);
   assert(address != nullptr, "reference null base was rejected before popping");
 
   llvm::IRBuilder<>& builder = _interp->_ir_builder;
@@ -2397,6 +2612,328 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
     _interp->_jvm->push(desc.type, result);
   }
 
+  return true;
+}
+
+bool JeandleIntrinsicLowering::lower_unsafe_copy_memory() {
+  if (_target->is_static() || StubRoutines::unsafe_arraycopy() == nullptr) {
+    return false;
+  }
+
+  JeandleCompilation::current()->set_has_unsafe_access(true);
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Value* size = builder.CreateIntCast(
+      _interp->_jvm->lpop(), native_word_type(context), false);
+  llvm::Value* dst_offset = _interp->_jvm->lpop();
+  llvm::Value* dst = _interp->_jvm->apop();
+  llvm::Value* src_offset = _interp->_jvm->lpop();
+  llvm::Value* src = _interp->_jvm->apop();
+  _interp->_jvm->apop(); // Unsafe receiver, checked by invoke().
+
+  // Keep object identities visible to PEA until both bases are materialized.
+  // The phase-1 body brackets only the protected leaf copy with the unsafe flag.
+  // Expose null tests while high-level allocation non-null facts are available.
+  llvm::Value* src_is_null = builder.CreateIsNull(src, "unsafe_copy_src_native");
+  llvm::Value* dst_is_null = builder.CreateIsNull(dst, "unsafe_copy_dst_native");
+  _interp->call_java_op("jeandle.unsafe_copy_memory",
+                        {src, src_offset, dst, dst_offset, size, src_is_null, dst_is_null});
+  return true;
+}
+
+// =============================================================================
+// Unsafe atomic read-modify-write operations
+// =============================================================================
+
+llvm::Value* JeandleIntrinsicLowering::emit_unsafe_direct_atomic(
+    llvm::Value* address, llvm::Value* expected, llvm::Value* value,
+    const UnsafeAtomicDesc& desc, uint64_t alignment) {
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Type* storage_type = JeandleType::java2llvm(desc.type, context);
+  if (desc.type == T_OBJECT) {
+    if (UseCompressedOops) {
+      storage_type = JeandleType::java2llvm(T_NARROWOOP, context);
+    }
+  } else {
+    if (desc.type == T_BYTE) {
+      storage_type = builder.getInt8Ty();
+    } else if (desc.type == T_SHORT) {
+      storage_type = builder.getInt16Ty();
+    }
+  }
+
+  auto to_storage = [&](llvm::Value* operand) -> llvm::Value* {
+    if (desc.type == T_OBJECT) {
+      return builder.CreateAddrSpaceCast(operand, storage_type);
+    }
+    return builder.CreateIntCast(operand, storage_type, true);
+  };
+  value = to_storage(value);
+  llvm::AtomicOrdering ordering = desc.ordering == UnsafeAccessKind::Relaxed
+      ? llvm::AtomicOrdering::Monotonic : llvm_ordering_for(desc.ordering);
+  llvm::Value* result;
+  if (desc.operation == UnsafeAtomicKind::GetAndAdd ||
+      desc.operation == UnsafeAtomicKind::GetAndSet) {
+    llvm::AtomicRMWInst::BinOp op = desc.operation == UnsafeAtomicKind::GetAndAdd
+        ? llvm::AtomicRMWInst::Add : llvm::AtomicRMWInst::Xchg;
+    result = builder.CreateAtomicRMW(op, address, value,
+                                     llvm::Align(alignment), ordering);
+  } else {
+    llvm::AtomicOrdering failure = ordering == llvm::AtomicOrdering::Release
+        ? llvm::AtomicOrdering::Monotonic : ordering;
+    llvm::AtomicCmpXchgInst* compare = builder.CreateAtomicCmpXchg(
+        address, to_storage(expected), value, llvm::Align(alignment),
+        ordering, failure);
+    compare->setWeak(desc.weak);
+    if (desc.operation == UnsafeAtomicKind::CompareAndSet) {
+      return builder.CreateZExt(builder.CreateExtractValue(compare, 1),
+                                 builder.getInt32Ty(), "unsafe_atomic_success");
+    }
+    result = builder.CreateExtractValue(compare, 0);
+  }
+
+  llvm::Type* result_type = JeandleType::java2llvm(desc.type, context);
+  if (desc.type == T_OBJECT) {
+    return builder.CreateAddrSpaceCast(result, result_type);
+  }
+  return builder.CreateIntCast(result, result_type, true, "unsafe_atomic_old");
+}
+
+// The only supported odd short position is byte 1 of a four-byte word.
+// Its bit shift is 8 on both little- and big-endian targets.
+llvm::Value* JeandleIntrinsicLowering::emit_unsafe_odd_short_atomic(
+    llvm::Value* address, llvm::Value* expected, llvm::Value* value,
+    const UnsafeAtomicDesc& desc) {
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Function* function = builder.GetInsertBlock()->getParent();
+  const bool compare = desc.operation == UnsafeAtomicKind::CompareAndSet ||
+                       desc.operation == UnsafeAtomicKind::CompareAndExchange;
+  const bool boolean_result = desc.operation == UnsafeAtomicKind::CompareAndSet;
+  llvm::AtomicOrdering ordering = desc.ordering == UnsafeAccessKind::Relaxed
+      ? llvm::AtomicOrdering::Monotonic : llvm_ordering_for(desc.ordering);
+  llvm::AtomicOrdering failure = ordering == llvm::AtomicOrdering::Release
+      ? llvm::AtomicOrdering::Monotonic : ordering;
+
+  // Preserve heap pointer provenance: the guarded odd address is one byte
+  // after a naturally aligned word, without converting it to an integer.
+  llvm::Value* word_address = builder.CreateGEP(
+      builder.getInt8Ty(), address, builder.getInt64(-1), "unsafe_short_word_address");
+  llvm::LoadInst* initial = builder.CreateAlignedLoad(
+      builder.getInt32Ty(), word_address, llvm::Align(4), "unsafe_short_initial_word");
+  // A mismatch can return directly from this load, so it needs failure ordering.
+  initial->setAtomic(failure);
+  llvm::Value* replacement = builder.CreateTrunc(value, builder.getInt16Ty());
+  if (compare) {
+    expected = builder.CreateTrunc(expected, builder.getInt16Ty());
+  }
+  llvm::BasicBlock* entry_bb = builder.GetInsertBlock();
+  llvm::BasicBlock* loop_bb = llvm::BasicBlock::Create(context, "unsafe_short_loop", function);
+  llvm::BasicBlock* update_bb = llvm::BasicBlock::Create(context, "unsafe_short_update", function);
+  llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(context, "unsafe_short_done", function);
+  builder.CreateBr(loop_bb);
+
+  builder.SetInsertPoint(loop_bb);
+  llvm::PHINode* word = builder.CreatePHI(builder.getInt32Ty(), 2, "unsafe_short_word");
+  word->addIncoming(initial, entry_bb);
+  llvm::Value* old = builder.CreateTrunc(
+      builder.CreateLShr(word, 8), builder.getInt16Ty(), "unsafe_short_old");
+  if (compare) {
+    builder.CreateCondBr(builder.CreateICmpEQ(old, expected), update_bb, done_bb);
+  } else {
+    builder.CreateBr(update_bb);
+  }
+
+  builder.SetInsertPoint(update_bb);
+  llvm::Value* next = desc.operation == UnsafeAtomicKind::GetAndAdd
+      ? builder.CreateAdd(old, replacement) : replacement;
+  llvm::Value* masked = builder.CreateShl(builder.CreateZExt(next, builder.getInt32Ty()), 8);
+  llvm::Value* new_word = builder.CreateOr(
+      builder.CreateAnd(word, builder.getInt32(0xff0000ff)), masked);
+  llvm::AtomicCmpXchgInst* cas = builder.CreateAtomicCmpXchg(
+      word_address, word, new_word, llvm::Align(4), ordering, failure);
+  cas->setWeak(desc.weak);
+  llvm::Value* success = builder.CreateExtractValue(cas, 1);
+  if (desc.weak) {
+    builder.CreateBr(done_bb);
+  } else {
+    // A failed update can retry after a safepoint, with all original invocation
+    // operands available for reexecution. No successful write crosses this poll.
+    llvm::Value* witness = builder.CreateExtractValue(cas, 0, "unsafe_short_witness");
+    llvm::BasicBlock* retry_bb = llvm::BasicBlock::Create(context, "unsafe_short_retry", function);
+    builder.CreateCondBr(success, done_bb, retry_bb);
+    builder.SetInsertPoint(retry_bb);
+    {
+      JeandlePreserveReexecuteState reexecute_scope(_interp);
+      _interp->_should_reexecute = true;
+      _interp->add_safepoint_poll();
+    }
+    word->addIncoming(witness, retry_bb);
+    builder.CreateBr(loop_bb);
+  }
+
+  builder.SetInsertPoint(done_bb);
+  if (boolean_result) {
+    llvm::PHINode* result = builder.CreatePHI(builder.getInt1Ty(), 2);
+    result->addIncoming(builder.getFalse(), loop_bb);
+    result->addIncoming(success, update_bb);
+    return builder.CreateZExt(result, builder.getInt32Ty(), "unsafe_atomic_success");
+  }
+  return builder.CreateSExt(old, builder.getInt32Ty(), "unsafe_atomic_old");
+}
+
+llvm::Value* JeandleIntrinsicLowering::emit_unsafe_atomic(
+    llvm::Value* address, llvm::Value* offset, llvm::Value* expected,
+    llvm::Value* value, const UnsafeAtomicDesc& desc) {
+  uint64_t alignment = desc.type == T_OBJECT
+      ? (UseCompressedOops ? 4 : 8) : unsafe_natural_alignment(desc.type);
+  if (desc.type != T_SHORT ||
+      unsafe_known_trailing_zero_bits(offset, _interp->_module.getDataLayout()) != 0) {
+    return emit_unsafe_direct_atomic(address, expected, value, desc, alignment);
+  }
+
+  const llvm::KnownBits known = llvm::computeKnownBits(
+      offset, _interp->_module.getDataLayout());
+  if (known.One[0]) {
+    return emit_unsafe_odd_short_atomic(address, expected, value, desc);
+  }
+
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  llvm::Function* function = builder.GetInsertBlock()->getParent();
+  llvm::Value* aligned = offset_is_aligned(
+      builder, offset, 1, "unsafe_short_alignment", "unsafe_short_is_aligned");
+  llvm::BasicBlock* aligned_bb = llvm::BasicBlock::Create(context, "unsafe_short_aligned", function);
+  llvm::BasicBlock* odd_bb = llvm::BasicBlock::Create(context, "unsafe_short_odd", function);
+  llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(context, "unsafe_short_merge", function);
+  builder.CreateCondBr(aligned, aligned_bb, odd_bb);
+
+  builder.SetInsertPoint(aligned_bb);
+  llvm::Value* aligned_result = emit_unsafe_direct_atomic(address, expected, value, desc, alignment);
+  builder.CreateBr(merge_bb);
+  builder.SetInsertPoint(odd_bb);
+  llvm::Value* odd_result = emit_unsafe_odd_short_atomic(address, expected, value, desc);
+  llvm::BasicBlock* odd_tail = builder.GetInsertBlock();
+  builder.CreateBr(merge_bb);
+  builder.SetInsertPoint(merge_bb);
+  llvm::PHINode* result = builder.CreatePHI(aligned_result->getType(), 2);
+  result->addIncoming(aligned_result, aligned_bb);
+  result->addIncoming(odd_result, odd_tail);
+  return result;
+}
+
+bool JeandleIntrinsicLowering::lower_unsafe_atomic(vmIntrinsics::ID id) {
+  UnsafeAtomicDesc desc;
+  if (!classify_unsafe_atomic(id, desc)) {
+    return false;
+  }
+
+  const bool compare = desc.operation == UnsafeAtomicKind::CompareAndSet ||
+                       desc.operation == UnsafeAtomicKind::CompareAndExchange;
+  llvm::Value* base = _interp->_jvm->peek_value(compare ? 3 : 2).value();
+  llvm::Value* offset = _interp->_jvm->peek_value(compare ? 2 : 1).value();
+  JeandleCompilation::current()->set_has_unsafe_access(true);
+
+  llvm::IRBuilder<>& builder = _interp->_ir_builder;
+  llvm::LLVMContext& context = *_interp->_context;
+  const bool reference = desc.type == T_OBJECT;
+  if (reference &&
+      base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
+    llvm::Value* is_null = builder.CreateIsNull(base, "unsafe_atomic_null_base");
+    if (!guard_unsafe_condition(is_null, "unsafe_atomic_reference_guard")) {
+      return false;
+    }
+  }
+
+  BasicType alignment_type = reference
+      ? (UseCompressedOops ? T_INT : T_LONG) : desc.type;
+  uint64_t alignment = unsafe_natural_alignment(alignment_type);
+  if (unsafe_proven_alignment(base, offset, alignment_type,
+                              _interp->_module.getDataLayout()) < alignment) {
+    llvm::Value* unsupported;
+    if (desc.type == T_SHORT) {
+      // Unsafe's short fallback rejects only updates spanning two words.
+      unsupported = builder.CreateICmpEQ(
+          builder.CreateAnd(offset, builder.getInt64(3)), builder.getInt64(3),
+          "unsafe_atomic_crosses_word");
+    } else {
+      llvm::Value* aligned = offset_is_aligned(
+          builder, offset, alignment - 1, "unsafe_atomic_alignment",
+          "unsafe_atomic_is_aligned");
+      unsupported = builder.CreateNot(aligned);
+    }
+    if (!guard_unsafe_condition(unsupported, "unsafe_atomic_alignment_guard")) {
+      return false;
+    }
+  }
+
+  // A short CAS retry may safepoint before any update succeeds. Keep the
+  // complete invocation state, including both slots of the long offset.
+  llvm::Value* value = _interp->_jvm->peek_value(0).value();
+  llvm::Value* expected = compare ? _interp->_jvm->peek_value(1).value() : nullptr;
+
+  llvm::Value* result;
+  if (!reference && !base_is_null_or_unknown(base) &&
+      base_is_statically_nullable(base, _interp->_module.getDataLayout())) {
+    llvm::Function* function = builder.GetInsertBlock()->getParent();
+    llvm::BasicBlock* native_bb = llvm::BasicBlock::Create(
+        context, "unsafe_atomic_native", function);
+    llvm::BasicBlock* heap_bb = llvm::BasicBlock::Create(
+        context, "unsafe_atomic_heap", function);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(
+        context, "unsafe_atomic_merge", function);
+    builder.CreateCondBr(builder.CreateIsNull(base), native_bb, heap_bb);
+
+    builder.SetInsertPoint(native_bb);
+    llvm::Value* raw_address = builder.CreateIntToPtr(
+        offset, llvm::PointerType::get(context, 0));
+    llvm::Value* native_result = emit_unsafe_atomic(
+        raw_address, offset, expected, value, desc);
+    llvm::BasicBlock* native_tail = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(heap_bb);
+    llvm::Value* heap_address = builder.CreateGEP(builder.getInt8Ty(), base, offset);
+    llvm::Value* heap_result = emit_unsafe_atomic(
+        heap_address, offset, expected, value, desc);
+    llvm::BasicBlock* heap_tail = builder.GetInsertBlock();
+    builder.CreateBr(merge_bb);
+
+    builder.SetInsertPoint(merge_bb);
+    llvm::PHINode* phi = builder.CreatePHI(native_result->getType(), 2);
+    phi->addIncoming(native_result, native_tail);
+    phi->addIncoming(heap_result, heap_tail);
+    result = phi;
+  } else {
+    result = emit_unsafe_atomic(compute_unsafe_address(base, offset), offset,
+                                expected, value, desc);
+  }
+
+  if (desc.operation == UnsafeAtomicKind::CompareAndSet &&
+      (desc.type == T_BYTE || desc.type == T_SHORT)) {
+    // The memory comparison uses low bits, but the boolean result also
+    // compares the sign-extended witness with the original JVM int expected.
+    llvm::Type* narrow_type = desc.type == T_BYTE
+        ? builder.getInt8Ty() : builder.getInt16Ty();
+    llvm::Value* canonical_expected = builder.CreateSExt(
+        builder.CreateTrunc(expected, narrow_type), expected->getType());
+    llvm::Value* is_canonical_expected = builder.CreateICmpEQ(
+        expected, canonical_expected, "unsafe_atomic_is_canonical_expected");
+    result = builder.CreateAnd(result, builder.CreateZExt(
+        is_canonical_expected, result->getType()), "unsafe_atomic_canonical_success");
+  }
+
+  _interp->_jvm->pop(desc.type);
+  if (compare) {
+    _interp->_jvm->pop(desc.type);
+  }
+  _interp->_jvm->lpop();
+  _interp->_jvm->apop();
+  _interp->_jvm->apop(); // Unsafe receiver
+  _interp->_jvm->push(desc.operation == UnsafeAtomicKind::CompareAndSet
+                         ? T_BOOLEAN : desc.type, result);
+  _interp->_block->set_tail_llvm_block(builder.GetInsertBlock());
   return true;
 }
 

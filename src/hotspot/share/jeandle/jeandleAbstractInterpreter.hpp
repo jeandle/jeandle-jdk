@@ -586,6 +586,7 @@ class JeandleAbstractInterpreter : public StackObj {
 
   void uncommon_trap(Deoptimization::DeoptReason, Deoptimization::DeoptAction,
                      llvm::BasicBlock* insert_block = nullptr, llvm::Value* original_check = nullptr);
+  void uncommon_trap(int trap_request, llvm::BasicBlock* insert_block = nullptr, llvm::Value* original_check = nullptr);
 
   void return_current(llvm::Value* value);
 
