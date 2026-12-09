@@ -42,7 +42,7 @@ import jdk.test.lib.process.ProcessTools;
 
 public class TestStringIntrinsicDeoptimization {
     private static final String CALLER = "java.lang.JeandleStringIntrinsicCaller";
-    private static final String[] METHODS = {"compareToL", "compareToLU", "compareToUL", "compareToU"};
+    private static final String[] METHODS = {"compareToL", "compareToLU", "compareToUL", "compareToU", "equalsL", "equalsU"};
 
     public static void main(String[] args) throws Exception {
         if (args.length != 0 && args[0].equals("child")) {
@@ -74,6 +74,7 @@ public class TestStringIntrinsicDeoptimization {
                 "-XX:JeandleLLVMOptions=" + options,
                 "-XX:+JeandleDumpIR", "-XX:+JeandleDumpObjects", "-XX:JeandleDumpDirectory=" + dumps,
                 "-XX:CompileCommand=compileonly," + CALLER + "::compareTo*",
+                "-XX:CompileCommand=compileonly," + CALLER + "::equals*",
                 TestStringIntrinsicDeoptimization.class.getName(), "child");
         output.shouldHaveExitValue(0).shouldContain("String comparison guard deoptimization PASSED");
         String xml = Files.readString(log);
@@ -111,8 +112,8 @@ public class TestStringIntrinsicDeoptimization {
                 if (!hasChunkPoll) {
                     throw new AssertionError("Missing safepoint with live array in comparison: " + methodIR);
                 }
-                if (interval != null && (interval == 1 || interval == 2)) {
-                    continue; // These intervals compare scalar batches of one or two characters.
+                if (method.startsWith("equals") || (interval != null && (interval == 1 || interval == 2))) {
+                    continue; // Equality kernels and tiny batches need no vector mismatch recovery.
                 }
                 // Mismatch masks locate the first unequal lane; scalar source
                 // reloads recover its exact code units without a vector spill.
@@ -137,6 +138,19 @@ public class TestStringIntrinsicDeoptimization {
         Class<?> caller = Class.forName(CALLER);
         for (String name : METHODS) {
             Method method = caller.getMethod(name, byte[].class, byte[].class);
+            if (name.startsWith("equals")) {
+                byte[] left = new byte[65536];
+                byte[] right = left.clone();
+                if (!(boolean) method.invoke(null, left, right)) {
+                    throw new AssertionError("Long equal arrays: " + name);
+                }
+                right[right.length - 1] = 1;
+                if ((boolean) method.invoke(null, left, right)) {
+                    throw new AssertionError("Final byte mismatch: " + name);
+                }
+                checkNullTrap(method);
+                continue;
+            }
             boolean aWide = name.equals("compareToU") || name.equals("compareToUL");
             boolean bWide = name.equals("compareToU") || name.equals("compareToLU");
             for (int size : new int[] {1023, 1024, 1025, 65536}) {
@@ -196,9 +210,13 @@ public class TestStringIntrinsicDeoptimization {
         }
         // Take a guard after exercising every bulk mismatch lane, so the
         // deoptimizer must walk the same frame that contains the vector path.
+        checkNullTrap(method);
+    }
+
+    private static void checkNullTrap(Method method) throws Exception {
         try {
             method.invoke(null, null, new byte[64]);
-            throw new AssertionError("Expected NullPointerException for a null Latin1 array");
+            throw new AssertionError("Expected NullPointerException for a null array");
         } catch (InvocationTargetException e) {
             if (!(e.getCause() instanceof NullPointerException)) {
                 throw e;

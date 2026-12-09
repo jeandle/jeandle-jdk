@@ -54,6 +54,7 @@ public class TestStringCompareFastPaths {
                 "--patch-module=java.base=" + System.getProperty("test.class.path"),
                 "-Xcomp", "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler",
                 "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation", "-XX:LogFile=" + log,
+                "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal",
                 "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dumps,
                 "-XX:CompileCommand=compileonly," + CALLER + "::compareTo*",
                 "-XX:CompileCommand=compileonly," + CALLER + "::equals*",
@@ -85,6 +86,10 @@ public class TestStringCompareFastPaths {
             throw new AssertionError("Unexpected byte-maximum reduction in comparison: " + name);
         }
         if (name.startsWith("equals")) {
+            if (ir.lines().noneMatch(line -> line.contains("@safepoint_handler,")
+                    && line.contains("\"deopt\"(") && line.contains("\"gc-live\"(ptr addrspace(1)"))) {
+                throw new AssertionError("Missing equality batch poll with live arrays: " + name);
+            }
             if (!ir.contains("load <")
                     || !Pattern.compile("icmp eq ptr addrspace\\(1\\) %[\\w.]+, %[\\w.]+")
                             .matcher(ir).find()) {
@@ -132,6 +137,18 @@ public class TestStringCompareFastPaths {
             Method method = caller.getMethod(name, byte[].class, byte[].class);
             boolean au = name.equals("compareToU") || name.equals("compareToUL") || name.equals("equalsU");
             boolean bu = name.equals("compareToU") || name.equals("compareToLU") || name.equals("equalsU");
+            if (name.startsWith("equals")) {
+                for (int length : new int[]{1022, 1024, 1026, 65536}) {
+                    byte[] left = new byte[length];
+                    byte[] right = left.clone();
+                    check(method, left, right, au, bu);
+                    for (int index : new int[]{0, 1021, length - 1}) {
+                        right[index] = 1;
+                        check(method, left, right, au, bu);
+                        right[index] = 0;
+                    }
+                }
+            }
             for (int length : LENGTHS) {
                 char[] chars = new char[length];
                 for (int i = 0; i < length; i++) {

@@ -444,7 +444,7 @@ public class TestStripMinedCountedLoop {
 
     private static void checkCountedDecreasingTrace(String out) {
         String suffix = CLASS + "_countedDecreasing";
-        Asserts.assertFalse(IRDumpParser.traceChunkContains(out, suffix, "inclusive-versioning: versioned"),
+        Asserts.assertFalse(IRDumpParser.traceChunkContains(out, suffix, "inclusive: versioned"),
             suffix + ": canonical decrement has a proven no-wrap bound");
         Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "strip-mine: wrapped loop"),
             suffix + ": the canonical decreasing loop must be strip-mined");

@@ -1804,7 +1804,7 @@ entry:
 
 ; The first batch has matched. Poll before each remaining batch and derive
 ; both data addresses from their Java array bases in address space 1.
-define private hotspotcc i32 @jeandle.string_compare_remaining(ptr addrspace(1) noundef nonnull %a, ptr addrspace(1) noundef nonnull %b, i32 %count, i32 %batch, i32 %encoding) noinline optnone nounwind "lower-phase"="1" {
+define private hotspotcc i32 @jeandle.string_compare_remaining(ptr addrspace(1) noundef nonnull %a, ptr addrspace(1) noundef nonnull %b, i32 %count, i32 %batch, i32 %encoding, i1 %equality) noinline optnone nounwind "lower-phase"="1" {
 entry:
   %base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.byte
   %ashift = and i32 %encoding, 1
@@ -1823,7 +1823,16 @@ chunk:
   %bd = getelementptr i8, ptr addrspace(1) %bp, i32 %bo
   %remaining = sub nuw i32 %count, %start
   %size = call i32 @llvm.umin.i32(i32 %remaining, i32 %batch)
-  %diff = call hotspotcc i32 @jeandle.string_compare_data(ptr addrspace(1) %ad, i32 %size, ptr addrspace(1) %bd, i32 %size, i1 %au, i1 %bu)
+  br i1 %equality, label %compare.bytes, label %compare.characters
+compare.bytes:
+  %bytes = zext i32 %size to i64
+  %byte.diff = call hotspotcc i32 @jeandle.memcmp(ptr addrspace(1) %ad, ptr addrspace(1) %bd, i64 %bytes)
+  br label %check
+compare.characters:
+  %char.diff = call hotspotcc i32 @jeandle.string_compare_data(ptr addrspace(1) %ad, i32 %size, ptr addrspace(1) %bd, i32 %size, i1 %au, i1 %bu)
+  br label %check
+check:
+  %diff = phi i32 [ %byte.diff, %compare.bytes ], [ %char.diff, %compare.characters ]
   %equal = icmp eq i32 %diff, 0
   br i1 %equal, label %matched, label %done
 matched:
@@ -5150,6 +5159,8 @@ declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) noalias nocapture writeonly
 ;   whenever a result is only compared with zero, so any pass-introduced
 ;   memcmp call that could resolve here also only tests equality.
 ;
+; Java array byte lengths fit in 35 bits, including long[] and double[].
+; Testing block ends against n keeps the bounded batch length visible.
 ; Structure (never reads outside [0, n); every load is align 1):
 ;   n >= 32 : 32-byte vector loop over [0, n-32), then one overlapping
 ;             <32 x i8> comparison anchored at n-32, so every length is
@@ -5205,7 +5216,8 @@ vec64_loop:
 
 vec64_loop_continue:
   %vec64_i_next = add i64 %vec64_i, 64
-  %vec64_more = icmp ult i64 %vec64_i_next, %vec64_limit
+  %vec64_next_end = add nuw i64 %vec64_i_next, 64
+  %vec64_more = icmp ult i64 %vec64_next_end, %n
   br i1 %vec64_more, label %vec64_loop, label %vec64_final
 
 vec64_final:
@@ -5246,7 +5258,8 @@ vec_loop:
 
 vec_loop_continue:
   %vec_i_next = add i64 %vec_i, 32
-  %vec_more = icmp ult i64 %vec_i_next, %vec_limit
+  %vec_next_end = add nuw i64 %vec_i_next, 32
+  %vec_more = icmp ult i64 %vec_next_end, %n
   br i1 %vec_more, label %vec_loop, label %vec_final
 
 vec_final:
@@ -5280,7 +5293,8 @@ qword_loop:
 
 qword_loop_continue:
   %qword_i_next = add i64 %qword_i, 8
-  %qword_more = icmp ult i64 %qword_i_next, %qword_limit
+  %qword_next_end = add nuw i64 %qword_i_next, 8
+  %qword_more = icmp ult i64 %qword_next_end, %n
   br i1 %qword_more, label %qword_loop, label %qword_final
 
 qword_final:

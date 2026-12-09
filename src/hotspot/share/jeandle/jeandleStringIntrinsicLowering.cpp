@@ -84,7 +84,7 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
     return false;
   }
 
-  if (llvm::StringRef(op) == "jeandle.string_compare" &&
+  if ((llvm::StringRef(op) == "jeandle.string_compare" || llvm::StringRef(op) == "jeandle.string_equals") &&
       !has_definition("jeandle.string_compare_remaining")) {
     return false;
   }
@@ -144,6 +144,26 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
   std::optional<llvm::OperandBundleDef> compare_state;
   llvm::ConstantInt* compare_batch = nullptr;
 
+  auto comparison_prefix = [&](llvm::Value* count) {
+    // Bound the inline leaf's work even when the arrays are very large.
+    // A later poll can restart this read-only operation at the invoke BCI.
+    JeandlePreserveReexecuteState reexecute_scope(_interp);
+    _interp->_should_reexecute = true;
+    compare_state.emplace(_interp->create_current_deopt_bundle());
+    // Equality scans may use eight-byte words. Character comparisons
+    // advance by sixteen code units and have a short scalar tail.
+    unsigned per_iteration = equal_lengths != nullptr ? 8 : 16;
+    uint64_t interval = llvm::jeandle::getLoopStripMiningIter();
+    unsigned batch = 1024;
+    if (interval != 0 && interval < batch / per_iteration) {
+      batch = checked_cast<unsigned>(interval < 3 ? interval : interval * per_iteration);
+    }
+    compare_batch = b.getInt32(batch);
+    compare_count = count;
+    compare_complete = b.CreateICmpULE(count, compare_batch);
+    return b.CreateBinaryIntrinsic(llvm::Intrinsic::umin, count, compare_batch);
+  };
+
   switch (id) {
     case vmIntrinsics::_equalsL:
     case vmIntrinsics::_equalsU: {
@@ -154,7 +174,9 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
       // Mismatched lengths require no content reads, even if one is empty.
       llvm::Value* bytes = utf16 ? b.CreateShl(a_count, b.getInt32(1)) : a_count;
       bytes = b.CreateSelect(equal_lengths, bytes, b.getInt32(0));
-      operands = {args[0], args[1], bytes};
+      llvm::Value* prefix = comparison_prefix(bytes);
+      compare_complete = b.CreateOr(compare_complete, b.CreateICmpEQ(args[0], args[1]));
+      operands = {args[0], args[1], prefix};
       break;
     }
     case vmIntrinsics::_compareToL:
@@ -165,22 +187,7 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
       const bool b_utf16 = id == vmIntrinsics::_compareToU || id == vmIntrinsics::_compareToLU;
       llvm::Value* a_count = length(args[0], a_utf16);
       llvm::Value* b_count = length(args[1], b_utf16);
-      // Bound the inline leaf's work even when the arrays are very large.
-      // A later poll can restart this read-only operation at the invoke BCI.
-      JeandlePreserveReexecuteState reexecute_scope(_interp);
-      _interp->_should_reexecute = true;
-      compare_state.emplace(_interp->create_current_deopt_bundle());
-      // Bulk loops advance at least 16 code units per iteration. The
-      // scalar tail can take up to three iterations on the final batch.
-      uint64_t interval = llvm::jeandle::getLoopStripMiningIter();
-      unsigned batch = 1024;
-      if (interval != 0 && interval < batch / 16) {
-        batch = checked_cast<unsigned>(interval < 3 ? interval : interval * 16);
-      }
-      compare_batch = b.getInt32(batch);
-      compare_count = b.CreateBinaryIntrinsic(llvm::Intrinsic::umin, a_count, b_count);
-      llvm::Value* prefix = b.CreateBinaryIntrinsic(llvm::Intrinsic::umin, compare_count, compare_batch);
-      compare_complete = b.CreateICmpULE(compare_count, compare_batch);
+      llvm::Value* prefix = comparison_prefix(b.CreateBinaryIntrinsic(llvm::Intrinsic::umin, a_count, b_count));
       if (a_utf16 == b_utf16) {
         compare_complete = b.CreateOr(compare_complete, b.CreateICmpEQ(args[0], args[1]));
       }
@@ -368,7 +375,9 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
   apply_memory_attr(call, attrs);
   llvm::Value* result = call;
   if (compare_complete != nullptr) {
-    llvm::Value* mismatch = b.CreateICmpNE(call, b.getInt32(0));
+    bool equality = equal_lengths != nullptr;
+    llvm::Value* first_diff = equality ? b.CreateXor(call, b.getInt32(1)) : call;
+    llvm::Value* mismatch = b.CreateICmpNE(first_diff, b.getInt32(0));
     llvm::BasicBlock* fast = b.GetInsertBlock();
     llvm::BasicBlock* rest = llvm::BasicBlock::Create(*_interp->_context, "string_compare_remaining",
                                                        _interp->_llvm_func);
@@ -377,16 +386,16 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
     b.CreateCondBr(b.CreateOr(compare_complete, mismatch), merge, rest);
     b.SetInsertPoint(rest);
     llvm::CallInst* remaining = _interp->call_java_op("jeandle.string_compare_remaining",
-        {args[0], args[1], compare_count, compare_batch, operands[4]}, {*compare_state});
+        {args[0], args[1], compare_count, compare_batch, equality ? b.getInt32(0) : operands[4],
+         b.getInt1(equality)}, {*compare_state});
     b.CreateBr(merge);
     b.SetInsertPoint(merge);
     llvm::PHINode* diff = b.CreatePHI(b.getInt32Ty(), 2, "string_compare_difference");
-    diff->addIncoming(call, fast);
+    diff->addIncoming(first_diff, fast);
     diff->addIncoming(remaining, rest);
-    result = b.CreateSelect(b.CreateICmpEQ(diff, b.getInt32(0)), compare_length_difference, diff);
-  }
-  if (equal_lengths != nullptr) {
-    result = b.CreateAnd(result, b.CreateZExt(equal_lengths, b.getInt32Ty()));
+    llvm::Value* matched = b.CreateICmpEQ(diff, b.getInt32(0));
+    result = equality ? b.CreateZExt(b.CreateAnd(equal_lengths, matched), b.getInt32Ty())
+                      : b.CreateSelect(matched, compare_length_difference, diff);
   }
   if (allocate) {
     b.CreateBr(allocation_done);

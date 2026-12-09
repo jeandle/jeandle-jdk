@@ -277,20 +277,19 @@ std::string JeandleFuncSig::root_method_name(ciMethod* method, bool is_osr_entry
   return signature;
 }
 
-address jeandle_negative_null_continuation(address pc, void* fault_address) {
+bool is_jeandle_negative_null_fault(address pc, void* fault_address) {
   intptr_t offset = reinterpret_cast<intptr_t>(fault_address);
   if (offset >= 0 || offset <= -static_cast<intptr_t>(os::vm_page_size())) {
-    return nullptr;
+    return false;
   }
   // LLVM accepts displacements on both sides of zero. Only recover a high
   // address fault when this exact instruction has a Jeandle fault-map entry.
   CodeBlob* cb = CodeCache::find_blob(pc);
   if (cb == nullptr || !cb->is_nmethod() || !cb->is_compiled_by_jeandle()) {
-    return nullptr;
+    return false;
   }
   CompiledMethod* cm = cb->as_compiled_method();
-  uint handler = ImplicitExceptionTable(cm).continuation_offset(pc - cm->code_begin());
-  return handler == 0 ? nullptr : cm->code_begin() + handler;
+  return ImplicitExceptionTable(cm).continuation_offset(pc - cm->code_begin()) != 0;
 }
 
 bool is_jeandle_compiler_thread(Thread* t) {

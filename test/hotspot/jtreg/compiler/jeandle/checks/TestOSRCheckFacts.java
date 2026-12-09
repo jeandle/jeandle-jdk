@@ -27,11 +27,13 @@
  *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+UseOnStackReplacement
  *      -XX:CompileThreshold=1000 -XX:+JeandleDumpIR -XX:-JeandleDoPEA
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestOSRCheckFacts::scaled
+ *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestOSRCheckFacts::shifted
  *      compiler.jeandle.checks.TestOSRCheckFacts
  * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+UseOnStackReplacement
  *      -XX:CompileThreshold=1000 -XX:+JeandleDumpIR -XX:+JeandleDoPEA
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestOSRCheckFacts::scaled
+ *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestOSRCheckFacts::shifted
  *      compiler.jeandle.checks.TestOSRCheckFacts
  */
 package compiler.jeandle.checks;
@@ -56,12 +58,25 @@ public class TestOSRCheckFacts {
         return sum;
     }
 
+    public static int shifted(int[] a, int offset, int n, int step) {
+        if (offset < 0 || n < 0 || n > 1000000 || step < 1 || step >= 100 || n > a.length - offset) {
+            return -1;
+        }
+        int sum = 0;
+        for (int i = 0; i < n; i += step) sum += a[offset + i];
+        return sum;
+    }
+
     public static void main(String[] args) throws Exception {
         int n = 500000;
         int[] a = new int[3 * n + 1];
         Arrays.fill(a, 1);
         Asserts.assertEquals(scaled(a, n, 1), 4 * n + 1);
         Asserts.assertEquals(side, n);
+        Asserts.assertEquals(shifted(a, 1, n, 3), (n + 2) / 3);
+        Method slice = TestOSRCheckFacts.class.getDeclaredMethod("shifted", int[].class, int.class, int.class, int.class);
+        Asserts.assertTrue(WhiteBox.getWhiteBox().isMethodCompiled(slice, true), "dynamic slice OSR entry installed");
+        Asserts.assertEquals(shifted(a, 1, n, 7), (n + 6) / 7);
         Method target = TestOSRCheckFacts.class.getDeclaredMethod("scaled", int[].class, int.class, int.class);
         Asserts.assertTrue(WhiteBox.getWhiteBox().isMethodCompiled(target, true), "OSR entry compiled and executed");
         List<Path> dumps;

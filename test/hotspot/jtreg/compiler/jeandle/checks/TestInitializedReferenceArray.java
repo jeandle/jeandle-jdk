@@ -39,6 +39,7 @@ import jdk.test.whitebox.WhiteBox;
 
 public class TestInitializedReferenceArray {
     private static final WhiteBox WB = WhiteBox.getWhiteBox();
+    private static final String ELEMENT_LOAD = "load atomic ptr addrspace\\([13]\\), ptr addrspace\\(1\\) %array_element_address";
     record Row(int value) {}
 
     static int testLookup(Row[] source, int slot) {
@@ -55,6 +56,32 @@ public class TestInitializedReferenceArray {
         } catch (NullPointerException missing) {
             return -2;
         }
+    }
+
+    static final Row REPLACEMENT = new Row(99);
+
+    static int testPatched(Row[] source, int slot, int patch) {
+        Row[] copy = new Row[source.length];
+        for (int i = 0; i < copy.length; i++) {
+            Row row = source[i];
+            if (row == null) return -1;
+            copy[i] = row;
+        }
+        if (patch >= 0 && patch < copy.length) copy[patch] = REPLACEMENT;
+        if (slot < 0 || slot >= copy.length) return -3;
+        return copy[slot].value;
+    }
+
+    static int testPairs(int n, Row even, Row odd, int k) {
+        if (n <= 0 || even == null || odd == null) return 0;
+        Row[] copy = new Row[n];
+        int i;
+        for (i = 0; i + 1 < n; i += 2) {
+            copy[i] = even;
+            copy[i + 1] = odd;
+        }
+        if (i < n) copy[i] = even;
+        return copy[k & (n - 1)].value;
     }
 
     static boolean testMerged(Row[] source, int slot, boolean fill) {
@@ -90,12 +117,19 @@ public class TestInitializedReferenceArray {
         for (int slot = -1; slot <= rows.length; slot++) {
             boolean valid = slot >= 0 && slot < rows.length;
             Asserts.assertEquals(testLookup(rows, slot), valid ? value + slot : -3);
+            for (int patch = -1; patch <= rows.length; patch++) {
+                int expected = valid ? (slot == patch ? 99 : value + slot) : -3;
+                Asserts.assertEquals(testPatched(rows, slot, patch), expected);
+            }
+            int n = (value & 15) + 1;
+            Asserts.assertEquals(testPairs(n, rows[0], rows[1], slot), value + (slot & (n - 1) & 1));
             Asserts.assertEquals(testMerged(rows, slot, true), valid);
             Asserts.assertFalse(testMerged(rows, slot, false));
             Asserts.assertEquals(testAfterCall(rows, slot, false), valid);
             Asserts.assertFalse(testAfterCall(rows, slot, true));
         }
         rows[1] = null;
+        Asserts.assertEquals(testPatched(rows, 1, 1), -1);
         Asserts.assertEquals(testLookup(rows, 0), -1);
         Asserts.assertEquals(testLookup(rows, rows.length), -1);
         Asserts.assertEquals(testLookup(new Row[0], 0), -3);
@@ -110,13 +144,32 @@ public class TestInitializedReferenceArray {
             }
         }
         exercise(100000);
-        String directory = System.getProperty("user.dir");
-        FileCheck input = new FileCheck(directory, lookup, false);
-        input.selectFunction("^define .*TestInitializedReferenceArray_testLookup.*[.]root");
-        input.check("label %bci_55_null_check_fail");
-        FileCheck optimized = new FileCheck(directory, lookup, true);
-        optimized.selectFunction("^define .*TestInitializedReferenceArray_testLookup.*[.]root");
-        optimized.checkNot("bci_55_null_check_fail");
-        optimized.checkNot("i32 55, i32 55");
+        checkEliminated(lookup, 55);
+        checkEliminated(TestInitializedReferenceArray.class.getDeclaredMethod(
+                "testPatched", Row[].class, int.class, int.class), 73);
+        checkEliminated(TestInitializedReferenceArray.class.getDeclaredMethod(
+                "testPairs", int.class, Row.class, Row.class, int.class), 71);
+        for (String name : new String[] {"testMerged", "testAfterCall"}) {
+            Method method = TestInitializedReferenceArray.class.getDeclaredMethod(
+                    name, Row[].class, int.class, boolean.class);
+            FileCheck optimized = ir(method, true);
+            optimized.checkPattern(ELEMENT_LOAD);
+            optimized.checkNotPattern(ELEMENT_LOAD + ".*!nonnull");
+        }
+    }
+
+    private static FileCheck ir(Method method, boolean optimized) throws Exception {
+        FileCheck ir = new FileCheck(System.getProperty("user.dir"), method, optimized);
+        ir.selectFunction("^define .*TestInitializedReferenceArray_" + method.getName() + ".*[.]root");
+        return ir;
+    }
+
+    private static void checkEliminated(Method method, int bci) throws Exception {
+        String failure = "label %bci_" + bci + "_null_check_fail";
+        ir(method, false).check(failure);
+        FileCheck optimized = ir(method, true);
+        optimized.checkPattern(ELEMENT_LOAD + ".*!nonnull");
+        // Late constant folding may leave the unreachable null-check block in the IR dump.
+        optimized.checkNotPattern("(?<!br i1 false, )" + failure + "\\b");
     }
 }

@@ -86,8 +86,8 @@ void apply_vm_flag_feature_overrides(llvm::SubtargetFeatures& features);
 
 bool is_jeandle_compiler_thread(Thread* t);
 
-// Return the registered handler for a fault at null plus a negative displacement.
-address jeandle_negative_null_continuation(address pc, void* fault_address);
+// Is this fault at null plus a negative displacement registered in the fault map?
+bool is_jeandle_negative_null_fault(address pc, void* fault_address);
 
 class JeandleBitCast: public AllStatic {
 public:

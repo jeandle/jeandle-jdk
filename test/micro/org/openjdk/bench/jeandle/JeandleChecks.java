@@ -97,6 +97,26 @@ public class JeandleChecks {
     }
 
     @Benchmark
+    public int shiftedStride() {
+        int sample = sequence++;
+        int start = (sample >>> 3) & 7;
+        return shiftedStrideKernel(values, start, size - start, 1 + (sample & 7));
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int shiftedStrideKernel(int[] array, int start, int length, int step) {
+        if (start < 0 || length < 0 || length > 10000 || step < 1 || step >= 100
+                || length > array.length - start) {
+            return 0;
+        }
+        int sum = 0;
+        for (int i = 0; i < length; i += step) {
+            sum += array[start + i];
+        }
+        return sum;
+    }
+
+    @Benchmark
     public int scaled() {
         return scaledKernel(values, (size - 1) / 3, 1);
     }

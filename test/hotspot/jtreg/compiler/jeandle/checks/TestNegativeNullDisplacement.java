@@ -21,7 +21,7 @@
  * @test
  * @summary Recover a Jeandle implicit null check with a negative x86 displacement
  * @requires os.family == "linux" & os.arch == "amd64"
- * @modules java.base/jdk.internal.misc
+ * @modules java.base/jdk.internal.misc java.management
  * @library /test/lib
  * @build jdk.test.whitebox.WhiteBox
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
@@ -41,6 +41,7 @@ import java.util.stream.Stream;
 
 import jdk.internal.misc.Unsafe;
 import jdk.test.lib.Asserts;
+import jdk.test.lib.dcmd.JMXExecutor;
 import jdk.test.whitebox.WhiteBox;
 
 public class TestNegativeNullDisplacement {
@@ -63,6 +64,8 @@ public class TestNegativeNullDisplacement {
             Asserts.assertTrue(Files.readString(object, StandardCharsets.ISO_8859_1).contains(".llvm_faultmaps"),
                                "compiled null check must have a fault-map entry");
         }
+        JMXExecutor commands = new JMXExecutor();
+        commands.execute("VM.events log=exc");
         // The sole invocation must throw at getClass. The Java program never
         // executes an Unsafe read outside an object.
         try {
@@ -71,5 +74,6 @@ public class TestNegativeNullDisplacement {
         } catch (NullPointerException expected) {
             Asserts.assertEquals(expected.getStackTrace()[0].getMethodName(), "checkedRead");
         }
+        commands.execute("VM.events log=exc").shouldContain("Implicit null exception at");
     }
 }

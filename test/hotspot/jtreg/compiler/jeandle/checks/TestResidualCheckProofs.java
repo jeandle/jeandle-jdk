@@ -79,6 +79,36 @@ public class TestResidualCheckProofs {
         return sum;
     }
 
+    public static int testCheckedSlice(int[] a, int offset, int n, int step) {
+        if (offset < 0 || n < 0 || n > 10000 || step < 1 || step >= 100 || n > a.length - offset) {
+            return -1;
+        }
+        int sum = 0;
+        for (int i = 0; i < n; i += step) sum += a[offset + i];
+        return sum;
+    }
+
+    public static int testUncheckedStride(int[] a, int offset, int n, int step) {
+        if (offset < 0 || n < 2 || step < 1 || n > a.length - offset) return -1;
+        int sum = 0;
+        for (int i = 1; i < n; i += step) {
+            a[0]++;
+            sum += a[offset + i];
+        }
+        return sum;
+    }
+
+    public static int testCircular(int[] a, int start, int count) {
+        if (start < 0 || start >= a.length) return -1;
+        int sum = 0;
+        int pos = start;
+        for (int i = 0; i < count; i++) {
+            sum += a[pos];
+            pos = pos == a.length - 1 ? 0 : pos + 1;
+        }
+        return sum;
+    }
+
     public static int testWideEnd(int[] a, long end) {
         int sum = 0;
         for (int i = 0; (long) i < end; i++) sum += a[i];
@@ -175,6 +205,8 @@ public class TestResidualCheckProofs {
                 testProfiledSquares(a, 17);
                 testShortProfiledSquares(a, 2);
                 testBoundedStride(a, 120, 1 + repeat % 7);
+                testCheckedSlice(a, repeat % 32, 120, 1 + repeat % 7);
+                testCircular(a, a.length - 8, 16);
                 testWideEnd(a, 120L);
                 testFloorMod(a, repeat % 2 == 0 ? repeat : -repeat);
             }
@@ -215,6 +247,48 @@ public class TestResidualCheckProofs {
         Asserts.assertTrue(WB.isMethodCompiled(shortProfiled), "short profile remains installed");
         assertBoundsEliminated(profiled);
         assertBoundsEliminated(shortProfiled);
+        Method slice = compiled("testCheckedSlice", int[].class, int.class, int.class, int.class);
+        Method circular = compiled("testCircular", int[].class, int.class, int.class);
+        for (int n : new int[] {1, 16, a.length - 1}) {
+            for (int step : new int[] {1, 3, 99}) {
+                int expected = 0;
+                for (int i = 0; i < n; i += step) expected += a[1 + i];
+                Asserts.assertEquals(testCheckedSlice(a, 1, n, step), expected);
+            }
+        }
+        for (int start : new int[] {0, a.length - 1}) {
+            int expected = 0;
+            for (int i = 0; i < 3 * a.length; i++) expected += a[(start + i) % a.length];
+            Asserts.assertEquals(testCircular(a, start, 3 * a.length), expected);
+        }
+        Asserts.assertTrue(WB.isMethodCompiled(slice) && WB.isMethodCompiled(circular),
+                "ordinary checked slice and circular loops executed");
+        assertBoundsEliminated(slice);
+        assertBoundsEliminated(circular);
+        Asserts.assertEquals(testCheckedSlice(a, a.length, 0, 1), 0);
+        Asserts.assertEquals(testCheckedSlice(a, 1, a.length, 1), -1);
+        Asserts.assertEquals(testCheckedSlice(a, -1, 5, 1), -1);
+        Asserts.assertEquals(testCheckedSlice(a, 0, 5, Integer.MAX_VALUE), -1);
+        Asserts.assertEquals(testCircular(a, a.length, 1), -1);
+
+        // A mature short-trip profile peels several accesses before PEA.
+        WB.deoptimizeMethod(slice);
+        WB.setBooleanVMFlag("UseCompiler", false);
+        try {
+            WB.markMethodProfiled(slice);
+            for (int i = 0; i < 20000; i++) testCheckedSlice(a, i & 15, 16, 1 + (i & 7));
+        } finally {
+            WB.setBooleanVMFlag("UseCompiler", useCompiler);
+        }
+        compiled("testCheckedSlice", int[].class, int.class, int.class, int.class);
+        Asserts.assertEquals(testCheckedSlice(a, 1, 16, 7), a[1] + a[8] + a[15]);
+        Asserts.assertTrue(WB.isMethodCompiled(slice), "short-profile ordinary slice executed");
+        assertBoundsEliminated(slice);
+        compiled("testUncheckedStride", int[].class, int.class, int.class, int.class);
+        int[] sideEffects = new int[16];
+        expect(ArrayIndexOutOfBoundsException.class,
+                () -> testUncheckedStride(sideEffects, 2, 10, Integer.MAX_VALUE));
+        Asserts.assertEquals(sideEffects[0], 2, "writes up to and including the failing iteration");
         Method stride = compiled("testBoundedStride", int[].class, int.class, int.class);
         Method wide = compiled("testWideEnd", int[].class, long.class);
         for (int step : new int[] {1, 3, 7, 1024}) {
