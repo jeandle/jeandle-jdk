@@ -64,6 +64,7 @@ public class TestPEAHarnessSmoke {
         testPoisonIdentifierRecognition(noArgs);
         testCallableOperandBoundaries(noArgs);
         testSyntheticParser(noArgs, complex, decoy);
+        testRepeatedInvocations(noArgs, complex);
         testEffectSequences(noArgs);
         testTypedDeoptParser(noArgs);
         testMalformedDeoptBundles(noArgs);
@@ -1047,6 +1048,65 @@ public class TestPEAHarnessSmoke {
                 "typed effect detail exactly restores the pre-sequence producer form");
         Asserts.assertTrue(valid.effects().get(0).detail().contains("seq=77"),
                 "removing seq= preserves the target instruction detail");
+    }
+
+    private static void testRepeatedInvocations(Method method, Method overload) {
+        PEATestUtils.MethodId id = PEATestUtils.MethodId.rootOf(method);
+        PEATestUtils.MethodId other = PEATestUtils.MethodId.rootOf(overload);
+        String body = function(id, "ret i32 1");
+        String finalBody = function(id, "ret i32 2");
+        String first = String.join("\n",
+                before(id, 0), body, stats(id, 1, 0, 0),
+                effect("EliminateAllocation", id, 0, "[VO=0]"),
+                after(id, 0, false), finalBody, summary(id, 1, "iteration-cap"));
+        String second = String.join("\n",
+                before(id, 0), finalBody, after(id, 0), finalBody,
+                summary(id, 1, "fixpoint"));
+        String unrelated = String.join("\n",
+                before(other, 0), function(other, "ret i32 99"),
+                after(other, 0), function(other, "ret i32 99"),
+                summary(other, 1, "fixpoint"));
+        String transcript = String.join("\n", first, unrelated, second);
+        var reports = PEATestUtils.PEAReport.parseInvocations(transcript, id);
+        Asserts.assertEquals(reports.size(), 2);
+        Asserts.assertEquals(reports.getFirst().roundCount(), 1);
+        Asserts.assertEquals(reports.getLast().roundCount(), 1);
+        reports.getFirst().assertStoppedAtIterationCap();
+        reports.getLast().assertStoppedAtFixpoint();
+        reports.getFirst().round0Before().assertPresent("ret i32 1");
+        reports.getLast().round0Before().assertPresent("ret i32 2");
+        Asserts.assertEquals(reports.getFirst().effects("EliminateAllocation").size(), 1);
+        Asserts.assertEquals(reports.getLast().effects("EliminateAllocation").size(), 0);
+        Asserts.assertTrue(reports.getFirst().round(0).hasStats());
+        Asserts.assertFalse(reports.getLast().round(0).hasStats());
+        var repeatedEffects = PEATestUtils.PEAReport.parseInvocations(first + "\n" + first, id);
+        Asserts.assertEquals(repeatedEffects.getFirst().effects("EliminateAllocation").getFirst().sequence(), 0L);
+        Asserts.assertEquals(repeatedEffects.getLast().effects("EliminateAllocation").getFirst().sequence(), 0L);
+        expectFailure("single-invocation API rejects repeated reports",
+                () -> PEATestUtils.PEAReport.parse(transcript, id));
+
+        List<String> malformed = List.of(
+                first + "\n" + summary(id, 1, "iteration-cap"),
+                first + "\n" + summary(id, 0, "iteration-cap"),
+                first + "\n" + before(id, 0) + "\n" + finalBody,
+                first + "\n" + before(id, 0) + "\n" + finalBody + "\n"
+                        + after(id, 0) + "\n" + finalBody,
+                first + "\n" + before(id, 1) + "\n" + finalBody + "\n"
+                        + after(id, 1) + "\n" + finalBody + "\n"
+                        + summary(id, 1, "fixpoint"),
+                first + "\n" + stats(id, 0, 0, 0),
+                first + "\n" + effect("Materialize", id, 0, "[VO=0]"),
+                String.join("\n", before(id, 0), body, after(id, 0), body, second),
+                String.join("\n", before(id, 0), body, after(id, 0), body,
+                        summary(id, 2, "fixpoint"), second),
+                first + "\n" + before(id, 0) + "\n" + finalBody + "\n"
+                        + after(id, 0, false) + "\n" + finalBody + "\n"
+                        + summary(id, 1, "iteration-cap"),
+                unrelated);
+        for (String broken : malformed) {
+            expectFailure("malformed repeated-invocation transcript",
+                    () -> PEATestUtils.PEAReport.parseInvocations(broken, id));
+        }
     }
 
     private static void testMalformedTranscripts(Method method) {
