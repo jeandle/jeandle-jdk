@@ -562,6 +562,7 @@ class JeandleAbstractInterpreter : public StackObj {
   void boundary_check(llvm::Value* array_oop, llvm::Value* index);
 
   void uncommon_trap(Deoptimization::DeoptReason, Deoptimization::DeoptAction, llvm::BasicBlock* insert_block = nullptr);
+  void uncommon_trap(int trap_request, llvm::BasicBlock* insert_block = nullptr);
 
   void return_current(llvm::Value* value);
 
