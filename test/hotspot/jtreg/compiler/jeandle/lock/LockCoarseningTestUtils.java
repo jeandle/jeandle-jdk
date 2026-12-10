@@ -135,6 +135,64 @@ final class LockCoarseningTestUtils {
                 "\\bcall void @llvm\\.lifetime\\.end"));
     }
 
+    static long countSlotOccurrences(String line, String slot) {
+        return countPattern(line, Pattern.compile(
+                Pattern.quote(slot) + "(?![\\w.$])"));
+    }
+
+    static void assertOneCoarsenedRegionWithDeoptReplay(
+            Path dumpDirectory, Class<?> testClass, String method)
+            throws IOException {
+        Path dump = findOptimizedDump(dumpDirectory, testClass, method);
+        String ir = read(dump);
+        Matcher slots = Pattern.compile(
+                "(?m)^\\s*(%BasicLock\\S*) = alloca i64\\b")
+                .matcher(ir);
+        List<String> slotNames = new ArrayList<>();
+        while (slots.find())
+            slotNames.add(slots.group(1));
+
+        Asserts.assertEquals(2, slotNames.size(),
+                "expected the retained BasicLock plus the deopt replay slot in "
+                        + dump + ", got " + slotNames);
+
+        String replaySlot = null;
+        for (String slot : slotNames) {
+            long nonDeoptUses = 0;
+            long replayedUses = 0;
+            for (String line : ir.split("\\R")) {
+                long uses = countSlotOccurrences(line, slot);
+                if (uses == 0 || line.contains(" = alloca i64"))
+                    continue;
+                if (!line.contains("\"deopt\""))
+                    nonDeoptUses += uses;
+                else if (line.contains("i64 8590131212"))
+                    replayedUses += uses;
+            }
+            if (nonDeoptUses == 0 && replayedUses == 1)
+                replaySlot = slot;
+        }
+        Asserts.assertNotNull(replaySlot,
+                "expected one deopt-only BasicLock slot in " + dump);
+
+        long nonDeoptReplayUses = 0;
+        for (String line : ir.split("\\R"))
+            if (!line.contains("\"deopt\"")
+                    && !line.contains(" = alloca i64"))
+                nonDeoptReplayUses += countSlotOccurrences(line, replaySlot);
+        Asserts.assertEquals(0L, nonDeoptReplayUses,
+                "deopt replay slot must have no runtime uses in " + dump);
+
+        long starts = countLifetimeStart(ir);
+        long ends = countLifetimeEnd(ir);
+        Asserts.assertEquals(1L, starts,
+                "expected only the retained BasicLock lifetime start in " + dump
+                        + ", got " + starts);
+        Asserts.assertEquals(1L, ends,
+                "expected only the retained BasicLock lifetime end in " + dump
+                        + ", got " + ends);
+    }
+
     static void assertOneCoarsenedRegion(Path dumpDirectory, Class<?> testClass,
                                          String method) throws IOException {
         assertCoarsenedSlotCount(dumpDirectory, testClass, method, 1L, 1L);
