@@ -599,7 +599,8 @@ void JeandleCompiledCode::fill_one_monitor_value(const StackMapParser& stackmaps
                                                  const DeoptValueEncoding& encode,
                                                  const StackMapParser::LocationAccessor& object,
                                                  const StackMapParser::LocationAccessor& lock,
-                                                 GrowableArray<MonitorValue*>* array) {
+                                                 GrowableArray<MonitorValue*>* array,
+                                                 bool eliminated) {
   assert(array != nullptr, "sanity");
   assert(static_cast<BasicType>(encode.basicType()) == T_OBJECT, "should be");
 
@@ -617,7 +618,7 @@ void JeandleCompiledCode::fill_one_monitor_value(const StackMapParser& stackmaps
     locked_object = new_location_value(object, Location::oop);
   }
   Location basic_lock = Location::new_stk_loc(Location::normal, StackMapUtil::stack_offset(lock));
-  array->append(new MonitorValue(locked_object, basic_lock, false /* eliminated */));
+  array->append(new MonitorValue(locked_object, basic_lock, eliminated));
 }
 
 static bool bytecode_should_reexecute(Bytecodes::Code code) {
@@ -827,13 +828,21 @@ JeandleStackMap* JeandleCompiledCode::parse_stackmap(StackMapParser& stackmaps,
                                  StackMapUtil::stack_offset(lock_location));
           monitors->append(new MonitorValue(owner_ov, basic_lock,
                                             true /* eliminated */));
+        } else if (enc.index() == 2) {
+          // A COARSENED RECURSIVE lock.  Lock coarsening removed this acquire
+          // because the same monitor was already held, but the owner is still a
+          // live oop and the BasicLock slot is distinct.  Build the record as
+          // eliminated so relock_objects replays ObjectSynchronizer::enter on
+          // that slot once, preserving the interpreter-visible recursion depth.
+          fill_one_monitor_value(stackmaps, enc, obj_location, lock_location,
+                                 monitors, true /* eliminated */);
         } else {
           // index=0: REAL (non-eliminated) lock — owner is a live oop (a
           // stack/register location, or null). eliminated=false (the lock is
           // genuinely held, e.g. a re-emitted monitorenter on a materialized
           // VO's OrigAlloc), so relock_objects leaves it alone.
           fill_one_monitor_value(stackmaps, enc, obj_location, lock_location,
-                                 monitors);
+                                 monitors, false /* eliminated */);
         }
         num_deopts -= 3;
         break;
