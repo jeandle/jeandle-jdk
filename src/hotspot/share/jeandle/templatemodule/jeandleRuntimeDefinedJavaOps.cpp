@@ -25,6 +25,7 @@
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #if defined(RISCV64)
 #include "llvm/IR/IntrinsicsRISCV.h"
 #endif
@@ -1269,6 +1270,12 @@ bool RuntimeDefinedJavaOps::define_all(llvm::Module& template_module) {
   define_card_table_barrier(template_module);
   define_pre_barrier(template_module);
   define_pre_barrier_loaded(template_module);
+  if (!UseG1GC || !UseCompressedOops) {
+    if (llvm::Function* barrier = template_module.getFunction("jeandle.g1_pre_barrier_loaded_narrow")) {
+      llvm::removeFromUsedLists(template_module, [barrier](llvm::Constant* value) { return value == barrier; });
+      barrier->eraseFromParent();
+    }
+  }
   define_post_barrier(template_module);
   define_get_class(template_module);
   define_current_thread_obj(template_module);

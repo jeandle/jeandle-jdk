@@ -210,12 +210,13 @@ declare hotspotcc void @jeandle.clone_payload(ptr addrspace(1), i64, ptr addrspa
 ; parser can look up other JavaOps by name while materializing a callee.
 ; After inlining, LLVM can prune private JavaOps with no live IR users.
 ; Keep private entry points that acquire callers from later passes until lowering.
-@llvm.used = appending addrspace(1) global [11 x ptr] [
+@llvm.used = appending addrspace(1) global [12 x ptr] [
   ptr @jeandle.card_table_barrier,
   ptr @jeandle.g1_pre_barrier,
   ptr @jeandle.g1_post_barrier,
   ptr @jeandle.pre_barrier,
   ptr @jeandle.pre_barrier_loaded,
+  ptr @jeandle.g1_pre_barrier_loaded_narrow,
   ptr @jeandle.post_barrier,
   ptr @jeandle.encode_heap_oop,
   ptr @jeandle.decode_heap_oop,
@@ -1110,6 +1111,27 @@ check_null:
   br i1 %is_null, label %done, label %enqueue
 
 enqueue:
+  call hotspotcc void @jeandle.g1_satb_enqueue(ptr addrspace(1) %pre_val)
+  ret void
+}
+
+define private hotspotcc void @jeandle.g1_pre_barrier_loaded_narrow(ptr addrspace(3) %narrow_val) noinline "lower-phase"="9" "jeandle-java-heap-write"="none" #0 {
+entry:
+  %marking_offset = load i32, ptr @G1ThreadLocalData.satb_mark_queue_active_offset
+  %marking_adr = inttoptr i32 %marking_offset to ptr addrspace(2)
+  %marking = load i8, ptr addrspace(2) %marking_adr
+  %is_not_marking = icmp eq i8 %marking, 0
+  br i1 %is_not_marking, label %done, label %check_null
+
+done:
+  ret void
+
+check_null:
+  %is_null = icmp eq ptr addrspace(3) %narrow_val, null
+  br i1 %is_null, label %done, label %enqueue
+
+enqueue:
+  %pre_val = addrspacecast ptr addrspace(3) %narrow_val to ptr addrspace(1)
   call hotspotcc void @jeandle.g1_satb_enqueue(ptr addrspace(1) %pre_val)
   ret void
 }

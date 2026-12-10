@@ -28,6 +28,7 @@
 #include "llvm/IR/Jeandle/GCStrategy.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -2591,8 +2592,8 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
     BasicType memory_type = desc.type;
     if (UseCompressedOops) {
       memory_type = T_NARROWOOP;
-      value = builder.CreateAddrSpaceCast(
-          value, JeandleType::java2llvm(memory_type, context));
+      value = llvm::jeandle::createOopCast(
+          builder, value, JeandleType::java2llvm(memory_type, context));
     }
     _interp->store_to_address(address, value, memory_type, ordering);
   } else {
@@ -2606,8 +2607,8 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
       load->setName("unsafe_get_ref_raw");
     }
     if (memory_type == T_NARROWOOP) {
-      result = builder.CreateAddrSpaceCast(
-          result, result_type, "unsafe_get_ref");
+      result = llvm::jeandle::createOopCast(
+          builder, result, result_type, "unsafe_get_ref");
     }
     _interp->_jvm->push(desc.type, result);
   }
@@ -2665,7 +2666,7 @@ llvm::Value* JeandleIntrinsicLowering::emit_unsafe_direct_atomic(
 
   auto to_storage = [&](llvm::Value* operand) -> llvm::Value* {
     if (desc.type == T_OBJECT) {
-      return builder.CreateAddrSpaceCast(operand, storage_type);
+      return llvm::jeandle::createOopCast(builder, operand, storage_type);
     }
     return builder.CreateIntCast(operand, storage_type, true);
   };
@@ -2695,7 +2696,7 @@ llvm::Value* JeandleIntrinsicLowering::emit_unsafe_direct_atomic(
 
   llvm::Type* result_type = JeandleType::java2llvm(desc.type, context);
   if (desc.type == T_OBJECT) {
-    return builder.CreateAddrSpaceCast(result, result_type);
+    return llvm::jeandle::createOopCast(builder, result, result_type);
   }
   return builder.CreateIntCast(result, result_type, true, "unsafe_atomic_old");
 }
@@ -3684,8 +3685,8 @@ llvm::Value* JeandleIntrinsicLowering::load_instance_object_field(
   llvm::Value* value = _interp->load_from_address(
       field_addr, ref_type, llvm::AtomicOrdering::Unordered);
   if (ref_type == T_NARROWOOP) {
-    value = builder.CreateAddrSpaceCast(
-        value, JeandleType::java2llvm(T_OBJECT, *_interp->_context), name);
+    value = llvm::jeandle::createOopCast(
+          builder, value, JeandleType::java2llvm(T_OBJECT, *_interp->_context), name);
   }
   return value;
 }

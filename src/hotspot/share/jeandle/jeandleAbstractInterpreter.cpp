@@ -32,6 +32,7 @@
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include <string>
 
 #include "jeandle/jeandleAbstractInterpreter.hpp"
@@ -2916,7 +2917,7 @@ void JeandleAbstractInterpreter::do_get_xxx(ciField* field, bool is_static) {
 
   if (bt == T_NARROWOOP) {
     llvm::Type* oop_type = JeandleType::java2llvm(T_OBJECT, *_context);
-    value = _ir_builder.CreateAddrSpaceCast(value, oop_type);
+    value = llvm::jeandle::createOopCast(_ir_builder, value, oop_type);
   }
 
   _jvm->push(field->type()->basic_type(), value);
@@ -2941,7 +2942,7 @@ void JeandleAbstractInterpreter::do_put_xxx(ciField* field, bool is_static) {
       : llvm::AtomicOrdering::Unordered;
   if (UseCompressedOops && is_reference_type(bt)) {
     llvm::Type* narrow_oop_type = JeandleType::java2llvm(T_NARROWOOP, *_context);
-    value = _ir_builder.CreateAddrSpaceCast(value, narrow_oop_type);
+    value = llvm::jeandle::createOopCast(_ir_builder, value, narrow_oop_type);
     bt = T_NARROWOOP;
   }
   store_to_address(addr, value, bt, ordering);
@@ -3179,7 +3180,7 @@ void JeandleAbstractInterpreter::do_array_load(BasicType basic_type) {
 
       if (UseCompressedOops) {
         llvm::Type* oop_type = JeandleType::java2llvm(T_OBJECT, *_context);
-        load_value = _ir_builder.CreateAddrSpaceCast(load_value, oop_type);
+        load_value = llvm::jeandle::createOopCast(_ir_builder, load_value, oop_type);
       }
 
       _jvm->apush(load_value);
@@ -3259,7 +3260,7 @@ void JeandleAbstractInterpreter::do_array_store(BasicType basic_type) {
           ? llvm::jeandle::AddrSpace::NarrowOopAddrSpace
           : llvm::jeandle::AddrSpace::JavaHeapAddrSpace);
       if (UseCompressedOops) {
-        value = _ir_builder.CreateAddrSpaceCast(value, store_type);
+        value = llvm::jeandle::createOopCast(_ir_builder, value, store_type);
       }
       do_array_store_inner(T_OBJECT, store_type, value);
       break;
