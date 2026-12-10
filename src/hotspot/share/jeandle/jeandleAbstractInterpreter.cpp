@@ -3953,9 +3953,8 @@ void JeandleAbstractInterpreter::shared_lock(LockValue lock) {
   // call inside the unexpanded body is invisible to PEA.
   if (DiagnoseSyncOnValueBasedClasses != 0) {
     // Off-by-default diagnostic: keep the value-based check and its own slow
-    // path in user IR. PEA already materializes on jeandle.check_if_value_based,
-    // so atomicity on this rare path is not expected; the value-based warning
-    // is triggered by routing directly to the SharedRuntime slow routine.
+    // path in user IR. The SharedRuntime slow routine observes the lock
+    // object and reports synchronization on a value-based class.
     llvm::BasicBlock* monitorenter_slow_path = llvm::BasicBlock::Create(*_context, "bci_" + std::to_string(cur_bci) + "_monitorenter_slow_path", _llvm_func);
     llvm::BasicBlock* monitor_entered = llvm::BasicBlock::Create(*_context, "bci_" + std::to_string(cur_bci) + "_monitor_entered", _llvm_func);
     llvm::BasicBlock* not_value_based = llvm::BasicBlock::Create(*_context, "bci_" + std::to_string(cur_bci) + "_not_value_based", _llvm_func);

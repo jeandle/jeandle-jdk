@@ -867,7 +867,8 @@ JAVA_OP_END
 // No GC barrier is applied (AS_NO_KEEPALIVE semantics): refersTo0 should not keep
 // the referent alive. Equivalent to C2's inline_reference_refersTo0() which uses
 // the AS_NO_KEEPALIVE decorator to suppress the G1 SATB pre-barrier.
-DEF_JAVA_OP(reference_refers_to, 1, llvm::Type::getInt32Ty(context),
+// Expose the comparison to PEA while retaining the referent read and CPUOrder.
+DEF_JAVA_OP(reference_refers_to, 0, llvm::Type::getInt32Ty(context),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),  // reference (this)
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))  // obj
   llvm::Value* ref_obj    = func->getArg(0);

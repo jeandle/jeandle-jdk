@@ -24,8 +24,8 @@
  *          instances, subclasses and arrays; field access around getClass still
  *          folds. The Class-mirror identity and array-class exactness match
  *          Java semantics.
- *          (foldLoadKlass is not Java-reachable: only phase-1 template bodies and
- *          the unloaded-catch path emit jeandle.load_klass, so it is lit-only.)
+ *          Queries after merging distinct fresh objects use their per-path
+ *          array lengths and exact classes.
  * @library /test/lib /
  * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
@@ -53,12 +53,18 @@ public class TestPEAGetClassAndArrayTypes {
         Method objArr = TestWrapper.class.getMethod("getClassObjectArray");
         Method ifaceArr = TestWrapper.class.getMethod("getClassInterfaceArray");
         Method fields = TestWrapper.class.getMethod("fieldsAroundGetClass", boolean.class);
-        Method[] targets = {exact, sub, iface, primArr, objArr, ifaceArr, fields};
+        Method lengthPhi = TestWrapper.class.getMethod("lengthPhi", boolean.class);
+        Method classPhi = TestWrapper.class.getMethod("classPhi", boolean.class);
+        Method typePhi = TestWrapper.class.getMethod("typePhi", boolean.class);
+        Method deoptPhi = TestWrapper.class.getMethod("deoptPhi", boolean.class);
+        Method requestDeopt = TestWrapper.class.getDeclaredMethod("requestDeopt");
+        Method[] targets = {exact, sub, iface, primArr, objArr, ifaceArr, fields,
+                            lengthPhi, classPhi, typePhi, deoptPhi};
 
-        PEATestUtils.behaviorRun(WRAPPER, targets).runPEAOnOffEquivalent();
+        PEATestUtils.behaviorRun(WRAPPER, targets).dontinline(requestDeopt).runPEAOnOffEquivalent();
 
         try (PEATestUtils.RunResult run =
-                PEATestUtils.shapeRun(WRAPPER, targets).run()) {
+                PEATestUtils.shapeRun(WRAPPER, targets).dontinline(requestDeopt).run()) {
             assertGetClassFolded(run, exact, 1);
             assertGetClassFolded(run, sub, 1);
             assertGetClassFolded(run, iface, 2);
@@ -66,6 +72,17 @@ public class TestPEAGetClassAndArrayTypes {
             assertGetClassFolded(run, objArr, 1);
             assertGetClassFolded(run, ifaceArr, 2);
             assertGetClassFolded(run, fields, 1);
+            for (Method target : new Method[] {lengthPhi, classPhi, typePhi}) {
+                PEATestUtils.IRBody after = run.report(target).finalAfter();
+                Asserts.assertEquals(after.peaAllocCount(), 0, target + " allocations");
+                after.assertAbsent("jeandle.arraylength");
+                after.assertAbsent("jeandle.get_class");
+                after.assertAbsent("jeandle.load_klass");
+                after.assertAbsent("poison");
+            }
+            PEATestUtils.IRBody live = run.report(deoptPhi).finalAfter();
+            live.assertAbsent("jeandle.get_class");
+            Asserts.assertEquals(live.peaAllocCount(), 2, "both returned identities remain available");
         }
     }
 
@@ -105,13 +122,18 @@ public class TestPEAGetClassAndArrayTypes {
     public static class TestWrapper {
         private static final String EXPECTED_DIGEST = "228c3dd1ad46d1f2";
 
+        private static Method deoptTarget;
+        private static Class<?> observedMirror;
+
         public static class Pojo { int x; }
         public static class SubPojo extends Pojo { int y; }
+        public static final class Other { }
         public interface Iface2 { }
         public static class Iface2Impl implements Iface2 { }
 
         public static void main(String[] args) throws Exception {
-            new Pojo(); new SubPojo(); new Iface2Impl();
+            new Pojo(); new SubPojo(); new Iface2Impl(); new Other();
+            deoptPhi(true);
             PEATestUtils.compileConfiguredTargetsAtLevel4();
 
             long digest = 0x9E3779B97F4A7C15L;
@@ -123,7 +145,16 @@ public class TestPEAGetClassAndArrayTypes {
             digest = mix(digest, getClassInterfaceArray());
             for (boolean mutate : new boolean[] {false, true}) {
                 digest = mix(digest, fieldsAroundGetClass(mutate));
+                Asserts.assertEquals(lengthPhi(mutate), mutate ? 10 : 20);
+                Asserts.assertEquals(classPhi(mutate), mutate ? Pojo.class : Other.class);
+                Asserts.assertEquals(typePhi(mutate), !mutate);
             }
+
+            Asserts.assertEquals(deoptPhi(true).getClass(), Pojo.class);
+            Asserts.assertEquals(observedMirror, Pojo.class);
+            deoptTarget = TestWrapper.class.getMethod("deoptPhi", boolean.class);
+            Asserts.assertEquals(deoptPhi(false).getClass(), Other.class);
+            Asserts.assertEquals(observedMirror, Other.class);
 
             String payload = Long.toUnsignedString(digest, 16);
             if (EXPECTED_DIGEST != null) {
@@ -194,6 +225,35 @@ public class TestPEAGetClassAndArrayTypes {
             r += (c == Iface2Impl[].class) ? 1 : 0;
             r += (c == Iface2[].class) ? 10 : 0;
             return r;
+        }
+
+        public static int lengthPhi(boolean flag) {
+            int[] array = flag ? new int[10] : new int[20];
+            return array.length;
+        }
+
+        public static Class<?> classPhi(boolean flag) {
+            Object object = flag ? new Pojo() : new Other();
+            return object.getClass();
+        }
+
+        public static boolean typePhi(boolean flag) {
+            Object object = flag ? new Pojo() : new Other();
+            return object instanceof Other;
+        }
+
+        public static Object deoptPhi(boolean flag) {
+            Object object = flag ? new Pojo() : new Other();
+            Class<?> mirror = object.getClass();
+            requestDeopt();
+            observedMirror = mirror;
+            return object;
+        }
+
+        private static void requestDeopt() {
+            if (deoptTarget != null) {
+                PEATestUtils.deoptimizeActiveFrame(deoptTarget, 2);
+            }
         }
 
         public static int fieldsAroundGetClass(boolean mutate) {

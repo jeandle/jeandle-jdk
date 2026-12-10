@@ -19,8 +19,7 @@
 
 /*
  * @test
- * @summary PEA folds array store checks only when the runtime array component
- *          type proves the value compatible
+ * @summary PEA specializes aastore predicates while preserving the failure BCI and array contents
  * @library /test/lib /
  * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
@@ -68,8 +67,8 @@ public class TestArrayStoreCheckVirtualArray {
             assertCompatibleVirtual(run, stringAndNull, 1, 3, 3);
             assertCompatibleVirtual(run, component, 1, 1, 1);
             assertCompatibleVirtual(run, covariance, 1, 2, 2);
-            assertConservative(run, incompatible, 2, 2, 1);
-            assertConservative(run, unknown, 1, 2, 1);
+            assertVirtualArrayFailure(run, incompatible, 2, false);
+            assertVirtualArrayFailure(run, unknown, 1, true);
             assertConservative(run, materialized, 1, 2, 1);
             assertPrimitiveControl(run, primitive);
         }
@@ -114,6 +113,23 @@ public class TestArrayStoreCheckVirtualArray {
         finalIR.assertAbsent(ARRAY_STORE_CHECK);
         finalIR.assertAbsent("store atomic");
         finalIR.assertAbsent("load atomic");
+    }
+
+    private static void assertVirtualArrayFailure(PEATestUtils.RunResult run, Method target,
+                                                  int allocations, boolean dynamicValue)
+            throws Exception {
+        PEATestUtils.PEAReport report = run.report(target);
+        PEATestUtils.IRBody before = report.round0Before();
+        Asserts.assertEquals(before.peaAllocCount(), allocations);
+        List<Integer> checks = arrayStoreCheckBCIs(before);
+        Asserts.assertEquals(checks.size(), 2);
+        PEATestUtils.IRBody after = report.finalAfter();
+        after.assertAbsent(ARRAY_STORE_CHECK);
+        Asserts.assertEquals(after.peaAllocCount(), 0, target + ": local allocations");
+        after.assertLineCount("@jeandle.check_nullable_value", dynamicValue ? 1 : 0);
+        Asserts.assertFalse(after.callOccurrencesAtBCI(
+                "llvm.experimental.deoptimize.i32", checks.get(1)).isEmpty(),
+                target + ": failed aastore resumes at its original BCI");
     }
 
     private static void assertConservative(PEATestUtils.RunResult run, Method target,

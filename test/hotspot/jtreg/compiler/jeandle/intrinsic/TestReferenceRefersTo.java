@@ -27,7 +27,8 @@
  * @library /test/lib /
  * @build compiler.jeandle.fileCheck.FileCheck
  * @run main/othervm -Xcomp -XX:-TieredCompilation
- *      -XX:+UseJeandleCompiler -XX:+UseG1GC
+ *      -XX:+UseJeandleCompiler -XX:+JeandleDoPEA -XX:+UseG1GC
+ *      -XX:CompileCommand=inline,java.lang.ref.Reference::refersTo*
  *      -XX:+JeandleDumpIR
  *      -XX:CompileCommand=compileonly,*TestReferenceRefersTo*::test*
  *      compiler.jeandle.intrinsic.TestReferenceRefersTo
@@ -48,6 +49,10 @@ public class TestReferenceRefersTo {
         return ref.refersTo(obj);
     }
 
+    private static boolean testFresh(WeakReference<Object> ref) {
+        return ref.refersTo(new Object());
+    }
+
     private static boolean testPhantomRefersTo(PhantomReference<Object> ref, Object obj) {
         // This call will be intrinsified to jeandle.reference_refers_to
         return ref.refersTo(obj);
@@ -63,6 +68,13 @@ public class TestReferenceRefersTo {
                 "WeakReference.refersTo(other) should return false");
         Asserts.assertFalse(testWeakRefersTo(weakRef, null),
                 "WeakReference.refersTo(null) should return false when referent is non-null");
+
+        Asserts.assertFalse(testFresh(weakRef));
+        try {
+            testFresh(null);
+            throw new AssertionError("null Reference receiver");
+        } catch (NullPointerException expected) {
+        }
 
         ReferenceQueue<Object> queue = new ReferenceQueue<>();
         PhantomReference<Object> phantomRef = new PhantomReference<>(obj, queue);
@@ -103,5 +115,10 @@ public class TestReferenceRefersTo {
         FileCheck optimized = new FileCheck(currentDir,
                 TestReferenceRefersTo.class.getDeclaredMethod("testWeakRefersTo", WeakReference.class, Object.class), true);
         optimized.checkPattern("fence syncscope\\(\"singlethread\"\\) seq_cst");
+
+        FileCheck fresh = new FileCheck(currentDir,
+                TestReferenceRefersTo.class.getDeclaredMethod("testFresh", WeakReference.class), true);
+        fresh.checkNotPattern("(?:call|invoke).*@new_instance\\b");
+        fresh.checkPattern("fence syncscope\\(\"singlethread\"\\) seq_cst");
     }
 }

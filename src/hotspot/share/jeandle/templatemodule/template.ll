@@ -1193,6 +1193,19 @@ check_subtype:
   ret i1 %is_subtype
 }
 
+; One-sided aastore predicates used when PEA supplies an exact Klass.
+define hotspotcc i1 @jeandle.check_nullable_value(ptr %component, ptr addrspace(1) %value) noinline "lower-phase"="1" #0 {
+  %ok = call hotspotcc i1 @jeandle.checkcast(ptr %component, ptr addrspace(1) %value)
+  ret i1 %ok
+}
+
+define hotspotcc i1 @jeandle.check_array_component(ptr %value_klass, ptr addrspace(1) %array) noinline "lower-phase"="1" #0 {
+  %array_klass = call hotspotcc ptr @jeandle.load_klass(ptr addrspace(1) %array)
+  %component = call hotspotcc ptr @jeandle.load_array_element_klass(ptr %array_klass)
+  %ok = call hotspotcc i1 @jeandle.check_klass_subtype(ptr %value_klass, ptr %component)
+  ret i1 %ok
+}
+
 ; Implementation of array store check operation
 ; lower-phase=1: survive JavaOperationLower(0) so the call reaches PEA, which
 ; folds it via foldArrayStoreCheck (eliding it for provably-compatible values

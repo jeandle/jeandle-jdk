@@ -26,6 +26,7 @@ public class TestPEACopyFold {
 
     public static void main(String[] args) throws Exception {
         Method v2vInt = TestWrapper.class.getMethod("testArrayCopyIntV2V");
+        Method publish = TestWrapper.class.getMethod("testPublishPrimitive");
         Method v2vRef = TestWrapper.class.getMethod("testArrayCopyRefV2V");
         Method copyOf = TestWrapper.class.getMethod("testCopyOfString");
         Method copyOfRange = TestWrapper.class.getMethod("testCopyOfRangeString");
@@ -47,7 +48,7 @@ public class TestPEACopyFold {
         Method cloneManyFields =
                 TestWrapper.class.getMethod("testConcreteCloneManyFields");
         Method requestDeopt = TestWrapper.class.getDeclaredMethod("requestDeopt");
-        Method[] targets = {v2vInt, v2vRef, copyOf, copyOfRange, overlap,
+        Method[] targets = {v2vInt, publish, v2vRef, copyOf, copyOfRange, overlap,
                             escape, deoptV2V, deoptConcrete, cloneRef, cloneInt,
                             cloneInstance, cloneInstanceConcrete, cloneManyFields,
                             exceptions,
@@ -67,7 +68,7 @@ public class TestPEACopyFold {
 
         // Each copy kind must fold through the real frontend and execute
         // with the same configuration as the behavior comparison.
-        try (PEATestUtils.RunResult run = PEATestUtils.shapeRun(WRAPPER, v2vInt, cloneRef, cloneInt, deoptConcrete,
+        try (PEATestUtils.RunResult run = PEATestUtils.shapeRun(WRAPPER, v2vInt, publish, cloneRef, cloneInt, deoptConcrete,
                                                               copyOf, copyOfRange, cloneInstance,
                                                               cloneInstanceConcrete, cloneManyFields,
                                                               largeCopy, largeOverlap, largeClone,
@@ -76,6 +77,7 @@ public class TestPEACopyFold {
                 .inline(manyClone)
                 .run()) {
             assertFold(run, v2vInt, 2);
+            assertFold(run, publish, 1);
             assertFold(run, cloneRef, 2);
             assertFold(run, cloneInt, 2);
             assertFold(run, deoptConcrete, 1);
@@ -129,6 +131,7 @@ public class TestPEACopyFold {
     public static final class TestWrapper implements Cloneable {
         private static final String[] SRC_STRINGS = {"aa", "bb", "cc", "dd"};
         private static final int[] SRC_INTS = {10, 20, 30, 40, 50, 60};
+        private static final int[] PUBLISHED = {11, 22, 33, 44};
         private static int[] sinkInt;
         private static String[] sinkRef;
 
@@ -158,6 +161,9 @@ public class TestPEACopyFold {
             // before its deopt request.
             if (configured("testArrayCopyIntV2V")) {
                 payload = mix(payload, testArrayCopyIntV2V());
+            }
+            if (configured("testPublishPrimitive")) {
+                payload = mix(payload, testPublishPrimitive());
             }
             if (configured("testArrayCopyRefV2V")) {
                 payload = mix(payload, testArrayCopyRefV2V());
@@ -489,6 +495,16 @@ public class TestPEACopyFold {
             return sum;
         }
 
+        public static long testPublishPrimitive() {
+            int[] source = {PUBLISHED[0] + 8, 0};
+            System.arraycopy(source, 0, PUBLISHED, 1, source.length);
+            Asserts.assertEQ(PUBLISHED[0], 11);
+            Asserts.assertEQ(PUBLISHED[1], 19);
+            Asserts.assertEQ(PUBLISHED[2], 0);
+            Asserts.assertEQ(PUBLISHED[3], 44);
+            return PUBLISHED[1];
+        }
+
         public static long testLargeVirtualCopy() {
             int[] src = new int[16];
             src[0] = 19;
@@ -582,6 +598,21 @@ public class TestPEACopyFold {
                 System.arraycopy(new int[2], 0, new int[2], 0, -1);
             } catch (ArrayIndexOutOfBoundsException e) {
                 caught += 1000;
+            }
+            int original = PUBLISHED[3];
+            try {
+                System.arraycopy(new int[]{55, 66}, 0, PUBLISHED, 3, 2);
+                throw new AssertionError("copied beyond destination length");
+            } catch (ArrayIndexOutOfBoundsException expected) {
+                Asserts.assertEQ(PUBLISHED[3], original);
+            }
+            String[] words = {"before", "untouched"};
+            try {
+                System.arraycopy(new Object[]{"after", new Object()}, 0, words, 0, 2);
+                throw new AssertionError("incompatible reference element copied");
+            } catch (ArrayStoreException expected) {
+                Asserts.assertEQ(words[0], "after");
+                Asserts.assertEQ(words[1], "untouched");
             }
             return caught;
         }
