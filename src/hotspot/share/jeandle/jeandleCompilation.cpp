@@ -77,6 +77,7 @@
 #include "compiler/compilerOracle.hpp"
 #include "logging/log.hpp"
 #include "memory/resourceArea.hpp"
+#include "oops/compressedOops.inline.hpp"
 #include "opto/c2_globals.hpp"
 #include "runtime/handles.inline.hpp"
 #include "runtime/globals.hpp"
@@ -1337,7 +1338,12 @@ void JeandleCompilation::setup_llvm_module(llvm::MemoryBuffer* template_buffer) 
 
   llvm::NamedMDNode* metadata_node = _llvm_module->getOrInsertNamedMetadata(llvm::jeandle::Metadata::JavaMethodCompilation);
   llvm::Constant* compressed = llvm::ConstantInt::getBool(*_context, UseCompressedOops);
-  metadata_node->addOperand(llvm::MDNode::get(*_context, llvm::ConstantAsMetadata::get(compressed)));
+  // A decode is one shift with a zero heap base register and a select with
+  // one. The flag tells the compiler where a comparison in the narrow form
+  // removes that select.
+  llvm::Constant* zero_base = llvm::ConstantInt::getBool(*_context, UseCompressedOops && CompressedOops::base() == nullptr);
+  metadata_node->addOperand(llvm::MDNode::get(*_context, {llvm::ConstantAsMetadata::get(compressed),
+                                                           llvm::ConstantAsMetadata::get(zero_base)}));
 }
 
 static std::string construct_dump_path(const std::string& method_name,

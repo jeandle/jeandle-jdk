@@ -194,4 +194,81 @@ public class JeandleOopNull {
             bh.consume(U.getAndSetReference(cell, LEFT, null));
         }
     }
+
+    static class Node {
+        Node next;
+        int value;
+    }
+
+    // Null-terminated lists of several lengths. A walk reads the value and
+    // the successor of every node; its loop variable is a merged reference.
+    @State(Scope.Thread)
+    public static class Walks {
+        Node head4;
+        Node head16;
+        Node head64;
+        Node head256;
+
+        @Setup
+        public void setup() {
+            head4 = list(4);
+            head16 = list(16);
+            head64 = list(64);
+            head256 = list(256);
+        }
+
+        private static Node list(int length) {
+            Node head = new Node();
+            head.value = length;
+            Node node = head;
+            for (int i = length - 1; i > 0; i--) {
+                node.next = new Node();
+                node = node.next;
+                node.value = i;
+            }
+            return head;
+        }
+    }
+
+    // The head comes from a field, as in a collection: a reference that
+    // arrives as an argument has no narrow form to begin with.
+    @Benchmark
+    @OperationsPerInvocation(4)
+    public int walk4(Walks state) {
+        int sum = 0;
+        for (Node node = state.head4; node != null; node = node.next) {
+            sum += node.value;
+        }
+        return sum;
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(16)
+    public int walk16(Walks state) {
+        int sum = 0;
+        for (Node node = state.head16; node != null; node = node.next) {
+            sum += node.value;
+        }
+        return sum;
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(64)
+    public int walk64(Walks state) {
+        int sum = 0;
+        for (Node node = state.head64; node != null; node = node.next) {
+            sum += node.value;
+        }
+        return sum;
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(256)
+    public int walk256(Walks state) {
+        int sum = 0;
+        for (Node node = state.head256; node != null; node = node.next) {
+            sum += node.value;
+        }
+        return sum;
+    }
 }
