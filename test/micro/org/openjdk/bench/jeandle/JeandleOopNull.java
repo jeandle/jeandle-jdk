@@ -271,4 +271,27 @@ public class JeandleOopNull {
         }
         return sum;
     }
+
+    // Each dereference but the first is a decoded reference behind an
+    // implicit null guard.
+    @Benchmark
+    @OperationsPerInvocation(1)
+    public int implicitChain4(Walks state) {
+        return state.head16.next.next.next.next.value;
+    }
+
+    // Explicit null tests on decoded references, each before its dereference.
+    @Benchmark
+    @OperationsPerInvocation(1)
+    public int explicitChain4(Walks state) {
+        Node a = state.head16.next;
+        if (a == null) return -1;
+        Node b = a.next;
+        if (b == null) return -2;
+        Node c = b.next;
+        if (c == null) return -3;
+        Node d = c.next;
+        if (d == null) return -4;
+        return d.value;
+    }
 }

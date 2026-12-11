@@ -19,7 +19,7 @@
 
 /*
  * @test
- * @summary Keep a null guard that can be a faulting access in that form, and compare the loop variable of a list walk in the narrow form with a heap base register
+ * @summary Compare the null guards of decoded references and the loop variable of a list walk in the narrow form with a heap base register, and keep the faulting guards with a zero heap base
  * @requires os.family == "linux" & os.arch == "amd64"
  * @modules java.base/jdk.internal.misc jdk.hotspot.agent/sun.jvm.hotspot.debugger.posix.elf
  * @library /test/lib /
@@ -50,11 +50,12 @@ import sun.jvm.hotspot.debugger.posix.elf.ELFFileParser;
 
 /**
  * A null guard keeps the wide form where the machine pass can turn the
- * access behind it into the faulting check: that form has no test at all.
- * The loop variable of a list walk is compared in the narrow form with a
- * heap base register only. There the wide form pays the null-safe decode in
- * every iteration; with a zero heap base the decode is one shift, and the
- * narrow form would trade it for a copy.
+ * access behind it into the faulting check and the decoded reference costs
+ * nothing that the narrow form saves: with a zero heap base it is one shift.
+ * With a heap base register the machine pass cannot fold the access, and the
+ * wide form pays the null-safe decode on every path: the guard then compares
+ * the narrow value. The loop variable of a list walk is merged from decoded
+ * values and is compared in the narrow form with a heap base register only.
  */
 public class TestDecodedNullGuardCodegen {
     private static final String TARGET = TestDecodedNullGuardCodegen.class.getName();
@@ -70,8 +71,10 @@ public class TestDecodedNullGuardCodegen {
 
     static Box head;
 
-    // The guards of the receiver and of the decoded field both have their
-    // faulting access right behind them.
+    // Both the receiver and the decoded field are dereferenced right after
+    // their guard: the access is the faulting check of the receiver's guard
+    // in either heap mode, and of the decoded field's guard with a zero
+    // heap base only.
     static int chain(Box holder) {
         return holder.first.value;
     }
@@ -91,9 +94,9 @@ public class TestDecodedNullGuardCodegen {
         holder.first = new Box();
         holder.first.value = 7;
         head = holder;
+        Method chain = TestDecodedNullGuardCodegen.class.getDeclaredMethod("chain", Box.class);
         for (Method method : new Method[] {
-                TestDecodedNullGuardCodegen.class.getDeclaredMethod("chain", Box.class),
-                TestDecodedNullGuardCodegen.class.getDeclaredMethod("walk")}) {
+                chain, TestDecodedNullGuardCodegen.class.getDeclaredMethod("walk")}) {
             Asserts.assertTrue(wb.enqueueMethodForCompilation(method, 4), method.toString());
             long until = System.currentTimeMillis() + 30_000;
             while (!wb.isMethodCompiled(method) && System.currentTimeMillis() < until) {
@@ -104,6 +107,14 @@ public class TestDecodedNullGuardCodegen {
         }
         try {
             chain(new Box());
+            throw new AssertionError("missing NullPointerException");
+        } catch (NullPointerException expected) {
+            Asserts.assertEquals(expected.getStackTrace()[0].getMethodName(), "chain");
+        }
+        // The null receiver takes the faulting guard of the compiled code.
+        Asserts.assertTrue(wb.isMethodCompiled(chain), "chain compiled");
+        try {
+            chain(null);
             throw new AssertionError("missing NullPointerException");
         } catch (NullPointerException expected) {
             Asserts.assertEquals(expected.getStackTrace()[0].getMethodName(), "chain");
@@ -158,11 +169,20 @@ public class TestDecodedNullGuardCodegen {
         return false;
     }
 
+    private static long narrowTests(String code) {
+        return code.lines().filter(line -> line.contains("TEST32rr renamable ")).count();
+    }
+
     private static void checkChain(String code, boolean disjoint) {
-        // Both guards keep the faulting form: the receiver and the decoded field.
-        Asserts.assertEQ(faultingAccesses(code), 2L, "faulting accesses in chain");
-        Asserts.assertEquals(code.contains("CMOV"), disjoint, "null-safe decode with a heap base");
-        Asserts.assertEquals(explicitGuard(code, "TEST32rr"), false, "no explicit narrow guard");
+        // The receiver is a wide argument: its guard takes the faulting form
+        // in either mode.
+        Asserts.assertEQ(faultingAccesses(code), disjoint ? 1L : 2L, "faulting accesses in chain");
+        Asserts.assertEquals(code.contains("CMOV"), false, "no null-safe decode");
+        // With a heap base register the decoded field is compared in the
+        // narrow form: its guard is an explicit test.
+        Asserts.assertEquals(explicitGuard(code, "TEST32rr"), disjoint,
+                "explicit guard of the decoded field");
+        Asserts.assertEQ(narrowTests(code), disjoint ? 1L : 0L, "narrow tests in chain");
     }
 
     private static void checkWalk(String code, boolean disjoint) {
@@ -174,9 +194,7 @@ public class TestDecodedNullGuardCodegen {
         }
         Asserts.assertEquals(DECODE_SHIFT.matcher(code).find(), false,
                 "the decode of the loop variable is folded into the addressing");
-        Asserts.assertTrue(code.lines()
-                        .filter(line -> line.contains("TEST32rr renamable ")).count() >= 2,
-                "narrow loop tests");
+        Asserts.assertTrue(narrowTests(code) >= 2, "narrow loop tests");
     }
 
     // LLVM v1 has an 8-byte header, a 16-byte function record and 12-byte
@@ -252,7 +270,7 @@ public class TestDecodedNullGuardCodegen {
         try (var files = Files.list(dir)) {
             List<Path> objects = files.filter(p -> p.getFileName().toString().startsWith(PREFIX))
                     .filter(p -> p.toString().endsWith(".o")).toList();
-            checkFaultMap(objects, rootName(chain), 2);
+            checkFaultMap(objects, rootName(chain), disjoint ? 1 : 2);
             checkFaultMap(objects, rootName(machineCode(output, "walk")), 0);
         }
     }
