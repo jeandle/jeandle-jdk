@@ -23,8 +23,10 @@
  * @library /test/lib /
  * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
- * @run main/othervm -XX:-UseJeandleCompiler
+ * @run main/othervm -XX:-UseJeandleCompiler -Xmx256m -XX:-UseCompressedOops
  *      compiler.jeandle.pea.TestArrayStoreCheckVirtualArray
+ * @run main/othervm -XX:-UseJeandleCompiler -Xmx256m -XX:+UseCompressedOops
+ *      -XX:+UseCompressedClassPointers compiler.jeandle.pea.TestArrayStoreCheckVirtualArray
  */
 
 package compiler.jeandle.pea;
@@ -49,6 +51,11 @@ public class TestArrayStoreCheckVirtualArray {
             "\\\"deopt\\\"\\(i64 0, i32 (-?\\d+), i32 \\1,");
     private static final Pattern ARRAY_CHECK_PASS_BCI = Pattern.compile(
             "label %bci_(\\d+)_array_store_check_pass");
+    private static final Pattern CONDITIONAL_BRANCH = Pattern.compile(
+            "^br i1 (%[-A-Za-z$._0-9]+|\"[^\"]*\"), label %(\\S+), label %(\\S+)");
+    // The fold compares the decoded reference, which is wide in every layout.
+    private static final Pattern NULL_TEST = Pattern.compile(
+            "^%([-A-Za-z$._0-9]+|\"[^\"]*\") = icmp eq ptr addrspace\\(1\\) \\S+, null$");
 
     public static void main(String[] args) throws Exception {
         Method stringAndNull = TestWrapper.class.getMethod("testStringAndNull");
@@ -60,20 +67,32 @@ public class TestArrayStoreCheckVirtualArray {
         Method unknown = TestWrapper.class.getMethod("testUnknownValue", Object.class);
         Method materialized = TestWrapper.class.getMethod("testMaterializedArray", Object.class);
         Method primitive = TestWrapper.class.getMethod("testPrimitiveArray");
+        Method disjoint = TestWrapper.class.getMethod("testDisjointExactValue", boolean.class);
+        Method objectComponent = TestWrapper.class.getMethod("testObjectComponentUnknownValue");
         Method[] targets = {stringAndNull, component, covariance, incompatible,
-                unknown, materialized, primitive};
+                unknown, materialized, primitive, disjoint, objectComponent};
+        // A child VM inherits neither this VM's heap size nor its compressed
+        // reference layout; the layout under test is passed to it explicitly.
+        String[] layout = {
+                "-Xmx256m",
+                PEATestUtils.useCompressedOops() ? "-XX:+UseCompressedOops" : "-XX:-UseCompressedOops",
+                PEATestUtils.useCompressedClassPointers()
+                        ? "-XX:+UseCompressedClassPointers" : "-XX:-UseCompressedClassPointers"};
 
-        try (PEATestUtils.RunResult run = PEATestUtils.shapeRun(WRAPPER, targets).run()) {
+        try (PEATestUtils.RunResult run = PEATestUtils.shapeRun(WRAPPER, targets)
+                .extraFlags(layout).run()) {
             assertCompatibleVirtual(run, stringAndNull, 1, 3, 3);
             assertCompatibleVirtual(run, component, 1, 1, 1);
             assertCompatibleVirtual(run, covariance, 1, 2, 2);
             assertVirtualArrayFailure(run, incompatible, 2, false);
             assertVirtualArrayFailure(run, unknown, 1, true);
+            assertNullTestPredicate(run, disjoint);
+            assertObjectComponentUnknownValue(run, objectComponent);
             assertConservative(run, materialized, 1, 2, 1);
             assertPrimitiveControl(run, primitive);
         }
 
-        PEATestUtils.assertPEAOnOffEquivalent(WRAPPER, targets);
+        PEATestUtils.behaviorRun(WRAPPER, targets).extraFlags(layout).runPEAOnOffEquivalent();
     }
 
     private static void assertCompatibleVirtual(PEATestUtils.RunResult run, Method target,
@@ -110,7 +129,6 @@ public class TestArrayStoreCheckVirtualArray {
         PEATestUtils.IRBody finalIR = run.finalIR(target);
         Asserts.assertEquals(finalIR.loweredAllocCount(), 0,
                 target + ": final dump allocations");
-        finalIR.assertAbsent(ARRAY_STORE_CHECK);
         finalIR.assertAbsent("store atomic");
         finalIR.assertAbsent("load atomic");
     }
@@ -130,6 +148,87 @@ public class TestArrayStoreCheckVirtualArray {
         Asserts.assertFalse(after.callOccurrencesAtBCI(
                 "llvm.experimental.deoptimize.i32", checks.get(1)).isEmpty(),
                 target + ": failed aastore resumes at its original BCI");
+    }
+
+    // An exact value type disjoint from the component type leaves only the
+    // null test: no Klass is needed to reject every non-null value.
+    private static void assertNullTestPredicate(PEATestUtils.RunResult run, Method target)
+            throws Exception {
+        PEATestUtils.PEAReport report = run.report(target);
+        PEATestUtils.IRBody before = report.round0Before();
+        Asserts.assertEquals(before.peaAllocCount(), 2, target + ": source allocations");
+        before.assertLineCount(ARRAY_STORE_CHECK, 2);
+        PEATestUtils.IRBody after = report.finalAfter();
+        after.assertAbsent(ARRAY_STORE_CHECK);
+        after.assertAbsent("@jeandle.check_nullable_value");
+        after.assertAbsent("@jeandle.check_array_component");
+        assertNullTestDecidesStoreCheck(after, target);
+        // The array stays virtual. The value is a merge of null and an
+        // allocation that the failing state of the store keeps alive, so it
+        // stays allocated.
+        after.assertAbsent("@jeandle.new_array");
+        Asserts.assertEquals(after.peaAllocCount(), 1, target + ": the value is allocated");
+        Asserts.assertEquals(run.finalIR(target).loweredAllocCount(), 1,
+                target + ": final dump allocation");
+    }
+
+    // Only the branch of the store check tells which test replaced it: the
+    // source has its own null test of the stored element.
+    private static void assertNullTestDecidesStoreCheck(PEATestUtils.IRBody after,
+                                                        Method target) {
+        List<String> conditions = new ArrayList<>();
+        for (String line : after.lines()) {
+            Matcher branch = CONDITIONAL_BRANCH.matcher(line.trim());
+            if (branch.find() && (branch.group(2).contains("_array_store_check_fail")
+                    || branch.group(3).contains("_array_store_check_fail"))) {
+                conditions.add(branch.group(1));
+            }
+        }
+        Asserts.assertEquals(conditions.size(), 1, target + ": store-check branches");
+        String condition = conditions.get(0);
+        String definition = "undefined";
+        for (String line : after.lines()) {
+            String trimmed = line.trim();
+            Matcher test = NULL_TEST.matcher(trimmed);
+            if (test.matches() && condition.equals("%" + test.group(1))) {
+                return;
+            }
+            if (trimmed.startsWith(condition + " =")) {
+                definition = trimmed;
+            }
+        }
+        Asserts.fail(target + ": the store check must be decided by a null test of the value, "
+                + "not by: " + definition);
+    }
+
+    // A java.lang.Object component accepts every reference, null included:
+    // both checks fold although the type of the value is unknown, and no
+    // null test and no component query is left in their place.
+    private static void assertObjectComponentUnknownValue(PEATestUtils.RunResult run,
+                                                          Method target) throws Exception {
+        PEATestUtils.PEAReport report = run.report(target);
+        PEATestUtils.PEARound first = report.round(0);
+        assertRound0Stats(report, target, 1, 0, 0);
+        PEATestUtils.IRBody before = report.round0Before();
+        Asserts.assertEquals(before.peaAllocCount(), 1, target + ": source allocations");
+        before.assertLineCount(ARRAY_STORE_CHECK, 2);
+        Asserts.assertEquals(effectTargetCount(first, "ReplaceCall", ARRAY_STORE_CHECK), 2,
+                target + ": store-check replacement effects");
+        Asserts.assertEquals(effectCount(first, "EliminateAllocation"), 1,
+                target + ": allocation elimination effects");
+        PEATestUtils.IRBody after = report.finalAfter();
+        after.assertAbsent(ARRAY_STORE_CHECK);
+        after.assertAbsent("@jeandle.check_nullable_value");
+        after.assertAbsent("@jeandle.check_array_component");
+        after.assertAbsent("store atomic");
+        // The element load gives the stored value back; the two volatile
+        // loads of the value remain.
+        Asserts.assertEquals(effectTargetCount(first, "ReplaceLoad", "load atomic"), 1,
+                target + ": element-load effects");
+        after.assertLineCount("load atomic", 2);
+        Asserts.assertEquals(after.peaAllocCount(), 0, target + ": PEA-final allocations");
+        Asserts.assertEquals(run.finalIR(target).loweredAllocCount(), 0,
+                target + ": final dump allocation");
     }
 
     private static void assertConservative(PEATestUtils.RunResult run, Method target,
@@ -293,12 +392,24 @@ public class TestArrayStoreCheckVirtualArray {
             public int x;
         }
 
+        public static final class Tag {
+            final int id;
+
+            Tag(int id) {
+                this.id = id;
+            }
+        }
+
         private static String[] published;
+        // Read through a volatile field, so nothing is known about its type.
+        private static volatile Object pending;
 
         public static void main(String[] args) throws Exception {
             new Impl();
             new Box();
+            new Tag(1);
             published = null;
+            pending = null;
             PEATestUtils.compileConfiguredTargetsAtLevel4();
 
             long digest = 0x13198A2E03707344L;
@@ -314,6 +425,19 @@ public class TestArrayStoreCheckVirtualArray {
             int materializedNull = testMaterializedArray(null);
             int materializedIncompatible = testMaterializedArray(new Box());
             int primitive = testPrimitiveArray();
+            int disjointNull = testDisjointExactValue(true);
+            int disjointTag = testDisjointExactValue(false);
+            Asserts.assertEquals(disjointNull, 84);
+            Asserts.assertEquals(disjointTag, 85);
+            Object storedNull = testObjectComponentUnknownValue();
+            Box box = new Box();
+            pending = box;
+            Object storedBox = testObjectComponentUnknownValue();
+            pending = null;
+            Asserts.assertNull(storedNull, "a null value of unknown type");
+            Asserts.assertSame(storedBox, box, "a non-null value of unknown type");
+            int objectComponent = (storedNull == null ? 1 : 0) + (storedBox == box ? 10 : 0);
+            Asserts.assertEquals(objectComponent, 11);
 
             Asserts.assertEquals(stringAndNull, 6);
             Asserts.assertEquals(component, 17);
@@ -330,7 +454,7 @@ public class TestArrayStoreCheckVirtualArray {
             for (int value : new int[] {stringAndNull, component, covariance, incompatible,
                     unknownCompatible, unknownNull, unknownIncompatible,
                     materializedCompatible, materializedNull, materializedIncompatible,
-                    primitive}) {
+                    primitive, disjointNull, disjointTag, objectComponent}) {
                 digest = mix(digest, value);
             }
             System.out.println("PEA-RESULT:" + Long.toUnsignedString(digest, 16));
@@ -400,6 +524,30 @@ public class TestArrayStoreCheckVirtualArray {
             } catch (ArrayStoreException expected) {
                 return published[0] == sentinel ? 93 : -930;
             }
+        }
+
+        // Tag is final and unrelated to String: only null can be stored.
+        public static int testDisjointExactValue(boolean asNull) {
+            String[] strings = new String[1];
+            Object[] array = strings;
+            Object sentinel = "disjoint-sentinel";
+            array[0] = sentinel;
+            Tag value = asNull ? null : new Tag(5);
+            try {
+                array[0] = value;
+                return array[0] == null ? 84 : -840;
+            } catch (ArrayStoreException expected) {
+                return array[0] == sentinel ? 85 : -850;
+            }
+        }
+
+        // Every reference, null included, is an instance of a java.lang.Object
+        // component: both checks fold although the type of the value is unknown.
+        public static Object testObjectComponentUnknownValue() {
+            Object[] array = new Object[2];
+            array[0] = pending;
+            array[1] = pending;
+            return array[0];
         }
 
         public static int testPrimitiveArray() {

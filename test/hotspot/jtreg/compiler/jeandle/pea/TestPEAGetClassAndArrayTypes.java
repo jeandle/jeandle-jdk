@@ -19,13 +19,14 @@
 
 /*
  * @test
- * @summary PEA getClass folding: Object.getClass() on a virtual object folds to
- *          the exact Class mirror (ReplaceCall) without materializing, for
+ * @summary getClass and arraylength folding: Object.getClass() on a fresh
+ *          object folds to the exact Class mirror without materializing, for
  *          instances, subclasses and arrays; field access around getClass still
  *          folds. The Class-mirror identity and array-class exactness match
  *          Java semantics.
  *          Queries after merging distinct fresh objects use their per-path
- *          array lengths and exact classes.
+ *          array lengths and exact classes; the fold runs ahead of PEA, whose
+ *          first round receives them.
  * @library /test/lib /
  * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
@@ -36,12 +37,17 @@
 package compiler.jeandle.pea;
 
 import java.lang.reflect.Method;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import jdk.test.lib.Asserts;
 
 public class TestPEAGetClassAndArrayTypes {
     private static final String WRAPPER =
             "compiler.jeandle.pea.TestPEAGetClassAndArrayTypes$TestWrapper";
+    private static final Pattern JAVA_KLASS = Pattern.compile("\"java-klass\"=\"([0-9]+)\"");
 
     public static void main(String[] args) throws Exception {
         PEATestUtils.assertPhiParserContracts();
@@ -56,10 +62,13 @@ public class TestPEAGetClassAndArrayTypes {
         Method lengthPhi = TestWrapper.class.getMethod("lengthPhi", boolean.class);
         Method classPhi = TestWrapper.class.getMethod("classPhi", boolean.class);
         Method typePhi = TestWrapper.class.getMethod("typePhi", boolean.class);
+        Method lengthLoopPhi = TestWrapper.class.getMethod("lengthLoopPhi", boolean.class);
+        Method classLoopPhi = TestWrapper.class.getMethod("classLoopPhi", boolean.class);
         Method deoptPhi = TestWrapper.class.getMethod("deoptPhi", boolean.class);
         Method requestDeopt = TestWrapper.class.getDeclaredMethod("requestDeopt");
         Method[] targets = {exact, sub, iface, primArr, objArr, ifaceArr, fields,
-                            lengthPhi, classPhi, typePhi, deoptPhi};
+                            lengthPhi, classPhi, typePhi, deoptPhi,
+                            lengthLoopPhi, classLoopPhi};
 
         PEATestUtils.behaviorRun(WRAPPER, targets).dontinline(requestDeopt).runPEAOnOffEquivalent();
 
@@ -72,18 +81,100 @@ public class TestPEAGetClassAndArrayTypes {
             assertGetClassFolded(run, objArr, 1);
             assertGetClassFolded(run, ifaceArr, 2);
             assertGetClassFolded(run, fields, 1);
-            for (Method target : new Method[] {lengthPhi, classPhi, typePhi}) {
-                PEATestUtils.IRBody after = run.report(target).finalAfter();
-                Asserts.assertEquals(after.peaAllocCount(), 0, target + " allocations");
-                after.assertAbsent("jeandle.arraylength");
-                after.assertAbsent("jeandle.get_class");
-                after.assertAbsent("jeandle.load_klass");
-                after.assertAbsent("poison");
-            }
+            // The query of a merge of distinct fresh objects is folded ahead
+            // of PEA's first round: the length and constant-field folding that
+            // run before it hand PEA the per-path lengths and classes in place
+            // of the query, so no PEA effect replaces the call. Each merge
+            // states that no query reaches the first round, that every
+            // per-path property is a value of the merge, and what PEA does
+            // with the allocations.
+            assertMergeFolded(run, lengthPhi, 0, 0, 0, 0, "10", "20");
+            assertMergeFolded(run, classPhi, 2, 2, 0, 0,
+                    allocationKlasses(run, classPhi));
+            assertMergeFolded(run, typePhi, 2, 2, 0, 0);
+            // A merge that the loop carries across its backedge is not one
+            // virtual object: its reference is live in the deoptimization
+            // state of the safepoint poll in the loop, so the allocations of
+            // the body are materialized again.
+            assertMergeFolded(run, lengthLoopPhi, 2, 2, 2, 2, "5", "10", "20");
+            assertMergeFolded(run, classLoopPhi, 3, 3, 2, 2,
+                    allocationKlasses(run, classLoopPhi));
             PEATestUtils.IRBody live = run.report(deoptPhi).finalAfter();
             live.assertAbsent("jeandle.get_class");
             Asserts.assertEquals(live.peaAllocCount(), 2, "both returned identities remain available");
         }
+    }
+
+    /**
+     * The query of a merge of allocations never reaches PEA, so its fold is
+     * asserted on what the first round receives: no query, {@code source}
+     * allocations, and {@code properties} as values of the merge. PEA then
+     * eliminates {@code eliminated} of the allocations, materializes
+     * {@code materialized} of them again, and the final IR keeps
+     * {@code retained}.
+     */
+    private static void assertMergeFolded(PEATestUtils.RunResult run, Method target,
+                                          int source, long eliminated, long materialized,
+                                          int retained, String... properties)
+            throws Exception {
+        PEATestUtils.PEAReport report = run.report(target);
+        PEATestUtils.IRBody before = report.round0Before();
+        assertNoQuery(before, target);
+        Asserts.assertEquals(before.peaAllocCount(), source,
+                target + ": allocations before the first round");
+        for (String property : properties) {
+            assertMergedValue(before, target, property);
+        }
+        PEATestUtils.PEARound first = report.round(0);
+        Asserts.assertEquals(first.effectCount("EliminateAllocation"), eliminated,
+                target + ": allocations PEA eliminates");
+        Asserts.assertEquals(first.effectCount("Materialize"), materialized,
+                target + ": allocations PEA materializes");
+        PEATestUtils.IRBody after = report.finalAfter();
+        assertNoQuery(after, target);
+        Asserts.assertEquals(after.peaAllocCount(), retained, target + " allocations");
+        // The final dump is lowered code and names no JavaOp; only the
+        // allocation can be told apart there.
+        Asserts.assertEquals(run.finalIR(target).loweredAllocCount(), retained,
+                target + ": final dump allocation");
+    }
+
+    private static void assertNoQuery(PEATestUtils.IRBody body, Method target) {
+        body.assertAbsent("jeandle.arraylength");
+        body.assertAbsent("jeandle.get_class");
+        body.assertAbsent("jeandle.load_klass");
+        body.assertAbsent("jeandle.instanceof");
+        body.assertAbsent("jeandle.check_instanceof");
+        body.assertAbsent("poison");
+    }
+
+    /**
+     * A per-path length or class of the merge, as an incoming value of a PHI
+     * or as an arm of a select.
+     */
+    private static void assertMergedValue(PEATestUtils.IRBody body, Method target,
+                                          String property) {
+        Pattern value = Pattern.compile(
+                "(?<![0-9A-Za-z$._%!?])" + Pattern.quote(property) + "(?![0-9A-Za-z$._])");
+        boolean merged = body.lines().stream()
+                .filter(line -> line.contains(" = phi ") || line.contains(" = select "))
+                .anyMatch(line -> value.matcher(line).find());
+        Asserts.assertTrue(merged, target + ": " + property + " is not a value of the merge");
+    }
+
+    /** The exact classes of the allocations of the first round, as IR operands. */
+    private static String[] allocationKlasses(PEATestUtils.RunResult run, Method target) {
+        PEATestUtils.IRBody before = run.report(target).round0Before();
+        Set<String> klasses = new HashSet<>();
+        for (String line : before.lines()) {
+            if (!line.contains("@jeandle.new_instance(") && !line.contains("@jeandle.new_array(")) {
+                continue;
+            }
+            Matcher klass = JAVA_KLASS.matcher(line);
+            Asserts.assertTrue(klass.find(), target + ": an allocation without a class: " + line);
+            klasses.add("inttoptr (i64 " + klass.group(1) + " to ptr)");
+        }
+        return klasses.toArray(String[]::new);
     }
 
     private static void assertGetClassFolded(PEATestUtils.RunResult run, Method target,
@@ -124,6 +215,7 @@ public class TestPEAGetClassAndArrayTypes {
 
         private static Method deoptTarget;
         private static Class<?> observedMirror;
+        private static volatile int trips = 2;
 
         public static class Pojo { int x; }
         public static class SubPojo extends Pojo { int y; }
@@ -148,6 +240,8 @@ public class TestPEAGetClassAndArrayTypes {
                 Asserts.assertEquals(lengthPhi(mutate), mutate ? 10 : 20);
                 Asserts.assertEquals(classPhi(mutate), mutate ? Pojo.class : Other.class);
                 Asserts.assertEquals(typePhi(mutate), !mutate);
+                Asserts.assertEquals(lengthLoopPhi(mutate), mutate ? 10 : 20);
+                Asserts.assertEquals(classLoopPhi(mutate), mutate ? Pojo.class : Other.class);
             }
 
             Asserts.assertEquals(deoptPhi(true).getClass(), Pojo.class);
@@ -240,6 +334,24 @@ public class TestPEAGetClassAndArrayTypes {
         public static boolean typePhi(boolean flag) {
             Object object = flag ? new Pojo() : new Other();
             return object instanceof Other;
+        }
+
+        // A conditional reassignment inside the loop: the queried receiver is
+        // the merge of the entry allocation and of the body's own merge.
+        public static int lengthLoopPhi(boolean flag) {
+            int[] array = new int[5];
+            for (int i = 0; i < trips; i++) {
+                array = flag ? new int[10] : new int[20];
+            }
+            return array.length;
+        }
+
+        public static Class<?> classLoopPhi(boolean flag) {
+            Object object = new Pojo();
+            for (int i = 0; i < trips; i++) {
+                object = flag ? new Pojo() : new Other();
+            }
+            return object.getClass();
         }
 
         public static Object deoptPhi(boolean flag) {
