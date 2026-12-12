@@ -117,24 +117,28 @@ ProfilePtrKind JeandleProfile::argument_null_kind_at(int bci, int index) const {
   if (!UseTypeSpeculation || !ProfileTraps || !UseInterpreter || !is_mature()) {
     return ProfileMaybeNull;
   }
-  ciKlass* klass = nullptr;
-  ProfilePtrKind kind = ProfileMaybeNull;
-  if (!_method->argument_profiled_type(bci, index, klass, kind) ||
-      kind == ProfileMaybeNull) {
-    return ProfileMaybeNull;
-  }
-  // An unexecuted call has an empty type entry whose null bit is also clear.
-  // Distinguish that from a polymorphic, but observed, non-null argument.
+  // The call-site argument profile is independent of the callee's entry
+  // parameter profile. A call can also have just a return type entry.
   ciProfileData* data = _mdo->bci_to_data(bci);
-  intptr_t raw_type = 0;
+  ciTypeStackSlotEntries* args = nullptr;
   if (data != nullptr && data->is_CallTypeData()) {
     auto* call = static_cast<ciCallTypeData*>(data->as_CallTypeData());
-    raw_type = call->argument_type(index);
+    if (index < call->number_of_arguments()) {
+      args = call->args();
+    }
   } else if (data != nullptr && data->is_VirtualCallTypeData()) {
     auto* call = static_cast<ciVirtualCallTypeData*>(data->as_VirtualCallTypeData());
-    raw_type = call->args()->type(index);
+    if (index < call->number_of_arguments()) {
+      args = call->args();
+    }
   }
-  if (kind == ProfileNeverNull && TypeEntries::is_type_none(raw_type)) {
+  if (args == nullptr) {
+    return ProfileMaybeNull;
+  }
+  ProfilePtrKind kind = args->ptr_kind(index);
+  // An unexecuted call also has a clear null bit.
+  if (kind == ProfileMaybeNull ||
+      (kind == ProfileNeverNull && TypeEntries::is_type_none(args->type(index)))) {
     return ProfileMaybeNull;
   }
   Deoptimization::DeoptReason reason = kind == ProfileNeverNull

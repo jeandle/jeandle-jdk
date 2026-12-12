@@ -161,6 +161,8 @@ void apply_memory_attr(llvm::CallBase* call,
 
 class JeandleIntrinsicLowering : public StackObj {
  public:
+  static unsigned string_comparison_batch(bool equality);
+
   explicit JeandleIntrinsicLowering(JeandleAbstractInterpreter* interp);
 
   // Lower the given intrinsic. Returns true on success, false if the intrinsic

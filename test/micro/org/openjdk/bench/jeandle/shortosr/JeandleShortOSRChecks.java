@@ -9,6 +9,7 @@
 package org.openjdk.bench.jeandle.shortosr;
 
 import java.util.concurrent.TimeUnit;
+import org.openjdk.bench.jeandle.JeandleBenchmarkSupport;
 import org.openjdk.jmh.annotations.*;
 import org.openjdk.jmh.infra.BenchmarkParams;
 import org.openjdk.jmh.infra.Blackhole;
@@ -40,6 +41,12 @@ public class JeandleShortOSRChecks {
 
     @Setup(Level.Trial)
     public void setupTrial(BenchmarkParams params) throws Exception {
+        JeandleBenchmarkSupport.requireJavaBlackhole();
+        // The evidence identifies the average-time stub and counts all
+        // interpreter entries to the kernel, including those on other threads.
+        if (params.getMode() != Mode.AverageTime || params.getThreads() != 1) {
+            throw new IllegalArgumentException("Short OSR checks require -bm avgt -t 1");
+        }
         support = new ShortOSRSupport(params.getBenchmark(), totalN);
         support.install();
         a = new int[8192]; c = new int[8192];

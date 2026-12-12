@@ -33,6 +33,7 @@ import java.lang.reflect.Method;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -51,7 +52,7 @@ public class TestStringIntrinsicDeoptimization {
             return;
         }
         if (args.length != 0 && args[0].equals("pollIntervals")) {
-            for (int interval : new int[] {0, 1, 2, 4}) {
+            for (int interval : new int[] {0, 1, 2, 3, 4}) {
                 run(false, interval);
             }
             return;
@@ -66,7 +67,7 @@ public class TestStringIntrinsicDeoptimization {
         if (interval != null) {
             options += " -jeandle-loop-strip-mining-iter=" + interval;
         }
-        OutputAnalyzer output = ProcessTools.executeTestJava(
+        var command = new ArrayList<>(Arrays.asList(
                 "--patch-module=java.base=" + System.getProperty("test.class.path"),
                 "-Xcomp", "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler",
                 "-XX:" + (preserveFramePointer ? "+" : "-") + "PreserveFramePointer",
@@ -74,8 +75,13 @@ public class TestStringIntrinsicDeoptimization {
                 "-XX:JeandleLLVMOptions=" + options,
                 "-XX:+JeandleDumpIR", "-XX:+JeandleDumpObjects", "-XX:JeandleDumpDirectory=" + dumps,
                 "-XX:CompileCommand=compileonly," + CALLER + "::compareTo*",
-                "-XX:CompileCommand=compileonly," + CALLER + "::equals*",
-                TestStringIntrinsicDeoptimization.class.getName(), "child");
+                "-XX:CompileCommand=compileonly," + CALLER + "::equals*"));
+        if (interval != null && interval == 4) {
+            command.add("-XX:MaxVectorSize=32");
+        }
+        command.add(TestStringIntrinsicDeoptimization.class.getName());
+        command.add("child");
+        OutputAnalyzer output = ProcessTools.executeTestJava(command.toArray(String[]::new));
         output.shouldHaveExitValue(0).shouldContain("String comparison guard deoptimization PASSED");
         String xml = Files.readString(log);
         for (String method : METHODS) {
@@ -112,7 +118,19 @@ public class TestStringIntrinsicDeoptimization {
                 if (!hasChunkPoll) {
                     throw new AssertionError("Missing safepoint with live array in comparison: " + methodIR);
                 }
-                if (method.startsWith("equals") || (interval != null && (interval == 1 || interval == 2))) {
+                if (!method.startsWith("equals") && interval != null && interval == 4) {
+                    // With a 16-unit vector loop and a scalar tail of up to three
+                    // units, a 35-unit batch would already require five iterations.
+                    Path input = Path.of(methodIR.toString().replace("_optimized.ll", ".ll"));
+                    String call = Files.readAllLines(input).stream()
+                            .filter(line -> line.contains("call hotspotcc i32 @jeandle.string_compare_remaining("))
+                            .findFirst().orElseThrow();
+                    Matcher batch = Pattern.compile(", i32 ([0-9]+), i32 [0-3], i1 false\\)").matcher(call);
+                    if (!batch.find() || Integer.parseInt(batch.group(1)) >= 35) {
+                        throw new AssertionError("Unbounded vector and scalar work: " + call);
+                    }
+                }
+                if (method.startsWith("equals") || (interval != null && interval > 0 && interval <= 3)) {
                     continue; // Equality kernels and tiny batches need no vector mismatch recovery.
                 }
                 // Mismatch masks locate the first unequal lane; scalar source
@@ -153,7 +171,7 @@ public class TestStringIntrinsicDeoptimization {
             }
             boolean aWide = name.equals("compareToU") || name.equals("compareToUL");
             boolean bWide = name.equals("compareToU") || name.equals("compareToLU");
-            for (int size : new int[] {1023, 1024, 1025, 65536}) {
+            for (int size : new int[] {31, 32, 33, 63, 64, 65, 1023, 1024, 1025, 65536}) {
                 byte[] a = new byte[size * (aWide ? 2 : 1)];
                 byte[] b = new byte[size * (bWide ? 2 : 1)];
                 check(method, a, b, aWide, bWide);

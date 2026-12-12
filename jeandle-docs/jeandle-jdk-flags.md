@@ -10,9 +10,10 @@
 | ```JeandleLLVMOptions``` | string | Additional LLVM command line options. | ```null``` |
 | ```JeandleRecordVMCallbacks``` | bool | Record VM callback invocations for standalone LLVM testing. | ```false``` |
 | ```JeandleUseProfile``` | bool | Use interpreter/C1 profile data (MDO) for branch and switch weights, as well as unstable-if branch pruning. | ```true``` |
+| ```JeandleSpeculativeNullChecks``` | bool | Use observed call-site argument nullness when a profile is available. The units digit of `TypeProfileLevel` controls argument collection. The default `111` covers selected calls. Set that digit to `2` (e.g. `112`) to include ordinary calls. | ```true``` |
 | ```JeandleUseProfiledVirtualCallDevirtualization``` | bool | Use receiver type profiles to devirtualize `invokevirtual` and `invokeinterface` calls. | ```true``` |
 | ```JeandleNodeCountInliningCutoff``` | intx | Limit inlining of nontrivial, nonaccessor methods when the root method's LLVM IR instruction count exceeds this limit. Zero always triggers the limit. Methods marked `@ForceInline` bypass this check when `IncrementalInline` is enabled; forcing through `CompileCommand` or replay does not itself bypass it. | ```18000``` |
 | ```JeandlePrintInlineTree``` | bool | Print the Jeandle inline tree before installing compiled code. | ```false``` |
 | ```JeandleDoPEA``` | bool | Run Partial Escape Analysis (PEA) in the Jeandle optimization pipeline. | ```true``` |
 | ```JeandleEliminateLocks``` | bool | Enable lock elimination in Jeandle PEA. | ```true``` |
-| ```JeandleLoopStripMiningIter``` | uintx | Number of iterations between safepoint polls in strip-mined counted loops. A value of ```0``` disables strip mining and uses a 1000-iteration bound for short-loop poll elimination. | ```0``` (```1000``` when using G1 GC and the option is left at its default) |
+| ```JeandleLoopStripMiningIter``` | uintx | Number of iterations between safepoint polls in strip-mined counted loops. With `0`, strip mining is disabled and recognized finite int counted loops may run to completion without polling, as in C2 with counted-loop safepoints disabled. This can delay safepoints. | ```0``` (```1000``` when using G1 GC and the option is left at its default) |

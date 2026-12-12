@@ -1391,6 +1391,8 @@ void JeandleCompilation::compile_java_method() {
   // Optimize.
   {
     JeandleTraceTime tt_optimize("Jeandle LLVM Optimize", llvm_optimizer_timer);
+    log_debug(jeandle)("Optimizing %s compile_id=%d entry_bci=%d",
+                       _llvm_module->getModuleIdentifier().c_str(), _env->task()->compile_id(), _entry_bci);
     llvm::jeandle::optimize(*_llvm_module, _target_machine, _optimization_error, llvm::OptimizationLevel::O3,
                             llvm::jeandle::PipelineMode::MethodCompilation);
   }

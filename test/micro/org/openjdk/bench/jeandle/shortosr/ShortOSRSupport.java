@@ -33,6 +33,7 @@ public final class ShortOSRSupport {
     private static final int[] BACK = {18,21,17,19,26,26,18,20};
     private static final int LIMIT = 500_000_000;
     private final String benchmark;
+    private final String compiler;
     private final int k, totalN;
     private final Method method;
     private final ResolvedJavaMethod resolved;
@@ -53,6 +54,9 @@ public final class ShortOSRSupport {
 
     public ShortOSRSupport(String benchmark, int totalN) throws Exception {
         this.benchmark = benchmark; this.totalN = totalN;
+        compiler = Boolean.TRUE.equals(WB.getBooleanVMFlag("UseJeandleCompiler")) ? "jeandle" : "c2";
+        require(compiler.equals(System.getProperty("shortosr.compiler", compiler)),
+                "shortosr.compiler must match the selected VM compiler " + compiler);
         String selected = benchmark.substring(benchmark.lastIndexOf('.') + 1);
         k = Arrays.asList(BENCH).indexOf(selected);
         require(k >= 0 && Set.of(1,2,3,9,4097).contains(totalN), "fixed40 input");
@@ -66,6 +70,9 @@ public final class ShortOSRSupport {
                 .filter(m -> m.getName().equals(BENCH[k] + "_avgt_jmhStub")).findFirst().orElseThrow();
         WB.testSetDontInlineMethod(benchmarkMethod, true);
         WB.testSetDontInlineMethod(harnessMethod, true);
+        // Profile both outcomes of InfraControl.isDone in the interpreter before
+        // compiling the ordinary stub. Only the kernel should enter through OSR.
+        WB.makeMethodNotCompilable(harnessMethod, -1, true);
         resolved = JVMCI.getRuntime().getHostJVMCIBackend().getMetaAccess().lookupJavaMethod(method);
         verifyBytecodes();
         String directory = System.getProperty("shortosr.evidence");
@@ -210,8 +217,11 @@ public final class ShortOSRSupport {
         expectedRead = expected(state);
         state.calls = 0; state.checksum = 0;
         beforeIdentity = identity(); beforeCounts = counts();
-        state.callLimit = Math.min(99_999_999L,Math.min(
-                (LIMIT-1L-beforeCounts[0])/(totalN+1L),(LIMIT-1L-beforeCounts[1])/totalN));
+        // Each first-backedge transfer adds one to both counters. Even if every
+        // call falls back to the interpreter, keep JVMCI's unsigned 32-bit
+        // counters from wrapping and concealing a mismatch at teardown.
+        long high = Math.max(beforeCounts[0], beforeCounts[1]);
+        state.callLimit = Math.min(LIMIT - 1L - high, (0xffff_ffffL - high) / (totalN + 1L));
         beforeCallers = callers(phase.equals("MEASUREMENT"));
         require(beforeIdentity.equals(installed) && WB.getMethodTrapCount(method)==traps,
                 "stable before iteration");
@@ -243,8 +253,7 @@ public final class ShortOSRSupport {
             Files.write(evidence.resolveSibling("code-"+pid+"-"+phase+"-"+ordinal+".bin"),
                     (byte[])WB.getNMethod(method,true)[2]);
             if (phase.equals("WARMUP") && ordinal==1 && sameNMethod(beforeIdentity,afterIdentity)) {
-                int guard=entryGuardPatch(initialCode,(byte[])WB.getNMethod(method,true)[2],
-                        System.getProperty("shortosr.compiler"));
+                int guard=entryGuardPatch(initialCode,(byte[])WB.getNMethod(method,true)[2],compiler);
                 if (guard>=0) {
                     event.put("entry_guard_patch",guard);
                     installed=afterIdentity;
@@ -273,9 +282,11 @@ public final class ShortOSRSupport {
         for (Method caller:List.of(benchmarkMethod,harnessMethod)) {
             Object[] nm=WB.getNMethod(caller,false);
             if (nm==null) { require(!required,"ordinary caller installed before measurement"); result.put(caller.getName(),null); continue; }
-            require(!required || ((Integer)nm[1]==4 && WB.isMethodCompiled(caller) && !WB.isMethodQueuedForCompilation(caller)),
-                    "compiled quiet ordinary caller");
-            result.put(caller.getName(),map("id",nm[3],"level",nm[1],"class",caller.getDeclaringClass().getName(),
+            require(!required || ((Integer)nm[1]==4 && compiler.equals(nm[5]) && WB.isMethodCompiled(caller)
+                    && !WB.isMethodCompiled(caller,true) && !WB.isMethodQueuedForCompilation(caller)),
+                    "quiet ordinary " + compiler + " caller " + caller.getName());
+            result.put(caller.getName(),map("id",nm[3],"level",nm[1],"compiler",nm[5],
+                    "traps",WB.getMethodTrapCount(caller),"class",caller.getDeclaringClass().getName(),
                     "method",caller.getName(),"code_sha256",hex(MessageDigest.getInstance("SHA-256").digest((byte[])nm[2]))));
         }
         return result;
@@ -361,10 +372,10 @@ public final class ShortOSRSupport {
 
     private Map<String,Object> identity() throws Exception {
         Object[] nm=WB.getNMethod(method,true);
-        require(nm!=null && WB.isMethodCompiled(method,true) && (Integer)nm[1]==4
+        require(nm!=null && WB.isMethodCompiled(method,true) && (Integer)nm[1]==4 && compiler.equals(nm[5])
                 && WB.getMethodEntryBci(method)==ENTRY[k] && !WB.isMethodCompiled(method)
-                && !WB.isMethodQueuedForCompilation(method),"OSR identity without ordinary contamination");
-        return map("id",nm[3],"level",nm[1],"bci",ENTRY[k],"entry",nm[4],
+                && !WB.isMethodQueuedForCompilation(method),compiler + " OSR identity without ordinary contamination");
+        return map("id",nm[3],"level",nm[1],"compiler",nm[5],"bci",ENTRY[k],"entry",nm[4],
                 "code_sha256",hex(MessageDigest.getInstance("SHA-256").digest((byte[])nm[2])));
     }
 
@@ -415,7 +426,7 @@ public final class ShortOSRSupport {
         return map("type",type,"pid",pid,"epoch_ms",epoch,"time_ns",System.nanoTime(),
                 "vm_uptime_ms",ManagementFactory.getRuntimeMXBean().getUptime(),
                 "benchmark",benchmark,"total_n",totalN,"remaining",totalN-1,"method",method.getName(),
-                "artifact_snapshot",artifactSnapshot,"compiler",System.getProperty("shortosr.compiler"));
+                "artifact_snapshot",artifactSnapshot,"compiler",compiler);
     }
     private void write(Map<String,Object> event) throws Exception {
         Files.writeString(evidence,json(event)+"\n",StandardOpenOption.CREATE,StandardOpenOption.APPEND);

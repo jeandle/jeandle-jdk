@@ -33,9 +33,8 @@ import java.util.List;
 import jdk.test.lib.process.ProcessTools;
 
 /**
- * The substring-search kernel is a leaf routine without safepoint polls, so
- * the duration of one search call bounds its contribution to time-to-safepoint
- * (the caller's loop polls between calls). Repetitive text initially matches
+ * The search template polls during scanning and candidate confirmation.
+ * Its native Two-Way fallback is a leaf. Repetitive text initially matches
  * the fixed filter characters and differs in the middle of the needle.
  * The reverse family uses a uniform needle and inserts mismatches at
  * periodic source positions. Repeated failed confirmations

@@ -87,11 +87,11 @@ public class TestStripMiningDisabled {
 
     private static final List<String> INT_COUNTED = List.of(
         "countedIntRuntimeBound", "countedIntBelowExclusiveLimit",
-        "countedIntAtExclusiveLimit", "fixedRecurrence");
+        "countedIntAtExclusiveLimit", "fixedRecurrence", "arraySum");
 
     private static final String[] SCENARIOS = {
         "countedIntRuntimeBound", "countedIntBelowExclusiveLimit",
-        "countedIntAtExclusiveLimit", "countedConst5000", "fixedRecurrence",
+        "countedIntAtExclusiveLimit", "countedConst5000", "fixedRecurrence", "arraySum",
         "countedLongRuntimeBound", "runtimeInclusive", "wrappingStride"
     };
 
@@ -125,6 +125,14 @@ public class TestStripMiningDisabled {
             }
         }
         return s;
+    }
+
+    static long arraySum(int[] values) {
+        long sum = 0;
+        for (int i = 0; i < values.length; i++) {
+            sum += values[i];
+        }
+        return sum;
     }
 
     static int fixedRecurrence(int x) {
@@ -216,6 +224,9 @@ public class TestStripMiningDisabled {
                            countedIntBelowExclusiveLimit(false, SEED));
         System.out.println("RESULT countedIntAtExclusiveLimit " +
                            countedIntAtExclusiveLimit(false, SEED));
+        int[] values = new int[N];
+        Arrays.fill(values, 3);
+        System.out.println("RESULT arraySum " + arraySum(values));
         System.out.println("RESULT fixedRecurrence " + fixedRecurrence(SEED));
         System.out.println("RESULT countedConst5000 " + countedConst5000());
         System.out.println("RESULT countedLongRuntimeBound " + countedLongRuntimeBound(NL));
@@ -307,6 +318,7 @@ public class TestStripMiningDisabled {
         expected.put("countedIntRuntimeBound", Integer.toString(refCountedIntRuntimeBound(N)));
         expected.put("countedIntBelowExclusiveLimit", Integer.toString(SEED));
         expected.put("countedIntAtExclusiveLimit", Integer.toString(SEED));
+        expected.put("arraySum", Long.toString(3L * N));
         expected.put("fixedRecurrence", "200078949");
         expected.put("countedConst5000", Integer.toString(refCountedConst5000()));
         expected.put("countedLongRuntimeBound", Long.toString(refCountedLongRuntimeBound(NL)));

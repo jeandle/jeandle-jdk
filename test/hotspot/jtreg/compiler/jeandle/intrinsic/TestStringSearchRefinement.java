@@ -110,6 +110,7 @@ public class TestStringSearchRefinement {
         // refinement patterns below tie the call to the fallback path.
         return Pattern.compile("(?m)^\\s+%[\\w.]+ = (?:tail )?call i32 "
                 + "inttoptr \\(i64 \\d+ to ptr\\)\\(").matcher(body).find()
+                && body.contains("%linear.window")
                 && Pattern.compile("icmp eq i32 %failures\\.next[\\w.]*, 64")
                         .matcher(body).find()
                 && Pattern.compile("%refinement\\.initial[^=\\n]* = phi i32 [^\\n]*\\[ -4, ")
@@ -158,6 +159,11 @@ public class TestStringSearchRefinement {
                     for (int from : new int[] {0, 1, size, size * 6, size * 6 + 1}) {
                         check(method, reverseSource, reverseNeedle, from, sourceWide, targetWide);
                     }
+                }
+                // A match crossing the boundary of two candidate windows.
+                if (size == 257) {
+                    System.arraycopy(reverseNeedle, 0, reverseSource, 1024, size);
+                    check(method, reverseSource, reverseNeedle, 1, sourceWide, targetWide);
                 }
             }
             // Learning a late internal position must not extend a partial

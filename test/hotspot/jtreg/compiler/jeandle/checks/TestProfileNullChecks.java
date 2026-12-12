@@ -30,6 +30,13 @@
  *      -XX:CompileCommand=inline,compiler.jeandle.checks.TestProfileNullChecks::helper*
  *      -XX:CompileCommand=dontinline,compiler.jeandle.checks.TestProfileNullChecks::opaque
  *      compiler.jeandle.checks.TestProfileNullChecks
+ * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
+ *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:CompileThreshold=10000
+ *      -XX:TypeProfileLevel=2 -XX:-UseOnStackReplacement -XX:+JeandleDumpIR
+ *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestProfileNullChecks::test*
+ *      -XX:CompileCommand=inline,compiler.jeandle.checks.TestProfileNullChecks::helper*
+ *      -XX:CompileCommand=dontinline,compiler.jeandle.checks.TestProfileNullChecks::opaque
+ *      compiler.jeandle.checks.TestProfileNullChecks
  */
 package compiler.jeandle.checks;
 import compiler.jeandle.fileCheck.FileCheck;

@@ -68,6 +68,23 @@ static const char* string_intrinsic_java_op(vmIntrinsics::ID id) {
   }
 }
 
+unsigned JeandleIntrinsicLowering::string_comparison_batch(bool equality) {
+  const uint64_t interval = llvm::jeandle::getLoopStripMiningIter();
+  const unsigned max_batch = 1024;
+  if (interval == 0 || interval >= max_batch) {
+    return max_batch;
+  }
+  const unsigned budget = checked_cast<unsigned>(interval);
+  // Equality uses one of the word and vector loops, with no scalar loop.
+  // Character comparisons can run both loops in the same batch. For a
+  // multiple of 16, a nonempty tail uses at most three scalar iterations
+  // and leaves room for one fewer vector iteration.
+  if (equality) {
+    return MIN2(max_batch, budget * 8);
+  }
+  return budget < 3 ? budget : MIN2(max_batch, (budget - 2) * 16);
+}
+
 bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
   // Refuse before changing either IR or the operand stack. Unusual inputs
   // then use Java after trap profiling, including its partial-write behavior.
@@ -150,15 +167,7 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
     JeandlePreserveReexecuteState reexecute_scope(_interp);
     _interp->_should_reexecute = true;
     compare_state.emplace(_interp->create_current_deopt_bundle());
-    // Equality scans may use eight-byte words. Character comparisons
-    // advance by sixteen code units and have a short scalar tail.
-    unsigned per_iteration = equal_lengths != nullptr ? 8 : 16;
-    uint64_t interval = llvm::jeandle::getLoopStripMiningIter();
-    unsigned batch = 1024;
-    if (interval != 0 && interval < batch / per_iteration) {
-      batch = checked_cast<unsigned>(interval < 3 ? interval : interval * per_iteration);
-    }
-    compare_batch = b.getInt32(batch);
+    compare_batch = b.getInt32(string_comparison_batch(equal_lengths != nullptr));
     compare_count = count;
     compare_complete = b.CreateICmpULE(count, compare_batch);
     return b.CreateBinaryIntrinsic(llvm::Intrinsic::umin, count, compare_batch);
@@ -354,6 +363,14 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
                                sig->return_type(), *_interp->_context);
     operands[2] = allocated;
   }
+  // Search may poll in the scan or while confirming a candidate. Keep
+  // the invoke operands so either path can restart after deoptimization.
+  llvm::SmallVector<llvm::OperandBundleDef, 1> search_state;
+  if (llvm::StringRef(op) == "jeandle.string_indexof" || llvm::StringRef(op) == "jeandle.string_indexof_char") {
+    JeandlePreserveReexecuteState reexecute_scope(_interp);
+    _interp->_should_reexecute = true;
+    search_state.push_back(_interp->create_current_deopt_bundle());
+  }
   for (int i = nargs - 1; i >= 0; --i) {
     _interp->_jvm->pop(JeandleType::actual2computational(sig->type_at(i)->basic_type()));
   }
@@ -366,10 +383,11 @@ bool JeandleIntrinsicLowering::lower_string_intrinsic(vmIntrinsics::ID id) {
     b.SetInsertPoint(copy);
   }
   const CallSiteAttributeMetadata attrs = {
-      CTRL_NONE, static_cast<uint16_t>(MEM_READ | (writes ? MEM_WRITE : 0))};
+      CTRL_NONE, static_cast<uint16_t>(MEM_READ | (writes ? MEM_WRITE : 0) |
+                                       (search_state.empty() ? 0 : MEM_NEEDS_GC_STATE))};
   // The copy's void return is distinct from the enclosing Java allocation's
-  // byte[] result. Annotate the leaf call independently of the Java signature.
-  llvm::CallBase* call = _interp->call_java_op(op, operands);
+  // byte[] result. Annotate the call independently of the Java signature.
+  llvm::CallBase* call = _interp->call_java_op(op, operands, search_state);
   call->setDoesNotThrow();
   annotate_call(call, attrs);
   apply_memory_attr(call, attrs);

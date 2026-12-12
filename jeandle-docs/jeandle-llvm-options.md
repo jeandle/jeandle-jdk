@@ -111,9 +111,11 @@ Use `-jeandle-affine-check-versioning=false` to disable this complementary stage
 
 ### Safepoint verification
 
-With strip mining disabled, Jeandle can remove the last loop poll from an
-innermost loop with a proven bound of at most 1000 iterations. With strip
-mining enabled, `JeandleLoopStripMiningIter` sets this bound and the batch size.
+With `JeandleLoopStripMiningIter=0`, Jeandle can remove the last loop poll
+from a recognized finite int counted loop, even for a large runtime trip
+count. This matches C2 with counted-loop safepoints disabled and may increase
+time to safepoint. The exemption does not extend to arbitrary finite loops.
+A positive value sets the short-loop work budget and the strip-mining batch size.
 Finite empty loops can also be deleted together with their polls.
 
 Pass `-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal` to

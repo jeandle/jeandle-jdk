@@ -124,20 +124,13 @@ public class TestSafepointBudgetRuntime {
                     "-XX:+UseJeandleCompiler", "-XX:+UseSerialGC", "-Xmx256m",
                     "-XX:+LogCompilation", "-XX:LogFile=" + log,
                     "-XX:JeandleLoopStripMiningIter=32",
+                    "-XX:CICompilerCount=1", "-Xlog:jeandle=debug:stderr",
                     "-XX:JeandleLLVMOptions=--print-after=safepoint-budget-strip-mining",
                     "-XX:CompileCommand=compileonly," + TestSafepointBudgetRuntime.class.getName()
                         + "::" + method, TestSafepointBudgetRuntime.class.getName(), mode));
                 OutputAnalyzer out = ProcessTools.executeProcess(
                     ProcessTools.createLimitedTestJavaProcessBuilder(cmd));
                 out.shouldHaveExitValue(0).shouldContain("STATE_OK");
-                String ir = IRDumpParser.extractNthSection(out.getOutput(), "After",
-                    "SafepointBudgetStripMining", "TestSafepointBudgetRuntime_" + method, 0);
-                Asserts.assertTrue(ir.contains("batch.tick.next"),
-                                   "worker did not use bounded batches: " + mode);
-                Asserts.assertTrue(cloned
-                    ? ir.contains("batch.outer:") && ir.contains(".fast:")
-                    : ir.contains(".batch.check:") && ir.contains(".batch.poll:"),
-                    "worker did not use the expected batch strategy: " + mode);
                 String output = out.getOutput();
                 int begin = output.indexOf("ACTIVE_BEFORE_GC");
                 int end = output.indexOf("ACTIVE_AFTER_GC");
@@ -147,6 +140,24 @@ public class TestSafepointBudgetRuntime {
                 Matcher id = Pattern.compile("ACTIVE_NMETHOD id=(\\d+)").matcher(output);
                 Asserts.assertTrue(id.find(), "missing nmethod identity");
                 String compileId = id.group(1);
+                // Only one compiler thread writes to stderr. Limit pass dumps
+                // to the compilation that owned the frame during the GC.
+                String trace = out.getStderr();
+                String marker = "Optimizing compiler_jeandle_bytecodeTranslate_safepoint_TestSafepointBudgetRuntime_" + method + " compile_id=" + compileId + " ";
+                int start = trace.indexOf(marker);
+                Asserts.assertTrue(start >= 0, "missing compilation marker: " + marker);
+                int next = trace.indexOf("Optimizing ", start + marker.length());
+                String compilation = trace.substring(start, next < 0 ? trace.length() : next);
+                List<String> sections = IRDumpParser.extractSections(compilation, "After",
+                        "SafepointBudgetStripMining", "TestSafepointBudgetRuntime_" + method);
+                Asserts.assertEquals(sections.size(), 1, "expected a single budget pass for " + compileId);
+                String ir = sections.getFirst();
+                Asserts.assertTrue(ir.contains("batch.tick.next"),
+                                   "worker did not use bounded batches: " + mode);
+                Asserts.assertTrue(cloned
+                    ? ir.contains("batch.outer:") && ir.contains(".fast:")
+                    : ir.contains(".batch.check:") && ir.contains(".batch.poll:"),
+                    "worker did not use the expected batch strategy: " + mode);
                 String xml = Files.readString(log);
                 Matcher active = Pattern.compile("(?s)<deoptimized [^>]*compile_id='"
                     + compileId + "'[^>]*>.*?</deoptimized>").matcher(xml);

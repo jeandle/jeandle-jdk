@@ -589,6 +589,19 @@ define SetupRunMicroTestBody
   # Current tests needs to open java.io
   $1_MICRO_JAVA_OPTIONS += --add-opens=java.base/java.io=ALL-UNNAMED
 
+  # JMH chooses Blackhole mode in the controller before it starts any forks.
+  # Jeandle needs the Java consumer, including for comparisons with C2.
+  ifneq ($$(or $$(findstring jeandle,$$($1_TEST_NAME)), $$(findstring Jeandle,$$($1_TEST_NAME)), \
+      $$(findstring shortosr,$$($1_TEST_NAME)), $$(findstring ShortOSR,$$($1_TEST_NAME))), )
+    ifeq ($$(filter -Djmh.blackhole.mode=%, $$($1_MICRO_JAVA_OPTIONS)), )
+      $1_MICRO_JAVA_OPTIONS += -Djmh.blackhole.mode=FULL_DONTINLINE
+    endif
+    # Propagate setup and measurement failures to the test result.
+    ifeq ($$(filter -foe, $$(MICRO_OPTIONS)), )
+      $1_MICRO_BASIC_OPTIONS += -foe true
+    endif
+  endif
+
   # Save output as JSON or CSV file
   ifneq ($$(MICRO_RESULTS_FORMAT), )
     $1_MICRO_BASIC_OPTIONS += -rf $$(MICRO_RESULTS_FORMAT)

@@ -43,10 +43,18 @@ public class TestStringPublicAPI {
             System.out.println("Public String API PASSED");
             return;
         }
+        run("warn", 1000);
+        run("fatal", 1);
+        run("fatal", 0);
+    }
+
+    private static void run(String verifier, int interval) throws Exception {
         Path log = Files.createTempFile("string-public-api", ".xml");
         Path dump = Files.createTempDirectory("string-public-ir");
         var command = new ArrayList<>(List.of("-Xmixed", "-Xbatch", "-XX:CompileThreshold=100", "-XX:-TieredCompilation",
                 "-XX:+UseJeandleCompiler", "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation",
+                "-XX:JeandleLoopStripMiningIter=" + interval,
+                "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=" + verifier,
                 "-XX:LogFile=" + log, "-Xlog:jeandle=debug",
                 "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dump,
                 "-XX:CompileCommand=inline,java.lang.String::compareTo",
@@ -59,7 +67,7 @@ public class TestStringPublicAPI {
         command.add(TestStringPublicAPI.class.getName());
         command.add("child");
         var output = ProcessTools.executeTestJava(command.toArray(String[]::new));
-        output.shouldHaveExitValue(0).shouldContain("Public String API PASSED");
+        output.shouldHaveExitValue(0).shouldNotContain("SafepointCoverageVerifier:").shouldContain("Public String API PASSED");
         output.shouldContain("StringLatin1.compareTo")
                 .shouldContain("StringUTF16.compareTo")
                 .shouldContain("StringLatin1.indexOf")
@@ -84,7 +92,10 @@ public class TestStringPublicAPI {
                     int end = ir.indexOf("\n}", begin);
                     if (begin < 0 || end < 0) throw new AssertionError("Missing root body: " + file);
                     String body = ir.substring(begin, end);
-                    realBody |= body.contains("load ") && body.contains("ret ");
+                    boolean searchPoll = body.lines().anyMatch(line -> line.contains("@safepoint_handler,")
+                            && line.contains("\"deopt\"(") && line.contains("\"gc-live\"(ptr addrspace(1)"));
+                    realBody |= body.contains("load ") && body.contains("ret ")
+                            && (!root.equals("search") || searchPoll);
                 }
             }
             if (!realBody) throw new AssertionError("No executable public API body: " + root);
@@ -107,6 +118,13 @@ public class TestStringPublicAPI {
     }
 
     private static void exercise() {
+        String prefix = "a".repeat(2048);
+        if (search(prefix, "bb") != -1 || search(prefix + "bb", "bb") != 2048
+                || search(prefix + "bb", "bb", 1023) != 2048
+                || search(prefix + "\u1234", "\u1234") != 2048
+                || codePoint(prefix + "b", 'b', 1) != 2048) {
+            throw new AssertionError("Long public search failed");
+        }
         String[] values = {"", "a", "ababa", "\u0000\u007f\u0080\u00ff",
                 "a\u0100b\uffff", "a\ud83d\ude00b\ud83d\ude00", "\ud800x\udc00",
                 "\ud800\udc00\udbff\udfff", "\udfff\ud800", "a".repeat(257) + "b"};

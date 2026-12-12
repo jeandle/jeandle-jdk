@@ -19,7 +19,7 @@
 
 /*
  * @test
- * @summary Compare the null guards of decoded references and the loop variable of a list walk in the narrow form with a heap base register, and keep the faulting guards with a zero heap base
+ * @summary Check faulting loads of independent receivers and decoded references in both heap modes
  * @requires os.family == "linux" & os.arch == "amd64"
  * @modules java.base/jdk.internal.misc jdk.hotspot.agent/sun.jvm.hotspot.debugger.posix.elf
  * @library /test/lib /
@@ -79,6 +79,16 @@ public class TestDecodedNullGuardCodegen {
         return holder.first.value;
     }
 
+    // Independent receivers make both comparisons available at method entry.
+    // Each load can carry its own null check and recovery state.
+    static int fields(Box a, Box b) {
+        return a.value + b.value;
+    }
+
+    static int lengthAndField(int[] a, Box b) {
+        return a.length + b.value;
+    }
+
     // The loop variable is merged from decoded values.
     static int walk() {
         int sum = 0;
@@ -95,8 +105,11 @@ public class TestDecodedNullGuardCodegen {
         holder.first.value = 7;
         head = holder;
         Method chain = TestDecodedNullGuardCodegen.class.getDeclaredMethod("chain", Box.class);
+        Method fields = TestDecodedNullGuardCodegen.class.getDeclaredMethod("fields", Box.class, Box.class);
+        Method lengthAndField = TestDecodedNullGuardCodegen.class.getDeclaredMethod("lengthAndField",
+                int[].class, Box.class);
         for (Method method : new Method[] {
-                chain, TestDecodedNullGuardCodegen.class.getDeclaredMethod("walk")}) {
+                chain, fields, lengthAndField, TestDecodedNullGuardCodegen.class.getDeclaredMethod("walk")}) {
             Asserts.assertTrue(wb.enqueueMethodForCompilation(method, 4), method.toString());
             long until = System.currentTimeMillis() + 30_000;
             while (!wb.isMethodCompiled(method) && System.currentTimeMillis() < until) {
@@ -104,6 +117,20 @@ public class TestDecodedNullGuardCodegen {
                 Asserts.assertEquals(walk(), 7);
             }
             Asserts.assertTrue(wb.isMethodCompiled(method), method.toString());
+        }
+        Asserts.assertEquals(fields(holder, holder.first), 7);
+        Asserts.assertEquals(lengthAndField(new int[5], holder.first), 12);
+        try {
+            fields(holder, null);
+            throw new AssertionError("missing NullPointerException");
+        } catch (NullPointerException expected) {
+            Asserts.assertEquals(expected.getStackTrace()[0].getMethodName(), "fields");
+        }
+        try {
+            lengthAndField(null, null);
+            throw new AssertionError("missing NullPointerException");
+        } catch (NullPointerException expected) {
+            Asserts.assertTrue(expected.getMessage().contains("array length"), expected.getMessage());
         }
         try {
             chain(new Box());
@@ -249,8 +276,10 @@ public class TestDecodedNullGuardCodegen {
                 "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
                 "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI",
                 "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler", "-XX:+ImplicitNullChecks",
-                "-XX:+JeandleDumpObjects", "-Xmx4g",
+                "-XX:+JeandleDumpObjects", "-XX:+ShowCodeDetailsInExceptionMessages", "-Xmx4g",
                 "-XX:CompileCommand=compileonly," + TARGET + "::chain",
+                "-XX:CompileCommand=compileonly," + TARGET + "::fields",
+                "-XX:CompileCommand=compileonly," + TARGET + "::lengthAndField",
                 "-XX:CompileCommand=compileonly," + TARGET + "::walk"));
         if (disjoint) {
             flags.add("-XX:HeapBaseMinAddress=64g");
@@ -271,6 +300,8 @@ public class TestDecodedNullGuardCodegen {
             List<Path> objects = files.filter(p -> p.getFileName().toString().startsWith(PREFIX))
                     .filter(p -> p.toString().endsWith(".o")).toList();
             checkFaultMap(objects, rootName(chain), disjoint ? 1 : 2);
+            checkFaultMap(objects, rootName(machineCode(output, "fields")), 2);
+            checkFaultMap(objects, rootName(machineCode(output, "lengthAndField")), 2);
             checkFaultMap(objects, rootName(machineCode(output, "walk")), 0);
         }
     }

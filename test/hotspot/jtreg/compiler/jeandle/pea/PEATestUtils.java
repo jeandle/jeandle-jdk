@@ -2464,9 +2464,14 @@ public final class PEATestUtils {
             if ("new_instance".equals(callee) || "new_array".equals(callee)) {
                 return true;
             }
+            String target = statepointTarget(line, callee);
+            return target != null && LOWERED_ALLOCATION_TARGET.matcher(target).find();
+        }
+
+        private String statepointTarget(String line, String callee) {
             if (callee == null
                     || !callee.startsWith("llvm.experimental.gc.statepoint")) {
-                return false;
+                return null;
             }
 
             int calleeAt = line.indexOf("@" + callee);
@@ -2490,7 +2495,7 @@ public final class PEATestUtils {
                 throw new IllegalStateException(
                         method + ": statepoint lacks a target operand: " + line);
             }
-            return LOWERED_ALLOCATION_TARGET.matcher(operands.get(2)).find();
+            return operands.get(2);
         }
 
         private static AllocationKind allocationKind(String callee) {
@@ -2596,6 +2601,20 @@ public final class PEATestUtils {
                         + " of exact callee @" + exactCallee);
             }
             return parseDeoptBundle(method, matches.get(occurrence));
+        }
+
+        /** Parse the unique statepoint calling the named Java method. */
+        public DeoptBundle deoptBundleAtJavaStatepoint(String exactCallee) {
+            String symbol = " @\"" + exactCallee + "\"";
+            List<String> calls = callInstructions().stream()
+                    .map(CompleteCallInstruction::text)
+                    .filter(line -> {
+                        String target = statepointTarget(line, calledFunctionName(line));
+                        return target != null && target.endsWith(symbol);
+                    })
+                    .toList();
+            Asserts.assertEquals(calls.size(), 1, method + " statepoint for " + exactCallee);
+            return parseDeoptBundle(method, calls.getFirst());
         }
 
         /**
@@ -2977,9 +2996,7 @@ public final class PEATestUtils {
             if (valueType == 0 || valueType == 8) {
                 phase = requireScopePhase(method, phase, 0, "local");
                 requireOperands(method, operands, at, 2, "local value");
-                DeoptValue value = valueType == 8
-                        ? parseVORef(method, encoding, operands.get(at + 1))
-                        : parseConcreteValue(method, encoding, operands.get(at + 1));
+                DeoptValue value = parseScopeSlot(method, encoding, operands.get(at + 1));
                 if (valueType == 0 && encoding.index() != nextLocalSlot) {
                     throw invalidDeopt(method, "out-of-order local index "
                             + encoding.index() + ", expected " + nextLocalSlot);
@@ -2997,9 +3014,7 @@ public final class PEATestUtils {
             } else if (valueType == 1 || valueType == 9) {
                 phase = requireScopePhase(method, phase, 1, "stack");
                 requireOperands(method, operands, at, 2, "stack value");
-                DeoptValue value = valueType == 9
-                        ? parseVORef(method, encoding, operands.get(at + 1))
-                        : parseConcreteValue(method, encoding, operands.get(at + 1));
+                DeoptValue value = parseScopeSlot(method, encoding, operands.get(at + 1));
                 if (valueType == 1 && encoding.index() != nextStackSlot) {
                     throw invalidDeopt(method, "out-of-order stack index "
                             + encoding.index() + ", expected " + nextStackSlot);
@@ -3101,6 +3116,24 @@ public final class PEATestUtils {
                     "duplicate virtual-object id " + header.index());
         }
         return fieldAt;
+    }
+
+    // Only locals and expression-stack slots can have narrow oop encodings.
+    private static DeoptValue parseScopeSlot(
+            MethodId method, DecodedEncoding encoding, String operand) {
+        if (encoding.valueType() == 8 || encoding.valueType() == 9) {
+            return parseVORef(method, encoding, operand);
+        }
+        if (encoding.basicType() != DeoptBasicType.NARROW_OOP) {
+            return parseConcreteValue(method, encoding, operand);
+        }
+        if (!operand.startsWith("ptr addrspace(3) ")) {
+            throw invalidDeopt(method, "narrow oop slot requires a ptr addrspace(3) operand: "
+                    + operand);
+        }
+        DeoptValueKind kind = operand.equals("ptr addrspace(3) null")
+                ? DeoptValueKind.NULL : DeoptValueKind.MATERIALIZED_OOP;
+        return new DeoptValue(kind, encoding.basicType(), operand, -1);
     }
 
     private static DeoptValue parseConcreteValue(
