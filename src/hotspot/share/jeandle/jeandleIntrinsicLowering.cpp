@@ -7382,12 +7382,13 @@ bool JeandleIntrinsicLowering::lower_arrayequals(BasicType element_type) {
   llvm::Value* left_array_base = b.CreatePtrAdd(left, array_base_offset, "left_array_element_base");
   llvm::Value* right_array_base = b.CreatePtrAdd(right, array_base_offset, "right_array_element_base");
 
-  llvm::Value* element_byte_size = llvm::ConstantInt::get(left_length->getType(),type2aelembytes(element_type));
-  llvm::Value* left_byte_length = b.CreateMul(element_byte_size, left_length);
-  if (left_byte_length->getType() != b.getInt64Ty()) left_byte_length = b.CreateIntCast(left_byte_length, b.getInt64Ty(), false);
+  llvm::Value* left_byte_length = b.CreateMul(b.CreateZExt(left_length, b.getInt64Ty()),
+                                               b.getInt64(type2aelembytes(element_type)));
 
-
-  llvm::Value* memcmp_result = _interp->call_java_op("jeandle.memcmp", {left_array_base, right_array_base, left_byte_length});
+  // Both arrays are non-null and have the same length on this edge. Only
+  // this call may rely on the entire payload being readable after a mismatch.
+  llvm::CallInst* memcmp_result = _interp->call_java_op("jeandle.memcmp", {left_array_base, right_array_base, left_byte_length});
+  memcmp_result->addFnAttr(llvm::Attribute::get(ctx, llvm::jeandle::Attribute::ValidatedMemCmp));
   llvm::Value* is_equal = b.CreateICmpEQ(memcmp_result,
                                         llvm::ConstantInt::get(memcmp_result->getType(), 0));
 

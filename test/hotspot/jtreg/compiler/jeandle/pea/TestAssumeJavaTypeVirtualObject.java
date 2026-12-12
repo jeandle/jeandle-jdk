@@ -50,6 +50,8 @@ public class TestAssumeJavaTypeVirtualObject {
 
     public static void main(String[] args) throws Exception {
         Method size = TestWrapper.class.getMethod("sizeViaHandle", int.class);
+        Method scalar = TestWrapper.class.getMethod("scalar", int.class);
+        Method publish = TestWrapper.class.getMethod("publish", int.class);
         Method requestDeopt = TestWrapper.class.getDeclaredMethod("requestDeopt");
         // The receiver check of an interface-typed handle is longer than
         // MaxInlineSize because of its failure message; a call site hot enough
@@ -66,11 +68,18 @@ public class TestAssumeJavaTypeVirtualObject {
                 PEATestUtils.useCompressedClassPointers()
                         ? "-XX:+UseCompressedClassPointers" : "-XX:-UseCompressedClassPointers"};
 
-        PEATestUtils.behaviorRun(WRAPPER, size).dontinline(requestDeopt).inline(checkReceiver)
+        PEATestUtils.behaviorRun(WRAPPER, size, scalar, publish).dontinline(requestDeopt).inline(checkReceiver)
                 .extraFlags(layout).runPEAOnOffEquivalent();
 
-        try (PEATestUtils.RunResult run = PEATestUtils.shapeRun(WRAPPER, size)
+        try (PEATestUtils.RunResult run = PEATestUtils.shapeRun(WRAPPER, size, scalar, publish)
                 .dontinline(requestDeopt).inline(checkReceiver).extraFlags(layout).run()) {
+            for (Method target : new Method[] {scalar, publish}) {
+                var entry = run.report(target);
+                assertMarkerOnReceiver(entry.round0Before());
+                int expected = target == publish ? 1 : 0;
+                Asserts.assertEquals(entry.finalAfter().peaAllocCount(), expected, target.toString());
+                Asserts.assertEquals(run.finalIR(target).loweredAllocCount(), expected, target.toString());
+            }
             PEATestUtils.PEAReport report = run.report(size);
             PEATestUtils.PEARound first = report.round(0);
             PEATestUtils.IRBody before = report.round0Before();
@@ -100,6 +109,8 @@ public class TestAssumeJavaTypeVirtualObject {
             bundle.assertVirtualObjectIds(0);
             Asserts.assertEquals(bundle.rootScope().locals().get(1).kind(),
                     PEATestUtils.DeoptValueKind.VO_REF, "the receiver is a virtual object");
+            Asserts.assertEquals(bundle.rootScope().locals().get(1).virtualObjectId(), 0);
+            Asserts.assertEquals(bundle.rootScope().locals().get(2).virtualObjectId(), 0);
             Asserts.assertEquals(bundle.virtualObject(0).kind(),
                     PEATestUtils.DescriptorKind.INSTANCE);
             Asserts.assertEquals(bundle.virtualObject(0).fields().size(), 2,
@@ -156,15 +167,23 @@ public class TestAssumeJavaTypeVirtualObject {
         }
 
         private static boolean deoptRequested;
+        private static volatile Shape published;
 
         public static void main(String[] args) throws Throwable {
             // One call links the handle's call site; an unlinked site compiles
             // to a deoptimization stub.
+            scalar(1);
+            publish(1);
             sizeViaHandle(1);
             PEATestUtils.compileConfiguredTargetsAtLevel4();
 
             long digest = 0x13198A2E03707344L;
             for (int i = 0; i < 512; ++i) {
+                Asserts.assertEquals(scalar(i), i);
+                Shape previous = published;
+                Asserts.assertEquals(publish(i), i);
+                Asserts.assertTrue(previous != published, "fresh receiver");
+                Asserts.assertEquals(published.size(), i);
                 int size = sizeViaHandle(i);
                 Asserts.assertEquals(size, i, "size through the handle");
                 digest = 31 * digest + size;
@@ -177,10 +196,26 @@ public class TestAssumeJavaTypeVirtualObject {
             System.out.println("PEA-RESULT:" + Long.toUnsignedString(digest, 16));
         }
 
+        public static int scalar(int x) throws Throwable {
+            Shape shape = new Sized(x);
+            return (int) SIZE.invokeExact(shape);
+        }
+
+        public static int publish(int x) throws Throwable {
+            Shape shape = new Sized(x);
+            int result = (int) SIZE.invokeExact(shape);
+            published = shape;
+            return result;
+        }
+
         public static int sizeViaHandle(int x) throws Throwable {
             Shape shape = new Sized(x);
+            Shape alias = shape;
             if (deoptRequested) {
                 requestDeopt();
+                if (shape != alias) {
+                    throw new AssertionError("deoptimization lost receiver identity");
+                }
             }
             return (int) SIZE.invokeExact(shape);
         }

@@ -43,6 +43,7 @@ import org.openjdk.jmh.annotations.Fork;
 import org.openjdk.jmh.annotations.Measurement;
 import org.openjdk.jmh.annotations.Mode;
 import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
@@ -486,6 +487,37 @@ public class PEAJavaOpFolds {
         byte[] a = {bx, by, bz, bw, bx, by, bz, bw, bx, by, bz, bw, bx, by, bz, bw,
                     bx, by, bz, bw, bx, by, bz, bw, bx, by, bz, bw, bx, by, bz, bw, bx};
         return Arrays.equals(a, concreteBytes33);
+    }
+
+    @State(Scope.Thread)
+    public static class Keys {
+        @Param({"equal", "first", "last"})
+        public String position;
+        final byte[][] keys = new byte[2][64];
+
+        @Setup
+        public void setup() {
+            for (int k = 0; k < keys.length; k++) {
+                for (int j = 0; j < keys[k].length; j++) {
+                    keys[k][j] = (byte) (k + (j & 7));
+                }
+                if (!position.equals("equal")) {
+                    keys[k][position.equals("first") ? 0 : 63] ^= 1;
+                }
+            }
+        }
+    }
+
+    // A temporary lookup key with eight reusable runtime bytes.
+    @Benchmark public boolean equalsRepeatedKey64(Keys state) {
+        int p = toggle++ & 1;
+        byte a = (byte) p, b = (byte) (p + 1), c = (byte) (p + 2), d = (byte) (p + 3);
+        byte e = (byte) (p + 4), f = (byte) (p + 5), g = (byte) (p + 6), h = (byte) (p + 7);
+        byte[] query = {a, b, c, d, e, f, g, h, a, b, c, d, e, f, g, h,
+                        a, b, c, d, e, f, g, h, a, b, c, d, e, f, g, h,
+                        a, b, c, d, e, f, g, h, a, b, c, d, e, f, g, h,
+                        a, b, c, d, e, f, g, h, a, b, c, d, e, f, g, h};
+        return Arrays.equals(query, state.keys[p]);
     }
 
     @Benchmark public boolean equalsVirtualConcrete64() {

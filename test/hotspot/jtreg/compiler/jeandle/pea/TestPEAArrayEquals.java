@@ -40,13 +40,14 @@ public class TestPEAArrayEquals {
         Method bytes = Workload.class.getMethod("bytes", byte.class, byte.class);
         Method chars = Workload.class.getMethod("chars", char.class, char.class);
         Method mixed = Workload.class.getMethod("mixed", byte.class, byte[].class);
+        Method window = Workload.class.getMethod("window", byte.class, byte[].class);
         Method empty = Workload.class.getMethod("empty", byte[].class);
         Method fromStatic = Workload.class.getMethod("fromStatic", byte.class, byte.class);
         Method fromField = Workload.class.getMethod("fromField", Workload.Holder.class,
                 byte.class, byte.class);
         Method fromMerge = Workload.class.getMethod("fromMerge", Workload.Holder.class,
                 boolean.class, byte.class, byte.class);
-        Method[] targets = {bytes, chars, mixed, empty, fromStatic, fromField, fromMerge};
+        Method[] targets = {bytes, chars, mixed, window, empty, fromStatic, fromField, fromMerge};
         // A child VM inherits neither this VM's heap size nor its compressed
         // reference layout; both decide whether the loaded operand is narrow.
         String[] layout = {
@@ -75,6 +76,12 @@ public class TestPEAArrayEquals {
                     continue;
                 }
                 after.assertAbsent("@jeandle.memcmp(");
+                if (target == window) {
+                    after.assertLineCount("load i64, ptr addrspace(1)", 3);
+                    Asserts.assertFalse(after.lines().stream().anyMatch(line ->
+                            line.contains("select i1") && line.contains("ptr addrspace(1)")),
+                            "checked loads must be independent of earlier comparisons");
+                }
                 Asserts.assertEquals(after.peaAllocCount(), 0, target.toString());
                 Asserts.assertEquals(run.finalIR(target).loweredAllocCount(), 0, target.toString());
             }
@@ -98,6 +105,11 @@ public class TestPEAArrayEquals {
 
         public static boolean mixed(byte x, byte[] other) {
             return Arrays.equals(new byte[] {x, 0, 42}, other);
+        }
+
+        public static boolean window(byte x, byte[] other) {
+            return Arrays.equals(new byte[] {x, 1, 2, 3, 4, 5, 6, 7, 8,
+                                             9, 10, 11, 12, 13, 14, 15, x}, other);
         }
 
         public static boolean empty(byte[] other) {
@@ -124,6 +136,11 @@ public class TestPEAArrayEquals {
 
         public static void main(String[] args) throws Exception {
             byte[] other = {0, 0, 42};
+            byte[] payload = new byte[17];
+            for (int i = 1; i < 16; i++) {
+                payload[i] = (byte) i;
+            }
+            window((byte) 0, payload);
             byte[] zeroLength = {};
             Holder holder = new Holder();
             bytes((byte) 0, (byte) 0);
@@ -154,6 +171,15 @@ public class TestPEAArrayEquals {
                 Asserts.assertEquals(fromField(holder, x, y), same);
                 Asserts.assertEquals(fromMerge(holder, same, x, y), same);
             }
+            payload[0] = payload[16] = -1;
+            Asserts.assertTrue(window((byte) -1, payload));
+            for (int i = 0; i < payload.length; i++) {
+                payload[i] ^= 1;
+                Asserts.assertFalse(window((byte) -1, payload));
+                payload[i] ^= 1;
+            }
+            Asserts.assertFalse(window((byte) -1, new byte[16]));
+            Asserts.assertFalse(window((byte) -1, null));
             Asserts.assertFalse(mixed((byte) 0, zeroLength));
             Asserts.assertFalse(mixed((byte) 0, null));
             Asserts.assertTrue(empty(zeroLength));
