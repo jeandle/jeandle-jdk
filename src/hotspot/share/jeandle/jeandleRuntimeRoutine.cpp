@@ -102,20 +102,26 @@ static bool check_jeandle_compiled_frame(JavaThread* thread) {
 
 JRT_LEAF(jint, JeandleRuntimeRoutine::string_indexof_linear(const uint8_t* src, jint src_count,
                                                             const uint8_t* tgt, jint tgt_count,
-                                                            jint from, jint encoding))
+                                                            jint from, jint encoding, void* storage,
+                                                            jint budget))
+  // Match the fixed-size stack slot and resumption protocol in template.ll.
+  static_assert(sizeof(JeandleStringSearch) <= 40 && alignof(JeandleStringSearch) <= 4);
+  static_assert(JeandleStringSearch::more == -2);
+  JeandleStringSearch* search = from >= 0 ? ::new (storage) JeandleStringSearch(from)
+                                          : static_cast<JeandleStringSearch*>(storage);
   if ((encoding & 1) != 0) {
     const uint16_t* wide_src = reinterpret_cast<const uint16_t*>(src);
     if ((encoding & 2) != 0) {
-      return JeandleStringSearch::index_of(wide_src, src_count,
-          reinterpret_cast<const uint16_t*>(tgt), tgt_count, from);
+      return search->advance(wide_src, src_count,
+          reinterpret_cast<const uint16_t*>(tgt), tgt_count, budget);
     }
-    return JeandleStringSearch::index_of(wide_src, src_count, tgt, tgt_count, from);
+    return search->advance(wide_src, src_count, tgt, tgt_count, budget);
   }
   if ((encoding & 2) != 0) {
-    return JeandleStringSearch::index_of(src, src_count,
-        reinterpret_cast<const uint16_t*>(tgt), tgt_count, from);
+    return search->advance(src, src_count,
+        reinterpret_cast<const uint16_t*>(tgt), tgt_count, budget);
   }
-  return JeandleStringSearch::index_of(src, src_count, tgt, tgt_count, from);
+  return search->advance(src, src_count, tgt, tgt_count, budget);
 JRT_END
 
 JRT_ENTRY_NO_ASYNC(void, JeandleRuntimeRoutine::safepoint_handler(JavaThread* current))

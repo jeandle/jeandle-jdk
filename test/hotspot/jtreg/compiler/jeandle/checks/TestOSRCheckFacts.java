@@ -23,18 +23,7 @@
  * @library /test/lib /
  * @build compiler.jeandle.checks.CheckLoopShape jdk.test.whitebox.WhiteBox
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
- * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
- *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+UseOnStackReplacement
- *      -XX:CompileThreshold=1000 -XX:+JeandleDumpIR -XX:-JeandleDoPEA
- *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestOSRCheckFacts::scaled
- *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestOSRCheckFacts::shifted
- *      compiler.jeandle.checks.TestOSRCheckFacts
- * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
- *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+UseOnStackReplacement
- *      -XX:CompileThreshold=1000 -XX:+JeandleDumpIR -XX:+JeandleDoPEA
- *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestOSRCheckFacts::scaled
- *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestOSRCheckFacts::shifted
- *      compiler.jeandle.checks.TestOSRCheckFacts
+ * @run driver compiler.jeandle.checks.TestOSRCheckFacts
  */
 package compiler.jeandle.checks;
 
@@ -43,7 +32,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
+import jdk.test.lib.process.ProcessTools;
 import jdk.test.whitebox.WhiteBox;
 
 public class TestOSRCheckFacts {
@@ -68,6 +59,29 @@ public class TestOSRCheckFacts {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 0) {
+            for (boolean pea : new boolean[] {false, true}) {
+                Path dir = Files.createTempDirectory(Path.of("."), "osr-facts-" + pea + "-");
+                Path log = dir.resolve("compilation.xml").toAbsolutePath();
+                String name = TestOSRCheckFacts.class.getName();
+                var child = ProcessTools.createTestJavaProcessBuilder(
+                        "-Xbootclasspath/a:" + Path.of(".").toAbsolutePath(), "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI",
+                        "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler",
+                        "-XX:+UseOnStackReplacement", "-XX:CompileThreshold=1000", "-XX:+JeandleDumpIR",
+                        pea ? "-XX:+JeandleDoPEA" : "-XX:-JeandleDoPEA",
+                        "-XX:+LogCompilation", "-XX:LogFile=" + log,
+                        "-XX:CompileCommand=compileonly," + name + "::scaled",
+                        "-XX:CompileCommand=compileonly," + name + "::shifted", name, "child");
+                var output = ProcessTools.executeProcess(child.directory(dir.toFile()));
+                output.shouldHaveExitValue(0).shouldContain("OSR_CHECK_FACTS_EXECUTED");
+                String id = output.firstMatch("OSR_ENTRY id=(\\d+)", 1);
+                Asserts.assertTrue(Pattern.compile("<uncommon_trap [^>]*reason='(?:range_check|predicate)'[^>]*compile_id='"
+                        + id + "' compile_kind='osr' compiler='jeandle'[^>]*>\\s*<jvms bci='28' method='"
+                        + Pattern.quote(name) + " scaled ").matcher(Files.readString(log)).find(),
+                        "expected scaled iaload trap in OSR entry " + id);
+            }
+            return;
+        }
         int n = 500000;
         int[] a = new int[3 * n + 1];
         Arrays.fill(a, 1);
@@ -78,7 +92,8 @@ public class TestOSRCheckFacts {
         Asserts.assertTrue(WhiteBox.getWhiteBox().isMethodCompiled(slice, true), "dynamic slice OSR entry installed");
         Asserts.assertEquals(shifted(a, 1, n, 7), (n + 6) / 7);
         Method target = TestOSRCheckFacts.class.getDeclaredMethod("scaled", int[].class, int.class, int.class);
-        Asserts.assertTrue(WhiteBox.getWhiteBox().isMethodCompiled(target, true), "OSR entry compiled and executed");
+        WhiteBox wb = WhiteBox.getWhiteBox();
+        Asserts.assertTrue(wb.isMethodCompiled(target, true), "OSR entry installed");
         List<Path> dumps;
         try (var files = Files.list(Path.of(System.getProperty("user.dir")))) {
             dumps = files.filter(p -> p.getFileName().toString().startsWith(
@@ -105,11 +120,17 @@ public class TestOSRCheckFacts {
             }
         }
         Asserts.assertTrue(inputSeen && optimizedSeen, "input and optimized OSR dumps examined");
+        wb.deoptimizeMethod(target, false);
+        wb.makeMethodNotCompilable(target, -1, false);
+        Asserts.assertFalse(wb.isMethodCompiled(target), "failure must start in the interpreter");
+        Object[] osr = wb.getNMethod(target, true);
+        System.out.println("OSR_ENTRY id=" + osr[3]);
         int before = side;
         try {
             scaled(new int[3 * (n / 2) + 1], n, 1);
             throw new AssertionError("missing OSR slow-loop range check");
         } catch (ArrayIndexOutOfBoundsException expected) {
+            Asserts.assertFalse(wb.isMethodCompiled(target), "ordinary entry excluded");
             Asserts.assertEquals(side, before + n / 2 + 1, "partial effects survive the failing iteration");
         }
         before = side;

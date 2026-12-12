@@ -46,6 +46,7 @@ public class JeandleConstrainedMainChecks {
 
         @Setup(Level.Trial)
         public void setup() {
+            JeandleBenchmarkSupport.requireJavaBlackhole();
             int[] a = new int[4096];
             int[] b = new int[4096];
             for (int i = 0; i < a.length; i++) a[i] = i + 17;

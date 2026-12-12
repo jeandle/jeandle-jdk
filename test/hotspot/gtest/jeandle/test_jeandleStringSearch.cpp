@@ -41,6 +41,19 @@ struct CountedUnit {
 };
 size_t CountedUnit::reads = 0;
 
+// Resume the same search with a fresh pair of array pointers at each step.
+template <typename S, typename T>
+static int search(const S* source, int n, const T* target, int m, int from, int budget = 1024) {
+  JeandleStringSearch state(from);
+  int result;
+  do {
+    size_t before = CountedUnit::reads;
+    result = state.advance(source, n, target, m, budget);
+    EXPECT_LE(CountedUnit::reads - before, size_t(2 * budget));
+  } while (result == JeandleStringSearch::more);
+  return result;
+}
+
 TEST(JeandleStringSearch, differential) {
   uint16_t source[1024];
   uint16_t target[257];
@@ -65,7 +78,7 @@ TEST(JeandleStringSearch, differential) {
     }
     int from = (trial % 5) == 0 ? n : trial % n;
     ASSERT_EQ(reference(source, n, target, m, from),
-              JeandleStringSearch::index_of(source, n, target, m, from));
+              search(source, n, target, m, from, 1 + trial % 127));
   }
 }
 
@@ -80,7 +93,7 @@ TEST(JeandleStringSearch, exhaustive_small) {
           for (int i = 0; i < m; i++) target[i] = uint16_t(((target_bits >> i) & 1) << 8);
           for (int from : {0, n / 2, n}) {
             ASSERT_EQ(reference(source, n, target, m, from),
-                      JeandleStringSearch::index_of(source, n, target, m, from));
+                      search(source, n, target, m, from));
           }
         }
       }
@@ -97,14 +110,43 @@ TEST(JeandleStringSearch, linear_work) {
       for (int i = 0; i < m; i++) target[i].value = uint16_t((i % period) << 8);
       target[m - 2].value = 0xffff;
       CountedUnit::reads = 0;
-      ASSERT_EQ(-1, JeandleStringSearch::index_of(source, 32768, target, m, 0));
+      ASSERT_EQ(-1, search(source, 32768, target, m, 0));
       ASSERT_LE(CountedUnit::reads, size_t(12 * (32768 + m)));
       for (int i = 0; i < m; i++) source[32768 - m + i].value = target[i].value;
       CountedUnit::reads = 0;
-      ASSERT_EQ(32768 - m, JeandleStringSearch::index_of(source, 32768, target, m, 0));
+      ASSERT_EQ(32768 - m, search(source, 32768, target, m, 0));
       ASSERT_LE(CountedUnit::reads, size_t(12 * (32768 + m)));
     }
   }
+}
+
+TEST(JeandleStringSearch, resume_after_move) {
+  CountedUnit source[2][4096];
+  CountedUnit target[2][2048];
+  for (int i = 0; i < 4096; i++) {
+    source[0][i].value = (i < 2048 && i % 256 == 255) ? 'b' : 'a';
+  }
+  for (int i = 0; i < 2048; i++) target[0][i].value = 'a';
+  JeandleStringSearch state(3);
+  int current = 0;
+  int result;
+  CountedUnit::reads = 0;
+  do {
+    size_t before = CountedUnit::reads;
+    result = state.advance(source[current], 4096, target[current], 2048, 37);
+    ASSERT_LE(CountedUnit::reads - before, size_t(2 * 37));
+    ASSERT_LE(CountedUnit::reads, size_t(12 * (4096 + 2048)));
+    for (int i = 0; i < 4096; i++) {
+      source[1 - current][i] = source[current][i];
+      source[current][i].value = 'x';
+    }
+    for (int i = 0; i < 2048; i++) {
+      target[1 - current][i] = target[current][i];
+      target[current][i].value = 'y';
+    }
+    current = 1 - current;
+  } while (result == JeandleStringSearch::more);
+  ASSERT_EQ(2048, result);
 }
 
 TEST(JeandleStringSearch, mixed_width) {
@@ -112,11 +154,11 @@ TEST(JeandleStringSearch, mixed_width) {
   uint8_t target[129];
   for (int i = 0; i < 2048; i++) source[i] = (i % 64) == 63 ? 'b' : 'a';
   for (int i = 0; i < 129; i++) target[i] = 'a';
-  ASSERT_EQ(-1, JeandleStringSearch::index_of(source, 2048, target, 129, 0));
+  ASSERT_EQ(-1, search(source, 2048, target, 129, 0));
   for (int i = 1800; i < 1929; i++) source[i] = 'a';
-  ASSERT_EQ(1792, JeandleStringSearch::index_of(source, 2048, target, 129, 0));
-  ASSERT_EQ(1801, JeandleStringSearch::index_of(source, 2048, target, 129, 1801));
-  ASSERT_EQ(-1, JeandleStringSearch::index_of(source, 2048, target, 129, 1921));
+  ASSERT_EQ(1792, search(source, 2048, target, 129, 0));
+  ASSERT_EQ(1801, search(source, 2048, target, 129, 1801));
+  ASSERT_EQ(-1, search(source, 2048, target, 129, 1921));
 }
 
 } // namespace

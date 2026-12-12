@@ -48,6 +48,7 @@ public class JeandleNonNullFacts {
 
     @Setup
     public void setup() {
+        JeandleBenchmarkSupport.requireJavaBlackhole();
         values = new int[size];
         nullable = new Object[size];
         Object present = new Object();

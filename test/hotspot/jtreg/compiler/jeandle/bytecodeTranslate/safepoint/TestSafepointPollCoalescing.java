@@ -31,9 +31,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 import compiler.jeandle.utils.IRDumpParser;
 import jdk.test.lib.Asserts;
+import jdk.test.lib.Platform;
 import jdk.test.lib.process.OutputAnalyzer;
 import jdk.test.lib.process.ProcessTools;
 import jdk.test.whitebox.WhiteBox;
@@ -74,9 +76,30 @@ public class TestSafepointPollCoalescing {
         return value;
     }
 
+    private static void checkProfile(String ir, String module, String mode) {
+        var branch = Pattern.compile("br i1 [^\\n]+, !prof !(\\d+)").matcher(ir);
+        Asserts.assertTrue(branch.find(), "missing branch profile");
+        var weights = Pattern.compile("(?m)^!" + branch.group(1)
+                + " = !\\{!\"branch_weights\", i32 (\\d+), i32 (\\d+)\\}").matcher(module);
+        Asserts.assertTrue(weights.find(), "missing branch weights");
+        long taken = Long.parseLong(weights.group(1));
+        long other = Long.parseLong(weights.group(2));
+        long low = Math.min(taken, other);
+        long high = Math.max(taken, other);
+        Asserts.assertTrue(low > 0 && (mode.equals("balanced") ? high * 9 <= low * 10 : high > low * 20),
+                mode + ": unexpected " + weights.group());
+        System.out.println(mode + " " + weights.group());
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length != 0) {
             WhiteBox wb = WhiteBox.getWhiteBox();
+            if (args[0].equals("balanced") || args[0].equals("biased")) {
+                int period = args[0].equals("balanced") ? 2 : 100;
+                for (int i = 0; i < 50_000; i++) {
+                    adjust(i % period == 0 ? -1 : 0);
+                }
+            }
             for (String name : List.of("diamonds", "unrolled")) {
                 Method method = TestSafepointPollCoalescing.class.getDeclaredMethod(name, int.class);
                 Asserts.assertTrue(wb.enqueueMethodForCompilation(method, 4), name + ": enqueue");
@@ -93,9 +116,12 @@ public class TestSafepointPollCoalescing {
             System.out.println("COMPILED_SEMANTICS_OK");
             return;
         }
-        for (boolean branchCuts : new boolean[] {false, true}) {
+        for (String mode : List.of("balanced", "biased", "false", "true")) {
+            boolean profile = mode.equals("balanced") || mode.equals("biased");
+            // Only X86 supplies a positive misprediction penalty to TTI.
+            boolean branchCuts = mode.equals("true") || (mode.equals("balanced") && Platform.isX64());
             for (int budget : new int[] {0, 32}) {
-                Path log = Path.of("coalescing-" + budget + "-" + branchCuts + ".xml").toAbsolutePath();
+                Path log = Path.of("coalescing-" + budget + "-" + mode + ".xml").toAbsolutePath();
                 List<String> cmd = new ArrayList<>(List.of(
                     "-Xbatch", "-XX:-TieredCompilation", "-XX:+UnlockDiagnosticVMOptions",
                     "-XX:+UseJeandleCompiler", "-XX:+WhiteBoxAPI", "-Xbootclasspath/a:.",
@@ -106,20 +132,28 @@ public class TestSafepointPollCoalescing {
                     "-XX:CompileCommand=compileonly,TestSafepointPollCoalescing::unrolled",
                     "-XX:JeandleLLVMOptions=--print-before=safepoint-poll-elimination "
                         + "--print-after=safepoint-poll-elimination "
-                        + "--jeandle-enable-branch-poll-coalescing=" + branchCuts,
-                    "TestSafepointPollCoalescing", "child"));
+                        + (profile ? "--print-module-scope" : "--jeandle-enable-branch-poll-coalescing=" + mode),
+                    "TestSafepointPollCoalescing", mode));
                 OutputAnalyzer out = ProcessTools.executeProcess(
                     ProcessTools.createLimitedTestJavaProcessBuilder(cmd));
                 out.shouldHaveExitValue(0).shouldContain("COMPILED_SEMANTICS_OK");
                 String xml = Files.readString(log);
+                String dumps = out.getStderr();
                 for (String method : List.of("diamonds", "unrolled")) {
                     String suffix = "TestSafepointPollCoalescing_" + method;
                     String before = IRDumpParser.extractNthSection(
-                        out.getOutput(), "Before", "SafepointPollElimination", suffix, 0);
+                        dumps, "Before", "SafepointPollElimination", suffix, 0);
                     String after = IRDumpParser.extractNthSection(
-                        out.getOutput(), "After", "SafepointPollElimination", suffix, 0);
-                    System.out.println("INPUT " + method + "\n" + before);
-                    System.out.println("OUTPUT " + method + "\n" + after);
+                        dumps, "After", "SafepointPollElimination", suffix, 0);
+                    if (profile) {
+                        // Module-scope dumps include the metadata definitions.
+                        int start = before.indexOf("define hotspotcc i32 @\"" + suffix);
+                        String module = before;
+                        before = before.substring(start, before.indexOf("\n}", start));
+                        checkProfile(before, module, mode);
+                        start = after.indexOf("define hotspotcc i32 @\"" + suffix);
+                        after = after.substring(start, after.indexOf("\n}", start));
+                    }
                     Asserts.assertTrue(IRDumpParser.countPolls(before) >= 3,
                         method + ": target did not reach pass with redundant polls");
                     if (branchCuts) {
@@ -127,7 +161,7 @@ public class TestSafepointPollCoalescing {
                             method + ": must retain only the final return cut");
                     } else {
                         Asserts.assertTrue(IRDumpParser.countPolls(after) >= 3,
-                            method + ": branch-local polls must remain by default");
+                            method + ": branch-local polls must remain in " + mode);
                         Asserts.assertTrue(IRDumpParser.countPolls(after) <= IRDumpParser.countPolls(before),
                             method + ": coalescing must not insert polls");
                     }
@@ -135,7 +169,8 @@ public class TestSafepointPollCoalescing {
                         && line.contains("compiler='jeandle'")
                         && line.contains("method='TestSafepointPollCoalescing " + method + " ")
                         && !line.contains("compile_kind='osr'")), method + ": Jeandle nmethod missing");
-                    System.out.println("VERIFIED " + method + " budget=" + budget + " branchCuts=" + branchCuts);
+                    System.out.println("VERIFIED " + method + " budget=" + budget
+                            + " mode=" + mode + " branchCuts=" + branchCuts);
                 }
             }
         }

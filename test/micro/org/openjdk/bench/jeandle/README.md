@@ -52,3 +52,8 @@ ordinary callers in `fork-<pid>.jsonl` under the evidence directory. Use at
 least two warmup iterations. The first lets the generated JMH stub observe
 its loop exit before compilation. The second lets compiled calls resolve
 before measurement starts.
+
+For older VMs whose WhiteBox records omit the compiler name, append
+`-XX:+LogCompilation` to the fork arguments. Use the default log name or a
+distinct `-XX:LogFile=...%p.log` for each fork. The trial verifies the compiler
+against each installed method's compile ID in that process's log at teardown.

@@ -113,28 +113,27 @@ bool JeandleProfile::has_too_many_recompiles(
          compilation->decompile_count() >= method_cutoff;
 }
 
-ProfilePtrKind JeandleProfile::argument_null_kind_at(int bci, int index) const {
-  if (!UseTypeSpeculation || !ProfileTraps || !UseInterpreter || !is_mature()) {
-    return ProfileMaybeNull;
+const ciTypeStackSlotEntries* JeandleProfile::argument_profile_at(int bci) const {
+  if (!UseTypeSpeculation || !ProfileTraps || !UseInterpreter ||
+      !MethodData::profile_arguments() || !is_mature()) {
+    return nullptr;
   }
-  // The call-site argument profile is independent of the callee's entry
-  // parameter profile. A call can also have just a return type entry.
+  // Call-site profiles are independent of callee entry parameter profiles.
+  // Even a typed call record may contain only a return value.
   ciProfileData* data = _mdo->bci_to_data(bci);
-  ciTypeStackSlotEntries* args = nullptr;
   if (data != nullptr && data->is_CallTypeData()) {
     auto* call = static_cast<ciCallTypeData*>(data->as_CallTypeData());
-    if (index < call->number_of_arguments()) {
-      args = call->args();
-    }
-  } else if (data != nullptr && data->is_VirtualCallTypeData()) {
+    return call->has_arguments() ? call->args() : nullptr;
+  }
+  if (data != nullptr && data->is_VirtualCallTypeData()) {
     auto* call = static_cast<ciVirtualCallTypeData*>(data->as_VirtualCallTypeData());
-    if (index < call->number_of_arguments()) {
-      args = call->args();
-    }
+    return call->has_arguments() ? call->args() : nullptr;
   }
-  if (args == nullptr) {
-    return ProfileMaybeNull;
-  }
+  return nullptr;
+}
+
+ProfilePtrKind JeandleProfile::argument_null_kind_at(int bci, const ciTypeStackSlotEntries* args, int index) const {
+  assert(index >= 0 && index < args->number_of_entries(), "invalid argument profile index");
   ProfilePtrKind kind = args->ptr_kind(index);
   // An unexecuted call also has a clear null bit.
   if (kind == ProfileMaybeNull ||

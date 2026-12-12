@@ -34,17 +34,18 @@ public class NMethod extends CodeBlob {
   }
   private NMethod(Object[] obj) {
     super((Object[])obj[0]);
-    assert obj.length == 6;
+    assert obj.length == 5 || obj.length == 6;
     comp_level = (Integer) obj[1];
     insts = (byte[]) obj[2];
     compile_id = (Integer) obj[3];
     entry_point = (Long) obj[4];
-    compiler = (String) obj[5];
+    compiler = obj.length == 5 ? null : (String) obj[5];
   }
   public final byte[] insts;
   public final int comp_level;
   public final int compile_id;
   public final long entry_point;
+  // Older WhiteBox implementations omit the compiler name.
   public final String compiler;
 
   @Override

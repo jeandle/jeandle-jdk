@@ -45,6 +45,7 @@ public class JeandleMidpointChecks {
 
     @Setup
     public void setup() {
+        JeandleBenchmarkSupport.requireJavaBlackhole();
         values = new int[size];
         for (int i = 0; i < size; ++i) values[i] = i * 37 + 11;
         low = size / 3;

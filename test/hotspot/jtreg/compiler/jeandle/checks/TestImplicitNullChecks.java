@@ -106,9 +106,14 @@ public class TestImplicitNullChecks {
             new FileCheck(System.getProperty("user.dir"), target, false)
                     .checkPattern("load ptr addrspace\\(1\\).*?(?=.*!nonnull)(?=.*!noundef)");
         }
+        int nullTraps = wb.getMethodTrapCount(target, "null_check");
         for (int i = 0; i < 100; i++) {
             Asserts.assertEquals(testLength(a), 32);
             Asserts.assertEquals(testLength(null), -1);
+        }
+        if (mode.equals("cold")) {
+            Asserts.assertTrue(wb.getMethodTrapCount(target, "null_check") > nullTraps,
+                    "the compiled cold failure must record a new trap at the target method");
         }
         if (mode.equals("hot")) {
             Asserts.assertTrue(wb.isMethodCompiled(target), "hot null handler remains compiled");

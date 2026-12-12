@@ -21,96 +21,152 @@
 #ifndef SHARE_JEANDLE_JEANDLESTRINGSEARCH_HPP
 #define SHARE_JEANDLE_JEANDLESTRINGSEARCH_HPP
 
-#include "memory/allStatic.hpp"
 #include <stdint.h>
 
-// Constant-space Two-Way search (Crochemore and Perrin). A hashed bad-character
-// table skips absent suffixes without changing the linear worst-case bound.
-// All indices/counts are validated nonnegative Java character indices; the
-// target is nonempty. This kernel neither allocates nor reaches a safepoint.
-class JeandleStringSearch : AllStatic {
+// Constant-space Two-Way search (Crochemore and Perrin). The compiled caller
+// owns this state across polls. Only character indices and counts survive a
+// step, so both arrays may move before the next call.
+class JeandleStringSearch {
+  enum Phase { forward_suffix, reverse_suffix, check_period, right_half, left_half };
+  Phase _phase = forward_suffix;
+  int _pos;
+  int _suffix = -1;
+  int _candidate = 0;
+  int _offset = 1;
+  int _period = 1;
+  int _split = 0;
+  int _forward_period = 0;
+  int _remembered = 0;
+  int _memory = 0;
+
   template <typename T>
-  static int maximal_suffix(const T* target, int count, bool reverse, int& period) {
-    int suffix = -1;
-    int candidate = 0;
-    int offset = 1;
-    period = 1;
-    while (offset < count - candidate) {
-      uint16_t a = target[candidate + offset];
-      uint16_t b = target[suffix + offset];
+  bool maximal_suffix(const T* target, int count, int& budget) {
+    while (_offset < count - _candidate) {
+      if (budget == 0) return false;
+      budget--;
+      uint16_t a = target[_candidate + _offset];
+      uint16_t b = target[_suffix + _offset];
       if (a == b) {
-        if (offset == period) {
-          candidate += period;
-          offset = 1;
+        if (_offset == _period) {
+          _candidate += _period;
+          _offset = 1;
         } else {
-          offset++;
+          _offset++;
         }
-      } else if (reverse ? a > b : a < b) {
-        candidate += offset;
-        offset = 1;
-        period = candidate - suffix;
+      } else if (_phase == reverse_suffix ? a > b : a < b) {
+        _candidate += _offset;
+        _offset = 1;
+        _period = _candidate - _suffix;
       } else {
-        suffix = candidate;
-        candidate++;
-        offset = period = 1;
+        _suffix = _candidate;
+        _candidate++;
+        _offset = _period = 1;
       }
     }
-    return suffix;
+    return true;
+  }
+
+  template <typename T>
+  bool prepare(const T* target, int count, int& budget) {
+    if (_phase == forward_suffix) {
+      if (!maximal_suffix(target, count, budget)) return false;
+      _split = _suffix + 1;
+      _forward_period = _period;
+      _suffix = -1;
+      _candidate = 0;
+      _offset = _period = 1;
+      _phase = reverse_suffix;
+    }
+    if (_phase == reverse_suffix) {
+      if (!maximal_suffix(target, count, budget)) return false;
+      if (_suffix + 1 > _split) {
+        _split = _suffix + 1;
+      } else {
+        _period = _forward_period;
+      }
+      _offset = 0;
+      _phase = check_period;
+    }
+    while (_offset < _split) {
+      if (budget == 0) return false;
+      budget--;
+      if (uint16_t(target[_offset]) != uint16_t(target[_offset + _period])) break;
+      _offset++;
+    }
+    if (_offset == _split) {
+      _remembered = count - _period;
+    } else {
+      int right = count - _split;
+      _period = (_split - 1 > right ? _split - 1 : right) + 1;
+    }
+    _offset = _split;
+    _phase = right_half;
+    return true;
   }
 
  public:
+  // Distinct from all valid indices and Java's -1 for a completed miss.
+  static constexpr int more = -2;
+
+  explicit JeandleStringSearch(int from) : _pos(from) {}
+
+  // All counts and the starting index are validated nonnegative Java
+  // character indices. The target is nonempty and the budget is positive.
   template <typename S, typename T>
-  static int index_of(const S* source, int source_count,
-                      const T* target, int target_count, int from) {
+  int advance(const S* source, int source_count, const T* target, int target_count, int budget) {
     int limit = source_count - target_count;
-    if (from > limit) return -1;
+    if (_pos > limit) return -1;
+    if (_phase <= check_period && !prepare(target, target_count, budget)) return more;
 
-    int period;
-    int suffix = maximal_suffix(target, target_count, false, period);
-    int reverse_period;
-    int reverse_suffix = maximal_suffix(target, target_count, true, reverse_period);
-    if (reverse_suffix > suffix) {
-      suffix = reverse_suffix;
-      period = reverse_period;
-    }
-    int split = suffix + 1;
-    int prefix = 0;
-    while (prefix < split && uint16_t(target[prefix]) == uint16_t(target[prefix + period])) prefix++;
-    int remembered = 0;
-    if (prefix == split) {
-      remembered = target_count - period;
-    } else {
-      int right = target_count - split;
-      period = (suffix > right ? suffix : right) + 1;
-    }
-
-    // Collisions retain the rightmost occurrence of the low byte. They can
-    // only shorten a safe shift, including when source characters exceed 255.
+    // Keep the optional bad-character table local to this leaf. Rebuilding
+    // it costs at most a quarter of a batch, preserving the linear bound.
     int shifts[256];
-    for (int i = 0; i < 256; i++) shifts[i] = target_count;
-    for (int i = 0; i < target_count; i++) shifts[uint16_t(target[i]) & 255] = target_count - 1 - i;
+    bool use_shifts = target_count <= budget / 4;
+    if (use_shifts) {
+      budget -= target_count;
+      for (int i = 0; i < 256; i++) shifts[i] = target_count;
+      for (int i = 0; i < target_count; i++) shifts[uint16_t(target[i]) & 255] = target_count - 1 - i;
+    }
 
-    int memory = 0;
-    int pos = from;
-    while (pos <= limit) {
-      int skip = shifts[uint16_t(source[pos + target_count - 1]) & 255];
-      if (skip != 0) {
-        pos += skip > memory ? skip : memory;
-        memory = 0;
-        continue;
+    while (_pos <= limit) {
+      if (_phase == right_half) {
+        if (use_shifts && _offset == _split) {
+          if (budget == 0) return more;
+          budget--;
+          int skip = shifts[uint16_t(source[_pos + target_count - 1]) & 255];
+          if (skip != 0) {
+            _pos += skip > _memory ? skip : _memory;
+            _memory = 0;
+            continue;
+          }
+        }
+        if (_offset < _memory) _offset = _memory;
+        while (_offset < target_count) {
+          if (budget == 0) return more;
+          budget--;
+          if (uint16_t(target[_offset]) != uint16_t(source[_pos + _offset])) break;
+          _offset++;
+        }
+        if (_offset < target_count) {
+          _pos += _offset - _split + 1;
+          _offset = _split;
+          _memory = 0;
+          continue;
+        }
+        _offset = _split;
+        _phase = left_half;
       }
-      int i = split > memory ? split : memory;
-      while (i < target_count && uint16_t(target[i]) == uint16_t(source[pos + i])) i++;
-      if (i < target_count) {
-        pos += i - suffix;
-        memory = 0;
-        continue;
+      while (_offset > _memory) {
+        if (budget == 0) return more;
+        budget--;
+        if (uint16_t(target[_offset - 1]) != uint16_t(source[_pos + _offset - 1])) break;
+        _offset--;
       }
-      i = split;
-      while (i > memory && uint16_t(target[i - 1]) == uint16_t(source[pos + i - 1])) i--;
-      if (i <= memory) return pos;
-      pos += period;
-      memory = remembered;
+      if (_offset <= _memory) return _pos;
+      _pos += _period;
+      _memory = _remembered;
+      _offset = _split;
+      _phase = right_half;
     }
     return -1;
   }

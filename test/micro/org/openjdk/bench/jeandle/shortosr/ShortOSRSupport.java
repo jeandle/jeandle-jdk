@@ -277,15 +277,53 @@ public final class ShortOSRSupport {
         }
     }
 
+    // Five-field WhiteBox records lack the compiler name. Match the installed
+    // code to this fork's compilation log before accepting a legacy trial.
+    private final Map<Integer, Method> legacyMethods = new HashMap<>();
+
+    private String compilerName(Object[] nm, Method target) {
+        if (nm.length == 6) return (String) nm[5];
+        require(nm.length == 5 && Boolean.TRUE.equals(WB.getBooleanVMFlag("LogCompilation")),
+                "Compiler unverified. Legacy WhiteBox requires -XX:+LogCompilation");
+        legacyMethods.put((Integer) nm[3], target);
+        return null;
+    }
+
+    private void verifyLegacyCompilers() throws Exception {
+        if (legacyMethods.isEmpty()) return;
+        String name = WB.getStringVMFlag("LogFile");
+        Path path = Path.of((name == null ? "hotspot_%p.log" : name).replace("%p", "pid" + pid));
+        try (var lines = Files.lines(path)) {
+            var records = lines.iterator();
+            boolean ownLog = false;
+            while (records.hasNext() && !legacyMethods.isEmpty()) {
+                String line = records.next();
+                if (line.startsWith("<hotspot_log ")) ownLog = line.contains(" process='" + pid + "'");
+                if (!ownLog || !line.startsWith("<nmethod ")) continue;
+                legacyMethods.entrySet().removeIf(entry -> {
+                    Method target = entry.getValue();
+                    return line.contains(" compile_id='" + entry.getKey() + "'")
+                            && line.contains(" compiler='" + compiler + "'")
+                            && line.contains(" compile_kind='osr'") == target.equals(method)
+                            && line.contains(" method='" + target.getDeclaringClass().getName()
+                                    + " " + target.getName() + " ");
+                });
+            }
+        }
+        require(legacyMethods.isEmpty(), "Compiler unverified for " + legacyMethods + " in " + path);
+        write(event("legacy-compilers-verified"));
+    }
+
     private Map<String,Object> callers(boolean required) throws Exception {
         Map<String,Object> result=new TreeMap<>();
         for (Method caller:List.of(benchmarkMethod,harnessMethod)) {
             Object[] nm=WB.getNMethod(caller,false);
             if (nm==null) { require(!required,"ordinary caller installed before measurement"); result.put(caller.getName(),null); continue; }
-            require(!required || ((Integer)nm[1]==4 && compiler.equals(nm[5]) && WB.isMethodCompiled(caller)
+            String actual = compilerName(nm, caller);
+            require(!required || ((Integer)nm[1]==4 && (nm.length == 5 || compiler.equals(actual)) && WB.isMethodCompiled(caller)
                     && !WB.isMethodCompiled(caller,true) && !WB.isMethodQueuedForCompilation(caller)),
                     "quiet ordinary " + compiler + " caller " + caller.getName());
-            result.put(caller.getName(),map("id",nm[3],"level",nm[1],"compiler",nm[5],
+            result.put(caller.getName(),map("id",nm[3],"level",nm[1],"compiler",actual,
                     "traps",WB.getMethodTrapCount(caller),"class",caller.getDeclaringClass().getName(),
                     "method",caller.getName(),"code_sha256",hex(MessageDigest.getInstance("SHA-256").digest((byte[])nm[2]))));
         }
@@ -372,14 +410,17 @@ public final class ShortOSRSupport {
 
     private Map<String,Object> identity() throws Exception {
         Object[] nm=WB.getNMethod(method,true);
-        require(nm!=null && WB.isMethodCompiled(method,true) && (Integer)nm[1]==4 && compiler.equals(nm[5])
+        require(nm != null, "missing OSR entry");
+        String actual = compilerName(nm, method);
+        require(WB.isMethodCompiled(method,true) && (Integer)nm[1]==4 && (nm.length == 5 || compiler.equals(actual))
                 && WB.getMethodEntryBci(method)==ENTRY[k] && !WB.isMethodCompiled(method)
                 && !WB.isMethodQueuedForCompilation(method),compiler + " OSR identity without ordinary contamination");
-        return map("id",nm[3],"level",nm[1],"compiler",nm[5],"bci",ENTRY[k],"entry",nm[4],
+        return map("id",nm[3],"level",nm[1],"compiler",actual,"bci",ENTRY[k],"entry",nm[4],
                 "code_sha256",hex(MessageDigest.getInstance("SHA-256").digest((byte[])nm[2])));
     }
 
     public void finish() throws Exception {
+        verifyLegacyCompilers();
         Map<String,Object> end=artifacts();
         Map<String,Object> event=event("trial-end"); event.put("artifacts",end); write(event);
         require(initialArtifacts.equals(end) && installed.equals(identity()) && WB.getMethodTrapCount(method)==traps,

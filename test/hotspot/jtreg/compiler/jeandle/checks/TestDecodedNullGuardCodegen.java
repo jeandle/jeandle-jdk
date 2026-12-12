@@ -111,13 +111,10 @@ public class TestDecodedNullGuardCodegen {
         for (Method method : new Method[] {
                 chain, fields, lengthAndField, TestDecodedNullGuardCodegen.class.getDeclaredMethod("walk")}) {
             Asserts.assertTrue(wb.enqueueMethodForCompilation(method, 4), method.toString());
-            long until = System.currentTimeMillis() + 30_000;
-            while (!wb.isMethodCompiled(method) && System.currentTimeMillis() < until) {
-                Asserts.assertEquals(chain(holder), 7);
-                Asserts.assertEquals(walk(), 7);
-            }
             Asserts.assertTrue(wb.isMethodCompiled(method), method.toString());
         }
+        Asserts.assertEquals(chain(holder), 7);
+        Asserts.assertEquals(walk(), 7);
         Asserts.assertEquals(fields(holder, holder.first), 7);
         Asserts.assertEquals(lengthAndField(new int[5], holder.first), 12);
         try {

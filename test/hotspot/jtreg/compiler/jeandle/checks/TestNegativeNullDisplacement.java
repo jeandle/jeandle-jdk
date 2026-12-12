@@ -37,6 +37,7 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import jdk.internal.misc.Unsafe;
@@ -65,7 +66,10 @@ public class TestNegativeNullDisplacement {
                                "compiled null check must have a fault-map entry");
         }
         JMXExecutor commands = new JMXExecutor();
-        commands.execute("VM.events log=exc");
+        Object[] nm = wb.getNMethod(target, false);
+        long start = (long) nm[4];
+        long end = start + ((byte[]) nm[2]).length;
+        String before = commands.execute("VM.events log=exc").getOutput();
         // The sole invocation must throw at getClass. The Java program never
         // executes an Unsafe read outside an object.
         try {
@@ -74,6 +78,13 @@ public class TestNegativeNullDisplacement {
         } catch (NullPointerException expected) {
             Asserts.assertEquals(expected.getStackTrace()[0].getMethodName(), "checkedRead");
         }
-        commands.execute("VM.events log=exc").shouldContain("Implicit null exception at");
+        String after = commands.execute("VM.events log=exc").getOutput();
+        Pattern fault = Pattern.compile("Implicit null exception at 0x([0-9a-fA-F]+)");
+        Asserts.assertTrue(after.lines().filter(line -> !before.contains(line)).anyMatch(line -> {
+            var match = fault.matcher(line);
+            if (!match.find()) return false;
+            long pc = Long.parseUnsignedLong(match.group(1), 16);
+            return pc >= start && pc < end;
+        }), "missing new implicit null exception in checkedRead nmethod " + nm[3]);
     }
 }

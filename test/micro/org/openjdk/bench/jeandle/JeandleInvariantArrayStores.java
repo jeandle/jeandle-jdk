@@ -42,11 +42,10 @@ public class JeandleInvariantArrayStores {
 
         Object[] array;
         Object value;
-        Object[] incompatible;
-        Object rejectedValue;
 
         @Setup(Level.Trial)
         public void setup() {
+            JeandleBenchmarkSupport.requireJavaBlackhole();
             Value base = new Value();
             Value sub = new SubValue();
             Object[][] arrays = {new Object[4096], new Value[4096],
@@ -67,8 +66,23 @@ public class JeandleInvariantArrayStores {
             };
             array = arrays[index];
             value = index == 3 ? "measure" : sub;
-            incompatible = new String[4096];
-            rejectedValue = base;
+        }
+    }
+
+    @State(Scope.Thread)
+    public static class RejectedInput {
+        final Object[] array = new String[1];
+        final Object value = new Value();
+        int sequence;
+
+        @Setup(Level.Trial)
+        public void setup() {
+            JeandleBenchmarkSupport.requireJavaBlackhole();
+            for (int i = 0; i < 20_000; i++) {
+                int count = i & 1;
+                JeandleBenchmarkSupport.check(rejectedKernel(array, value, count) == (count != 0),
+                        "incompatible store");
+            }
         }
     }
 
@@ -94,8 +108,7 @@ public class JeandleInvariantArrayStores {
     }
 
     @Benchmark
-    public boolean rejected(Input input) {
-        // The same compiled method receives both zero-trip and failing uses.
-        return rejectedKernel(input.incompatible, input.rejectedValue, input.count);
+    public boolean rejected(RejectedInput input) {
+        return rejectedKernel(input.array, input.value, input.sequence++ & 1);
     }
 }

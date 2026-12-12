@@ -27,7 +27,7 @@ import org.openjdk.jmh.annotations.*;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @Warmup(iterations = 5, time = 1)
 @Measurement(iterations = 5, time = 1)
-@Fork(3)
+@Fork(value = 3, jvmArgsPrepend = "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED")
 public class JeandleCheckCoverage {
     private static final Unsafe UNSAFE = Unsafe.getUnsafe();
     private static volatile Object escaped;

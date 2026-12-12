@@ -106,8 +106,28 @@ public class TestCheckState {
         Asserts.assertTrue(WB.isMethodCompiled(gc));
         CheckLoopShape.assertVersioned(gc);
         CheckLoopShape.assertVersioned(state);
+        Method inline = TestCheckState.class.getDeclaredMethod("inlineSum",
+                int[].class, int.class, Box.class, int[].class);
+        Object[] nm = WB.getNMethod(state, false);
+        Asserts.assertEquals(nm[5], "jeandle", "ordinary entry compiler");
+        boolean pea = WB.getBooleanVMFlag("JeandleDoPEA");
+        if (pea) {
+            // At inlineSum's iaload (BCI 34), the deopt pool contains a Box and
+            // an int[] with references to both virtual objects in the inline scope.
+            String check = CheckLoopShape.ordinaryRoot(state).lines()
+                    .filter(line -> line.contains("@__llvm_deoptimize") && line.contains("i32 34, i32 34,"))
+                    .findFirst().orElseThrow();
+            Asserts.assertTrue(check.contains("i64 262156,") && check.contains("i64 4295229453,")
+                    && check.contains("i64 524300, i32 0") && check.contains("i64 4295491596, i32 1"),
+                    "virtual state at inline range check");
+        }
+        int traps = WB.getMethodTrapCount(inline, "range_check");
         int before = finalizations;
         Asserts.assertEquals(testState(a, 12), 12049, "virtual fields and array contents after deopt");
+        if (pea) {
+            Asserts.assertTrue(WB.getMethodTrapCount(inline, "range_check") > traps, "inlined range trap");
+            Asserts.assertEquals(WB.getNMethod(state, false)[3], nm[3], "same ordinary entry");
+        }
         Asserts.assertEquals(finalizations, before + 1);
         Thread probe = new Thread(() -> { synchronized (LOCK) { finalizations++; } });
         probe.start();

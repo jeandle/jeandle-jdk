@@ -182,6 +182,16 @@ public class TestSafepointBudgetLoops {
                     String early = IRDumpParser.extractNthSection(
                         out.getOutput(), "After", "SafepointPollElimination", suffix, 0);
                     Asserts.assertFalse(early.isEmpty(), method + ": target not compiled");
+                    List<String> batches = IRDumpParser.extractSections(
+                            out.getOutput(), "After", "SafepointBudgetStripMining", suffix);
+                    Asserts.assertEquals(batches.size(), budget == 0 ? 0 : 1, method + ": budget pass count");
+                    String batch = budget == 0 ? early : batches.getFirst();
+                    boolean stripMined = batch.contains(".batch.poll") || batch.contains(".outer.latch");
+                    boolean cloned = batch.contains("batch.outer:") && batch.contains(".fast:");
+                    if (budget <= 1) {
+                        Asserts.assertFalse(stripMined || cloned || batch.contains("batch.tick.next"),
+                                method + ": unexpected batching at budget " + budget);
+                    }
                     if (method.equals("covered")) {
                         Asserts.assertEquals(IRDumpParser.countPolls(IRDumpParser.extractNthSection(
                             out.getOutput(), "After", "SafepointPollElimination",
@@ -190,19 +200,15 @@ public class TestSafepointBudgetLoops {
                         continue;
                     }
                     if (budget > 1) {
-                        String batch = IRDumpParser.extractNthSection(
-                            out.getOutput(), "After", "SafepointBudgetStripMining", suffix, 0);
-                        Asserts.assertFalse(batch.isEmpty(), method + ": missing fallback pass");
-                        Asserts.assertTrue(batch.contains(".batch.poll") || batch.contains(".outer.latch")
-                            || (batch.contains("batch.outer:") && batch.contains(".fast:")),
-                                           method + ": expected a bounded batch, PEA=" + pea);
+                        Asserts.assertTrue(stripMined || cloned, method + ": expected a bounded batch, PEA=" + pea);
                         if (method.equals("split")) {
-                            Asserts.assertTrue(batch.contains("batch.outer:")
-                                    && batch.contains(".fast:"),
-                                    "split backedges must reach clone fallback, PEA=" + pea);
+                            Asserts.assertTrue(cloned, "split backedges must reach clone fallback, PEA=" + pea);
                         }
-                    } else {
-                        Asserts.assertFalse(early.contains(".batch.poll"), "disabled fallback");
+                    } else if (budget != 0 || !method.equals("current")) {
+                        // Budget zero can exempt a proven finite counted loop.
+                        int polls = method.equals("split") ? 3 : 2;
+                        Asserts.assertEquals(IRDumpParser.countPolls(batch), polls,
+                                method + ": retain the return poll and each backedge poll");
                     }
                 }
                 System.out.println("VERIFIED PEA=" + pea + " budget=" + budget);

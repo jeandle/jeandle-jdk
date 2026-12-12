@@ -7176,18 +7176,21 @@ bool JeandleIntrinsicLowering::lower_arrays_copy_of(bool is_copy_of_range) {
   llvm::Value* end = _interp->_jvm->raw_peek(1).value();
   llvm::Value* array_type_mirror = _interp->_jvm->raw_peek(0).value();
 
-  // Keep the original arguments on the JVM stack until allocation and the
-  // copy pseudo call have captured the reexecute state.
-  _interp->null_check(array_type_mirror);
-  _interp->null_check(original);
-
-  llvm::Value* orig_length = _interp->emit_array_length(original);
-  llvm::Value* klass_node = _interp->call_java_op(
-      "jeandle.load_mirror_klass", {array_type_mirror});
-  _interp->null_check(klass_node);
-
   llvm::BasicBlock* bailout =
       llvm::BasicBlock::Create(ctx, "copyof_bailout", f);
+
+  // copyOfRange checks the wrapping Java int difference before accessing
+  // either reference. Even a hot null check may throw directly.
+  llvm::Value* length = is_copy_of_range ? b.CreateSub(end, start, "copyof.length") : end;
+  generate_negative_guard(length, bailout);
+
+  // Keep the arguments on the JVM stack until the copy captures its state.
+  _interp->null_check(array_type_mirror);
+  llvm::Value* klass_node = _interp->call_java_op(
+      "jeandle.load_mirror_klass", {array_type_mirror});
+  // A primitive mirror has no Klass*. Reexecute the Java operation instead
+  // of granting a metadata pointer Java null-check permissions.
+  generate_slow_guard(b.CreateIsNull(klass_node), bailout);
 
   // Despite the generic Java signature, newType can be a primitive class or
   // a primitive-array class. Only reference-array destinations are handled by
@@ -7198,18 +7201,14 @@ bool JeandleIntrinsicLowering::lower_arrays_copy_of(bool is_copy_of_range) {
     return true;
   }
 
-  // Bail out if either start or end is negative.
-  generate_negative_guard(start, bailout);
-  generate_negative_guard(end, bailout);
-
-  llvm::Value* length = end;
+  // Java allocates the result before dereferencing the source. Reexecute
+  // on null so a failed allocation still takes precedence over an NPE.
+  generate_slow_guard(b.CreateIsNull(original), bailout);
+  llvm::Value* orig_length = _interp->emit_array_length(original);
   if (is_copy_of_range) {
-    length = b.CreateSub(end, start, "copyof.length");
+    generate_negative_guard(start, bailout);
+    generate_negative_guard(end, bailout);
   }
-
-  // If start > end, Java must throw IllegalArgumentException. Reexecute the
-  // Java method instead of allowing new_array to throw NegativeArraySizeException.
-  generate_negative_guard(length, bailout);
 
   // start > original.length is an ArrayIndexOutOfBoundsException in the Java
   // implementation and must also be handled by reexecution.

@@ -2206,18 +2206,25 @@ void JeandleAbstractInterpreter::invoke() {
   // Keep the full invocation stack until all speculative argument guards have
   // their pre-call state. Reexecution resumes here without replaying effects
   // that preceded this invocation, including argument evaluation.
-  if (JeandleSpeculativeNullChecks && !Bytecodes::has_optional_appendix(bc)) {
+  const int bci = _bytecodes.cur_bci();
+  const ciTypeStackSlotEntries* profile = JeandleSpeculativeNullChecks && !Bytecodes::has_optional_appendix(bc)
+      ? _profile.argument_profile_at(bci) : nullptr;
+  if (profile != nullptr) {
     int depth = method_signature->size();
     int profile_index = 0;
-    for (int i = 0; i < method_signature->count(); i++) {
+    for (int i = 0; i < method_signature->count() && profile_index < profile->number_of_entries(); i++) {
       ciType* type = method_signature->type_at(i);
       depth -= type->size();
-      if (!is_reference_type(type->basic_type()) || profile_index >= TypeProfileArgsLimit) {
+      if (!is_reference_type(type->basic_type())) {
         continue;
       }
-      ProfilePtrKind kind = _profile.argument_null_kind_at(_bytecodes.cur_bci(), profile_index++);
+      int index = profile_index++;
       llvm::Value* value = _jvm->raw_peek(depth).value();
-      if (kind == ProfileMaybeNull || llvm::isa<llvm::Constant>(value)) {
+      if (llvm::isa<llvm::Constant>(value)) {
+        continue;
+      }
+      ProfilePtrKind kind = _profile.argument_null_kind_at(bci, profile, index);
+      if (kind == ProfileMaybeNull) {
         continue;
       }
       auto* pass = llvm::BasicBlock::Create(*_context, "argument_null_profile_pass", _llvm_func);
@@ -3632,9 +3639,8 @@ llvm::Value* JeandleAbstractInterpreter::create_check_branch(
     Deoptimization::DeoptReason reason) {
   assert(reason == Deoptimization::Reason_null_check || reason == Deoptimization::Reason_range_check,
          "only null and bounds checks can be widened");
-  // Predicate traps are recorded per method (including the inlinee scope).
-  // One failure disables further widening for that method. Without feedback
-  // or an interpreter to resume, retain the ordinary throwing check.
+  // After a predicate trap in the compilation or the current method,
+  // widening requires explicit permission at a recoverable loop entry.
   bool hot = builtin_throw_is_hot(reason);
   Bytecodes::Code code = _bytecodes.cur_bc();
   bool array_access = (code >= Bytecodes::_iaload && code <= Bytecodes::_saload) ||
@@ -4191,10 +4197,9 @@ void JeandleAbstractInterpreter::monitorexit() {
 }
 
 void JeandleAbstractInterpreter::null_check(llvm::Value* obj) {
-  // Match C2 GraphKit::null_check(): both Java oops and metadata pointers can
-  // be null-checked. LibraryCallKit::inline_array_copyOf(), for example,
-  // checks the Klass* loaded from a Class mirror.
-  assert(obj->getType()->isPointerTy(), "must be a pointer");
+  assert(obj->getType()->isPointerTy() &&
+         obj->getType()->getPointerAddressSpace() == llvm::jeandle::AddrSpace::JavaHeapAddrSpace,
+         "only Java objects may receive implicit null check permission");
 
   int cur_bci = _bytecodes.cur_bci();
   llvm::BasicBlock* null_check_pass = llvm::BasicBlock::Create(*_context,

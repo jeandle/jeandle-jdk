@@ -596,6 +596,12 @@ define SetupRunMicroTestBody
     ifeq ($$(filter -Djmh.blackhole.mode=%, $$($1_MICRO_JAVA_OPTIONS)), )
       $1_MICRO_JAVA_OPTIONS += -Djmh.blackhole.mode=FULL_DONTINLINE
     endif
+    # Only Short OSR requests -Xbootclasspath/a:whitebox.jar in @Fork.
+    # Stage the jar for mixed selections without changing other forks' CDS.
+    $1_MICRO_WHITEBOX := $$(wildcard $$(dir $$($1_MICRO_BENCHMARKS_JAR))whitebox.jar)
+    ifneq ($$($1_MICRO_WHITEBOX), )
+      $1_MICRO_SETUP := $$(CP) $$($1_MICRO_WHITEBOX) $$($1_TEST_SUPPORT_DIR)/ && cd $$($1_TEST_SUPPORT_DIR) &&
+    endif
     # Propagate setup and measurement failures to the test result.
     ifeq ($$(filter -foe, $$(MICRO_OPTIONS)), )
       $1_MICRO_BASIC_OPTIONS += -foe true
@@ -610,12 +616,6 @@ define SetupRunMicroTestBody
 
   # Set library path for native dependencies
   $1_JMH_JVM_ARGS := -Djava.library.path=$$(TEST_IMAGE_DIR)/micro/native
-
-  # WhiteBox must be loaded by the bootstrap loader in forks that enable it.
-  $1_MICRO_WHITEBOX := $$(wildcard $$(dir $$($1_MICRO_BENCHMARKS_JAR))whitebox.jar)
-  ifneq ($$($1_MICRO_WHITEBOX), )
-    $1_JMH_JVM_ARGS += -Xbootclasspath/a:$$(abspath $$($1_MICRO_WHITEBOX))
-  endif
 
   ifneq ($$(MICRO_VM_OPTIONS)$$(MICRO_JAVA_OPTIONS), )
     $1_JMH_JVM_ARGS += $$(MICRO_VM_OPTIONS) $$(MICRO_JAVA_OPTIONS)
@@ -644,7 +644,7 @@ define SetupRunMicroTestBody
 	$$(call LogWarn, Running test '$$($1_TEST)')
 	$$(call MakeDir, $$($1_TEST_RESULTS_DIR) $$($1_TEST_SUPPORT_DIR))
 	$$(call ExecuteWithLog, $$($1_TEST_SUPPORT_DIR)/micro, ( \
-	    $$(FIXPATH) $$($1_MICRO_TEST_JDK)/bin/java $$($1_MICRO_JAVA_OPTIONS) \
+	    $$($1_MICRO_SETUP) $$(FIXPATH) $$($1_MICRO_TEST_JDK)/bin/java $$($1_MICRO_JAVA_OPTIONS) \
 	        -jar $$($1_MICRO_BENCHMARKS_JAR) \
 	        $$($1_MICRO_ITER) $$($1_MICRO_FORK) $$($1_MICRO_TIME) \
 	        $$($1_MICRO_WARMUP_ITER) $$($1_MICRO_WARMUP_TIME) \

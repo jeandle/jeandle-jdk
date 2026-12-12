@@ -110,9 +110,8 @@ public class TestStringSearchRefinement {
         // refinement patterns below tie the call to the fallback path.
         return Pattern.compile("(?m)^\\s+%[\\w.]+ = (?:tail )?call i32 "
                 + "inttoptr \\(i64 \\d+ to ptr\\)\\(").matcher(body).find()
-                && body.contains("%linear.window")
-                && Pattern.compile("icmp eq i32 %failures\\.next[\\w.]*, 64")
-                        .matcher(body).find()
+                && Pattern.compile("icmp eq i32 %linear\\.result[\\w.]*, -2").matcher(body).find()
+                && body.contains("%linear.state")
                 && Pattern.compile("%refinement\\.initial[^=\\n]* = phi i32 [^\\n]*\\[ -4, ")
                         .matcher(body).find();
     }
@@ -165,6 +164,20 @@ public class TestStringSearchRefinement {
                     System.arraycopy(reverseNeedle, 0, reverseSource, 1024, size);
                     check(method, reverseSource, reverseNeedle, 1, sourceWide, targetWide);
                 }
+            }
+            // Few candidate starts can still require a long preprocessing
+            // pass. Cover both an early mismatch and a late first match.
+            for (int size : new int[] {1023, 1024, 1025, 32768}) {
+                char[] text = new char[size + 512];
+                char[] pattern = new char[size];
+                Arrays.fill(text, base);
+                Arrays.fill(pattern, base);
+                for (int i = 255; i < text.length; i += 256) {
+                    text[i] = (char) (base + 1);
+                }
+                check(method, text, pattern, 3, sourceWide, targetWide);
+                System.arraycopy(pattern, 0, text, 512, size);
+                check(method, text, pattern, 3, sourceWide, targetWide);
             }
             // Learning a late internal position must not extend a partial
             // final vector window past the validated source payload.

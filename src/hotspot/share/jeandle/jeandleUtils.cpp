@@ -140,7 +140,9 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
   if (existing != nullptr) {
     assert(existing->getFnAttribute(llvm::jeandle::Attribute::JavaMethod).isStringAttribute(),
            "existing Java method function must carry a ciMethod pointer");
-    return existing;
+    if (!existing->isDeclaration()) {
+      return existing;
+    }
   }
 
   llvm::SmallVector<llvm::Type*> args;
@@ -165,10 +167,13 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
       llvm::FunctionType::get(JeandleType::java2llvm(sig->return_type()->basic_type(), context),
                               args,
                               false);
-  llvm::Function* func = llvm::Function::Create(func_type,
-                                                llvm::Function::ExternalLinkage,
-                                                func_name,
-                                                target_module);
+  // A direct call can declare its inlinee before the VM parses the body.
+  // Install the same signature facts when completing such a declaration.
+  llvm::Function* func = existing;
+  if (func == nullptr) {
+    func = llvm::Function::Create(func_type, llvm::Function::ExternalLinkage, func_name, target_module);
+  }
+  assert(func->getFunctionType() == func_type, "inconsistent Java method declaration");
   if (PreserveFramePointer) {
     func->addFnAttr("frame-pointer", "all");
   }

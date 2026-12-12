@@ -92,10 +92,9 @@
  */
 package compiler.jeandle.checks;
 
-import java.lang.management.ManagementFactory;
-import java.lang.management.ThreadMXBean;
 import java.lang.reflect.Method;
-import java.util.Random;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
 import jdk.test.whitebox.WhiteBox;
@@ -113,6 +112,7 @@ public class TestOopRepresentations {
     static class Box {
         Box first;
         Box second;
+        volatile Box next;
         int value;
     }
 
@@ -257,134 +257,71 @@ public class TestOopRepresentations {
     // poll as a narrow root and frame-state slot.
     static int testWalkPolled() {
         int sum = 0;
-        for (Box node = entry[0]; node != null; node = node.first) {
+        for (Box node = entry[0]; node != null; node = node.next) {
             sum += node.value;
         }
         return sum;
     }
 
-    static volatile boolean walkGo, walkStop, walkDone;
-    static volatile long walkStart, walkEnd, walkCpu;
-    static volatile int walkResult;
-
-    // Runs one compiled walk per request and reports how long it ran.
-    static Thread polledWalker() {
-        return new Thread(() -> {
-            ThreadMXBean bean = ManagementFactory.getThreadMXBean();
-            while (!walkStop) {
-                while (!walkGo && !walkStop) {
-                }
-                if (walkStop) {
-                    break;
-                }
-                walkGo = false;
-                long cpu = bean.getThreadCpuTime(Thread.currentThread().getId());
-                walkStart = System.nanoTime();
-                walkResult = testWalkPolled();
-                walkEnd = System.nanoTime();
-                walkCpu = bean.getThreadCpuTime(Thread.currentThread().getId()) - cpu;
-                walkDone = true;
+    // A zero-valued node points to itself until the controller publishes the
+    // tail. Once sampled, the same activation must span the entire operation.
+    static void awaitWalk(Thread walker, FutureTask<Integer> result) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (System.nanoTime() < deadline) {
+            if (result.isDone()) {
+                throw new AssertionError("walk exited before release: " + result.get());
             }
-        });
+            for (StackTraceElement frame : walker.getStackTrace()) {
+                if (frame.getClassName().equals(TestOopRepresentations.class.getName())
+                        && frame.getMethodName().equals("testWalkPolled")) {
+                    return;
+                }
+            }
+            Thread.sleep(1);
+        }
+        throw new AssertionError("compiled walk did not start");
     }
 
-    interface Interrupter {
-        void run();
-    }
-
-    // Requests an operation from this thread as soon as the walk starts in
-    // the other one. The walk stops for the operation at its poll, so it
-    // loses more time than the operation took; one that starts after the
-    // operation loses none. Whether that happened decides if the walk was
-    // interrupted.
-    static boolean interruptWalk(Interrupter interrupter) {
-        walkDone = false;
-        long start = walkStart;
-        walkGo = true;
-        while (walkStart == start) {
-        }
-        long request = System.nanoTime();
-        interrupter.run();
-        long served = System.nanoTime();
-        while (!walkDone) {
-        }
-        long lost = (walkEnd - walkStart) - walkCpu;
-        return walkStart < request && served < walkEnd && lost > (served - request) / 2;
-    }
-
-    // The nodes are scattered: every step of the walk is a cache miss, which
-    // makes the walk last long enough to be interrupted.
-    static Box scatteredList(int length) {
-        Box[] nodes = new Box[length];
-        for (int i = 0; i < length; i++) {
-            nodes[i] = new Box();
-            nodes[i].value = i;
-        }
-        Random random = new Random(length);
-        for (int i = length - 1; i > 0; i--) {
-            int j = random.nextInt(i + 1);
-            Box node = nodes[i];
-            nodes[i] = nodes[j];
-            nodes[j] = node;
-        }
-        for (int i = 1; i < length; i++) {
-            nodes[i - 1].first = nodes[i];
-        }
-        return nodes[0];
-    }
-
-    // Collections and a deoptimization reach the walk while it runs compiled.
-    // The reference in its loop variable is updated by the former and
-    // restored from the latter. A debug build zaps the freed young space
-    // during the collection, so a reference that was left behind reads the
-    // zapped pattern and not the intact old copy of the list.
     static void checkPolledWalk(Method method) throws Exception {
-        int length = Runtime.getRuntime().maxMemory() > 200L << 20 ? 400_000 : 80_000;
-        Thread walker = polledWalker();
-        walker.setDaemon(true);
-        walker.start();
-        int collected = 0, deoptimized = 0;
-        for (int attempt = 0; attempt < 16 && (collected < 3 || deoptimized < 2); attempt++) {
-            boolean deopt = collected >= 3;
+        for (int round = 0; round < 5; round++) {
+            boolean deopt = round >= 3;
             WB.enqueueMethodForCompilation(method, 4);
             Asserts.assertTrue(WB.isMethodCompiled(method), method.toString());
-            // The new list starts at the beginning of the young generation.
+            int id = (int) WB.getNMethod(method, false)[3];
+            FutureTask<Integer> result = new FutureTask<>(TestOopRepresentations::testWalkPolled);
+            Thread walker = new Thread(result);
+            walker.setDaemon(true);
+
             WB.youngGC();
-            Box head = scatteredList(length);
+            Box active = new Box();
+            active.next = active;
+            Box head = new Box();
+            head.value = 41;
+            head.next = active;
             entry[0] = head;
-            // The node values are 0..length - 1.
-            int expected = (int) ((long) length * (length - 1) / 2);
-            long address = WB.getObjectAddress(head);
-            boolean inside;
-            if (!deopt) {
-                inside = interruptWalk(() -> WB.youngGC());
-                Asserts.assertTrue(WB.isMethodCompiled(method), "no deoptimization expected");
-                Asserts.assertTrue(WB.getObjectAddress(head) != address, "walked list moved");
-            } else {
-                // The deoptimization of a running activation is carried out
-                // at the next safepoint.
-                inside = interruptWalk(() -> {
-                    WB.youngGC();
-                    WB.deoptimizeMethod(method);
-                    WB.youngGC();
-                });
-                Asserts.assertFalse(WB.isMethodCompiled(method), "deoptimized in the walk");
-            }
-            Asserts.assertEquals(walkResult, expected, "walked list after the interruption");
-            if (inside) {
+            long address = WB.getObjectAddress(active);
+            walker.start();
+            try {
+                awaitWalk(walker, result);
+                WB.youngGC();
+                Asserts.assertTrue(WB.getObjectAddress(active) != address, "active walk node moved");
+                Asserts.assertEquals((int) WB.getNMethod(method, false)[3], id, "walk nmethod changed");
                 if (deopt) {
-                    deoptimized++;
-                } else {
-                    collected++;
+                    // Only test* methods compile and the walker is the only
+                    // thread executing one. Count actual deoptimized frames.
+                    Asserts.assertEquals(WB.deoptimizeFrames(true), 1, "active walk deoptimized");
+                    Asserts.assertFalse(WB.isMethodCompiled(method), "walk invalidated");
+                    WB.youngGC();
                 }
+                awaitWalk(walker, result);
+            } finally {
+                Box tail = new Box();
+                tail.value = round + 1;
+                active.next = tail;
             }
+            Asserts.assertEquals(result.get(30, TimeUnit.SECONDS), round + 42, "walk after GC");
+            System.out.println("Active polled walk id=" + id + " moved=true deopt=" + deopt);
         }
-        walkStop = true;
-        walker.join();
-        System.out.println("polled walk of " + length + " nodes: " + collected
-                + " collections and " + deoptimized + " deoptimizations inside the compiled walk");
-        Asserts.assertTrue(collected >= 3, "collections inside the compiled walk: " + collected);
-        Asserts.assertTrue(deoptimized >= 2, "deoptimizations inside the compiled walk: " + deoptimized);
     }
 
     static Box list(int length) {
