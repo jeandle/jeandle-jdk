@@ -353,8 +353,7 @@ uintptr_t JeandleVMCallback::array_element_klass(uintptr_t klass_ptr) {
 }
 
 // True iff the klass carries the jdk.internal.ValueBased annotation
-// (access_flags().is_value_based_class()). PEA force-materializes such a
-// virtual so the runtime value-based warning fires on a real oop.
+// (access_flags().is_value_based_class()).
 bool JeandleVMCallback::is_value_based(uintptr_t klass_ptr) {
   if (klass_ptr == 0) return false;
   return ((Klass*)klass_ptr)->access_flags().is_value_based_class();

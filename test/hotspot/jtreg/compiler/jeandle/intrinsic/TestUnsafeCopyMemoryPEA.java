@@ -15,7 +15,7 @@
 
 /*
  * @test
- * @summary Materialize Unsafe copy bases and virtual locks before entering the unsafe region
+ * @summary Fold private Unsafe copy windows and preserve protected copy paths for materialized bases and locks
  * @requires vm.bits == "64" & vm.compiler2.enabled
  * @modules java.base/jdk.internal.misc
  * @library /test/lib /
@@ -27,6 +27,7 @@
 package compiler.jeandle.intrinsic;
 
 import java.lang.reflect.Method;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -41,7 +42,7 @@ import jdk.test.whitebox.WhiteBox;
 
 public class TestUnsafeCopyMemoryPEA {
     private static final String[] TARGETS = {
-        "fresh", "lockedSource", "lockedDestination", "lockedBoth", "conditional", "repeated"
+        "fresh", "lockedSource", "lockedDestination", "lockedBoth", "conditional", "repeated", "overlap"
     };
 
     public static void main(String[] args) throws Exception {
@@ -72,6 +73,13 @@ public class TestUnsafeCopyMemoryPEA {
             Method method = Worker.class.getDeclaredMethod(target, int.class);
             FileCheck check = new FileCheck(dump.toString(), method, true);
             check.selectFunction("^define .*TestUnsafeCopyMemoryPEA.*_" + target + "\\(");
+            boolean folded = pea && (target.equals("fresh") || target.equals("repeated") || target.equals("overlap"));
+            if (folded) {
+                check.checkNotPattern("(call|invoke).*@StubRoutines_unsafe_arraycopy");
+                check.checkNotPattern("(call|invoke).*@(?:jeandle\\.)?new_array\\b");
+                check.checkNot("store volatile i8 1");
+                continue;
+            }
             check.checkPatternAnywhere("call.*@StubRoutines_unsafe_arraycopy_heap_heap\\(");
             String prefix = method.getDeclaringClass().getName().replace('.', '_') + "_" + target + "_";
             try (var paths = Files.list(dump)) {
@@ -171,6 +179,13 @@ public class TestUnsafeCopyMemoryPEA {
             return first + dst[7];
         }
 
+        public static int overlap(int value) {
+            int[] array = { value };
+            long base = Unsafe.ARRAY_INT_BASE_OFFSET;
+            U.copyMemory(array, base, array, base + 1, 3);
+            return array[0];
+        }
+
         private static void exercise(int value) {
             int expected = (byte) value + (byte) (value + 1);
             Asserts.assertEQ(fresh(value), expected, "fresh arrays and initialized cells");
@@ -183,6 +198,11 @@ public class TestUnsafeCopyMemoryPEA {
             Asserts.assertFalse(Thread.holdsLock(secondLock), "second nested lock released");
             Asserts.assertEQ(conditional(value), expected, "conditional source identity");
             Asserts.assertEQ(repeated(value), expected, "copy read/write ordering");
+            int packed = value * 0x01020305;
+            int moved = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN
+                    ? (packed << 8) | (packed & 0xff)
+                    : (packed >>> 8) | (packed & 0xff000000);
+            Asserts.assertEQ(overlap(packed), moved, "overlapping unaligned bytes");
         }
 
         public static void main(String[] args) throws Exception {
