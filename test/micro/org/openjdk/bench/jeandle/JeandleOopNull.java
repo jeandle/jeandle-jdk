@@ -50,6 +50,7 @@ public class JeandleOopNull {
 
         @Setup
         public void setup() {
+            JeandleBenchmarkSupport.requireJavaBlackhole();
             Random random = new Random(37);
             for (int i = 0; i < COUNT; i++) {
                 Cell cell = cells[i] = new Cell();
@@ -67,6 +68,7 @@ public class JeandleOopNull {
 
         @Setup
         public void setup() {
+            JeandleBenchmarkSupport.requireJavaBlackhole();
             for (int i = 0; i < COUNT; i++) {
                 cells[i] = new Cell();
             }
@@ -211,6 +213,7 @@ public class JeandleOopNull {
 
         @Setup
         public void setup() {
+            JeandleBenchmarkSupport.requireJavaBlackhole();
             head4 = list(4);
             head16 = list(16);
             head64 = list(64);

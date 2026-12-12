@@ -48,6 +48,7 @@ public class JeandleStringComparePrefixes {
 
     @Setup
     public void setup() {
+        JeandleBenchmarkSupport.requireJavaBlackhole();
         Fixture[] prepared = new Fixture[32];
         for (int lane = 0; lane < prepared.length; lane++) {
             char[] left = new char[length];

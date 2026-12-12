@@ -204,6 +204,17 @@ public class TestStringPublicAPI {
     }
 
     private static void searchBoundaries() {
+        // Empty filter windows may skip to the next batch. Check both
+        // halves of the last window and the first match across the poll.
+        String suffix = "a".repeat(47) + "b";
+        for (int hit : new int[]{31, 32, 63, 64, 991, 992, 1023, 1024, 1025, 4048}) {
+            String source = "a".repeat(hit) + suffix + "a".repeat(64) + suffix;
+            verifySearchOffsets(source, suffix);
+            require(search(source, suffix, hit) == hit, "first filtered candidate");
+            require(search(source, suffix, hit + 1) == hit + suffix.length() + 64,
+                    "resume past a filtered candidate");
+            require(search("a".repeat(source.length()), suffix) == -1, "empty windows");
+        }
         for (boolean wide : new boolean[]{false, true}) {
             char first = wide ? '\u1234' : 'a';
             char second = (char) (first + 1);

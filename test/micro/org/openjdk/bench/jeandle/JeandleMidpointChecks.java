@@ -50,6 +50,10 @@ public class JeandleMidpointChecks {
         for (int i = 0; i < size; ++i) values[i] = i * 37 + 11;
         low = size / 3;
         high = valid ? size - 1 : size;
+        int expected = values[low + (high - low) / 2];
+        JeandleBenchmarkSupport.check(checkedKernel(values, low, high) == expected, "checked midpoint");
+        JeandleBenchmarkSupport.check(averageKernel(values, low, high) == (valid ? expected : 0), "average");
+        JeandleBenchmarkSupport.check(differenceKernel(values, low, high) == (valid ? expected : 0), "difference");
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
@@ -62,6 +66,17 @@ public class JeandleMidpointChecks {
     public static int differenceKernel(int[] array, int low, int high) {
         if (low < 0 || high < low || high >= array.length) return 0;
         return array[low + ((high - low) >>> 1)];
+    }
+
+    // The midpoint itself is valid even when high is the exclusive end.
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int checkedKernel(int[] array, int low, int high) {
+        return array[(low + high) >>> 1];
+    }
+
+    @Benchmark
+    public int checkedMidpoint() {
+        return checkedKernel(values, low, high);
     }
 
     @Benchmark

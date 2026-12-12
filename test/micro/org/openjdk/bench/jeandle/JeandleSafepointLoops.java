@@ -32,7 +32,6 @@ public class JeandleSafepointLoops {
     public int size;
     private int[] values;
     private int[] output;
-    private static volatile int selector;
 
     @Setup
     public void setup() {
@@ -42,7 +41,6 @@ public class JeandleSafepointLoops {
         for (int i = 0; i < size; i++) {
             values[i] = (i * 17 + 3) | 1;
         }
-        selector = 0;
         long sum = 0;
         long irregular = 0;
         long nested = 0;
@@ -55,8 +53,19 @@ public class JeandleSafepointLoops {
         JeandleBenchmarkSupport.check(widenedKernel(values, size) == sum, "widened loop");
         JeandleBenchmarkSupport.check(irregularKernel(values) == irregular, "irregular loop");
         JeandleBenchmarkSupport.check(currentIVKernel(values) == sum + values[0], "current IV");
-        JeandleBenchmarkSupport.check(coveredKernel(values) == sum + size, "covered calls");
-        JeandleBenchmarkSupport.check(conditionalKernel(values) == sum, "conditional call");
+        // Bit one follows the repeating pattern 1, 0, 0, 1.
+        long covered = 0;
+        long conditional = sum;
+        for (int i = 0; i < size; i++) {
+            if (i % 4 == 0 || i % 4 == 3) {
+                covered += values[i] - 1;
+                conditional += values[i] + 1;
+            } else {
+                covered += values[i] + 1;
+            }
+        }
+        JeandleBenchmarkSupport.check(coveredKernel(values) == covered, "covered calls");
+        JeandleBenchmarkSupport.check(conditionalKernel(values) == conditional, "conditional call");
         JeandleBenchmarkSupport.check(nestedKernel(values) == nested, "nested loops");
         vectorKernel(values, output);
         for (int i = 0; i < size; i++) {
@@ -116,7 +125,7 @@ public class JeandleSafepointLoops {
     static long coveredKernel(int[] values) {
         long sum = 0;
         for (int i = 0; i < values.length; i++) {
-            if ((selector & 1) == 0) {
+            if ((values[i] & 2) == 0) {
                 sum += firstCall(values[i]);
             } else {
                 sum += secondCall(values[i]);
@@ -129,7 +138,7 @@ public class JeandleSafepointLoops {
     static long conditionalKernel(int[] values) {
         long sum = 0;
         for (int i = 0; i < values.length; i++) {
-            if ((selector & 1) != 0) {
+            if ((values[i] & 2) != 0) {
                 sum += firstCall(values[i]);
             }
             sum += values[i];

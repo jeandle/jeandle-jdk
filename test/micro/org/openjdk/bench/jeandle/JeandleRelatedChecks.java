@@ -58,6 +58,9 @@ public class JeandleRelatedChecks extends JeandleCheckImprovements.MarkedInput {
             smallA[i] = i + 1;
             smallB[i] = i - 7;
         }
+        int expected = 0;
+        for (int i = 0; i < count; i++) expected += ((i & 1) == 0 ? a : b)[i & 7];
+        JeandleBenchmarkSupport.check(checkedCycle(a, b, count) == expected, "unequal length cycle");
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
@@ -155,8 +158,24 @@ public class JeandleRelatedChecks extends JeandleCheckImprovements.MarkedInput {
     }
 
     @Benchmark
-    public int unequalLengthFallback() {
+    public int unequalLengthEntryReject() {
         return equalCycle(a, b, count);
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int checkedCycle(int[] a, int[] b, int count) {
+        int sum = 0;
+        int[] cur = a;
+        for (int i = 0; i < count; i++) {
+            sum += cur[i & 7];
+            cur = cur == a ? b : a;
+        }
+        return sum;
+    }
+
+    @Benchmark
+    public int unequalLengthFallback() {
+        return checkedCycle(a, b, count);
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)

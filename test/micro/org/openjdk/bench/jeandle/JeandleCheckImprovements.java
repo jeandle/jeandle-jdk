@@ -195,4 +195,48 @@ public class JeandleCheckImprovements {
             return -1;
         }
     }
+
+    @State(Scope.Thread)
+    public static class CallInput extends MarkedInput {
+        @Param({"nonNull", "nullOnly", "mixed"})
+        public String profile;
+
+        final Object[] arguments = new Object[2];
+        int sequence;
+
+        @Setup
+        public void setup() {
+            trial(arguments.length);
+            Object value = new Object();
+            // Keep the callee's branch profile mixed in every fork. Only
+            // the argument profile at the kernel's call site varies.
+            for (int i = 0; i < 30000; i++) {
+                boolean isNull = (i & 1) == 0;
+                JeandleBenchmarkSupport.check(nullHelper(isNull ? null : value) == (isNull ? 19 : 23),
+                                              "profiled helper");
+            }
+            if (!profile.equals("nullOnly")) arguments[0] = value;
+            if (profile.equals("nonNull")) arguments[1] = value;
+            for (Object arg : arguments) {
+                JeandleBenchmarkSupport.check(callNullKernel(arg) == (arg == null ? 19 : 23),
+                                              "call argument");
+            }
+        }
+    }
+
+    @CompilerControl(CompilerControl.Mode.INLINE)
+    public static int nullHelper(Object value) {
+        return value == null ? 19 : 23;
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int callNullKernel(Object value) {
+        return nullHelper(value);
+    }
+
+    // Run with -XX:TypeProfileLevel=2 to sample all reference arguments.
+    @Benchmark
+    public int callNullProfile(CallInput input) {
+        return callNullKernel(input.arguments[input.sequence++ & 1]);
+    }
 }

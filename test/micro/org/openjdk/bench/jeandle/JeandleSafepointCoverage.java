@@ -42,28 +42,37 @@ public class JeandleSafepointCoverage {
         for (int i = 0; i < size; i++) values[i] = (i * 17 + 3) ^ (i >>> 3);
         long expected = 0;
         for (int i = 0; i < size; i++) expected += values[i];
-        JeandleBenchmarkSupport.check(counted(values) == expected, "counted");
+        JeandleBenchmarkSupport.check(countedKernel(values) == expected, "counted");
+        expected = 0;
+        int[] products = new int[size];
+        for (int i = 0; i < size; i += (values[i] & 2) + 1) {
+            boolean even = (values[i] & 1) == 0;
+            expected += even ? values[i] : -values[i];
+            products[i] = values[i] * (even ? 7 : 3);
+        }
+        JeandleBenchmarkSupport.check(splitKernel(values, output) == expected, "split");
+        JeandleBenchmarkSupport.check(java.util.Arrays.equals(output, products), "split output");
         expected = 0;
         for (int i = 0; i < size; i += (values[i] & 2) + 1) {
-            expected += (values[i] & 1) == 0 ? values[i] : -values[i];
+            for (int j = 0; j < 8; j++) expected += values[i] ^ j;
         }
-        JeandleBenchmarkSupport.check(split(values, output) == expected, "split");
+        JeandleBenchmarkSupport.check(nestedKernel(values) == expected, "nested");
         expected = 0;
         for (int i = 0; i < size; i++) {
             expected += (values[i] & 1) == 0 ? values[i] + 1 : values[i];
         }
-        JeandleBenchmarkSupport.check(partialCall(values) == expected, "partial call");
+        JeandleBenchmarkSupport.check(partialCallKernel(values) == expected, "partial call");
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
-    static long counted(int[] values) {
+    static long countedKernel(int[] values) {
         long sum = 0;
         for (int i = 0; i < values.length; i++) sum += values[i];
         return sum;
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
-    static long split(int[] values, int[] output) {
+    static long splitKernel(int[] values, int[] output) {
         long sum = 0;
         int i = 0;
         while (i < values.length) {
@@ -88,7 +97,7 @@ public class JeandleSafepointCoverage {
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
-    static long partialCall(int[] values) {
+    static long partialCallKernel(int[] values) {
         long sum = 0;
         for (int i = 0; i < values.length; i++) {
             int value = values[i];
@@ -102,7 +111,7 @@ public class JeandleSafepointCoverage {
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
-    static long nested(int[] values) {
+    static long nestedKernel(int[] values) {
         long sum = 0;
         for (int outer = 0; outer < 8; outer++) {
             int i = 0;
@@ -115,14 +124,14 @@ public class JeandleSafepointCoverage {
     }
 
     @Benchmark
-    public long counted() { return counted(values); }
+    public long counted() { return countedKernel(values); }
 
     @Benchmark
-    public long split() { return split(values, output); }
+    public long split() { return splitKernel(values, output); }
 
     @Benchmark
-    public long partialCall() { return partialCall(values); }
+    public long partialCall() { return partialCallKernel(values); }
 
     @Benchmark
-    public long nested() { return nested(values); }
+    public long nested() { return nestedKernel(values); }
 }

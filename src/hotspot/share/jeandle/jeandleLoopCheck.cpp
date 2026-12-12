@@ -164,6 +164,16 @@ void JeandleAbstractInterpreter::prepare_loop_check_entries() {
   if (!JeandleLoopCheckAnchors || !ProfileTraps || !UseInterpreter || !_block_builder->has_loops()) {
     return;
   }
+  // Pure arithmetic loops need no recovery checkpoints. Stop the cheap
+  // bytecode scan at the first possible check, including inlineable calls.
+  ciBytecodeStream scan(_method);
+  Bytecodes::Code code;
+  do {
+    code = scan.next();
+    if (code == ciBytecodeStream::EOBC()) {
+      return;
+    }
+  } while (!may_produce_loop_check(code));
   // Analyze the bytecode CFG before translation. A private structural graph
   // lets LLVM's dominator/loop analyses handle irreducibility and OSR roots.
   std::unique_ptr<llvm::Function> graph(llvm::Function::Create(
@@ -254,16 +264,22 @@ void JeandleAbstractInterpreter::prepare_loop_check_entries() {
     auto capacity = md->trap_recordability_at(candidate.resume_bci);
     candidate.open = capacity != ciMethodData::TrapRecordUnavailable &&
         !too_many_traps(_method, candidate.resume_bci, Deoptimization::Reason_profile_predicate);
-    auto counts = _profile.branch_at(candidate.resume_bci);
-    candidate.count = counts.valid ? uint64_t(counts.taken) + counts.not_taken : 0;
+    candidate.count = 0;
     log_debug(jeandle)("loop anchor header=%d resume=%d open=%d capacity=%d",
                       header->start_bci(), candidate.resume_bci, candidate.open, int(capacity));
     _loop_check_entries.push_back(std::move(candidate));
   }
-  if (_loop_check_entries.size() > 32) {
-    // Only the hottest bounded prefix is needed; explicit swaps avoid the
-    // HotSpot/STL unqualified-swap ambiguity and bound selection to 32 scans.
-    for (unsigned i = 0; i < 32; i++) {
+  const unsigned max_entries = 32;
+  log_debug(jeandle)("loop anchor candidates=%u selected=%u", unsigned(_loop_check_entries.size()),
+                     MIN2(unsigned(_loop_check_entries.size()), max_entries));
+  if (_loop_check_entries.size() > max_entries) {
+    // Only ranking needs branch counts. Trap eligibility is needed even for
+    // discarded candidates because a closed region must block absorption.
+    for (LoopCheckEntry& candidate : _loop_check_entries) {
+      auto counts = _profile.branch_at(candidate.resume_bci);
+      candidate.count = counts.valid ? uint64_t(counts.taken) + counts.not_taken : 0;
+    }
+    for (unsigned i = 0; i < max_entries; i++) {
       unsigned best = i;
       for (unsigned j = i + 1; j < _loop_check_entries.size(); j++) {
         if (_loop_check_entries[j].count > _loop_check_entries[best].count) {
@@ -272,12 +288,12 @@ void JeandleAbstractInterpreter::prepare_loop_check_entries() {
       }
       std::swap(_loop_check_entries[i], _loop_check_entries[best]);
     }
-    for (unsigned i = 32; i < _loop_check_entries.size(); i++) {
+    for (unsigned i = max_entries; i < _loop_check_entries.size(); i++) {
       if (!_loop_check_entries[i].open) {
         _llvm_func->addFnAttr("jeandle-anchor-absorption-disabled");
       }
     }
-    _loop_check_entries.resize(32);
+    _loop_check_entries.resize(max_entries);
   }
   // Map a block to the innermost *selected* entry. Its open state may still
   // change during translation if its deoptimization state cannot be built.

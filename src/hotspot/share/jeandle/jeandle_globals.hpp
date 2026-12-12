@@ -97,8 +97,9 @@
           "Enable lock elimination in Jeandle PEA")                         \
                                                                             \
   product(uintx, JeandleLoopStripMiningIter, 0,                             \
-          "Number of iterations between safepoint polls in strip-mined "    \
-          "loops (0 disables strip mining).")                               \
+          "Poll interval for strip-mined loops. Zero disables fixed "       \
+          "intervals but allows int counted loop poll elimination and "     \
+          "long counted loop splitting.")                                   \
           range(0, max_juint)                                               \
                                                                             \
 // end of JEANDLE_FLAGS

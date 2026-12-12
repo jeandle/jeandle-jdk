@@ -2347,20 +2347,34 @@ latin.check:
   %wide64 = icmp sge i32 %remaining, 63
   %latin.use64 = and i1 %latin.avx512, %wide64
   %latin.scan64 = and i1 %latin.use64, %latin
-  br i1 %latin.scan64, label %latin64.load, label %latin.check32
+  br i1 %latin.scan64, label %latin64.batch, label %latin.check32
 latin.check32:
   br i1 %latin.wide, label %latin.load, label %vector.load
 ; One 64-byte window pair covers two 32-lane blocks. Both windows stay inside
 ; the source: lane 63 is a complete candidate, so pos+63+tgtCount <= srcCount.
 ; The two halves feed the existing 32-lane block machinery unchanged; an empty
 ; low half falls straight to the high half, and both empty advances 64 lanes
-; with a single pair of loads. Consecutive empty windows need only a poll
-; and a remaining-width check before reusing the prepared filter.
+; with a single pair of loads. Only empty windows may stay in this leaf
+; loop. Bound it by both the complete windows and the comparison batch,
+; then return to the poll in scan.header before examining more candidates.
+latin64.batch:
+  ; The first full window was proved by the dispatch. Count only extra
+  ; windows here so the post-tested loop has a visibly nonzero limit.
+  %l64.available = sub nuw i32 %remaining, 63
+  %l64.extra = lshr i32 %l64.available, 6
+  %l64.bytes = trunc i64 %batch to i32
+  %l64.blocks = lshr i32 %l64.bytes, 6
+  %l64.bound = call i32 @llvm.umax.i32(i32 %l64.blocks, i32 1)
+  %l64.cap = sub nuw i32 %l64.bound, 1
+  %l64.last = call i32 @llvm.umin.i32(i32 %l64.extra, i32 %l64.cap)
+  %l64.count = add nuw i32 %l64.last, 1
+  br label %latin64.load
 latin64.load:
-  %l64.start = phi i32 [ %pos, %latin.check ], [ %l64.next.pos, %latin64.poll ]
+  %l64.start = phi i32 [ %pos, %latin64.batch ], [ %l64.next.pos, %latin64.next ]
+  %l64.index = phi i32 [ 0, %latin64.batch ], [ %l64.next.index, %latin64.next ]
   %l64.pos = zext i32 %l64.start to i64
-  %l64.filter = add i32 %l64.start, %filter.offset
-  %l64.filter64 = zext i32 %l64.filter to i64
+  %l64.offset = zext i32 %filter.offset to i64
+  %l64.filter64 = add nuw i64 %l64.pos, %l64.offset
   %l64.p0 = getelementptr i8, ptr addrspace(1) %sp, i64 %l64.pos
   %l64.p1 = getelementptr i8, ptr addrspace(1) %sp, i64 %l64.filter64
   %l64.v0 = load <64 x i8>, ptr addrspace(1) %l64.p0, align 1
@@ -2390,12 +2404,9 @@ latin64.hi.check:
   br i1 %l64.hi.any, label %latin64.hi.ready, label %latin64.next
 latin64.next:
   %l64.next.pos = add nuw i32 %l64.start, 64
-  %l64.last = sub i32 %limit, 63
-  %l64.more = icmp ule i32 %l64.next.pos, %l64.last
-  br i1 %l64.more, label %latin64.poll, label %latin64.exit
-latin64.poll:
-  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"() ]
-  br label %latin64.load
+  %l64.next.index = add nuw i32 %l64.index, 1
+  %l64.more = icmp ult i32 %l64.next.index, %l64.count
+  br i1 %l64.more, label %latin64.load, label %latin64.exit, !llvm.loop !5
 latin64.exit:
   br label %scan.header, !llvm.loop !1
 latin64.lo.ready:
@@ -5469,3 +5480,6 @@ attributes #0 = { nounwind "gc-leaf-function" }
 
 !3 = !{}
 !4 = !{i32 -1}
+
+!5 = distinct !{!5, !6}
+!6 = !{!"jeandle.leaf.intrinsic.loop", i32 1}
