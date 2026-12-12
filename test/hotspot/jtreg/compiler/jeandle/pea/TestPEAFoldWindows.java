@@ -51,9 +51,12 @@ public class TestPEAFoldWindows {
         Method equals = TestWrapper.class.getMethod("testEquals");
         Method equalsAtCap = TestWrapper.class.getMethod("testEqualsAtCap");
         Method equalsBeyondCap = TestWrapper.class.getMethod("testEqualsBeyondCap");
+        Method packed = TestWrapper.class.getMethod("testPacked", long.class, long.class,
+                long.class, long.class, byte.class);
+        Method local = TestWrapper.class.getMethod("testLocalCopy", int.class);
         Method copy = TestWrapper.class.getMethod("testCopy", int.class);
         Method unsafe = TestWrapper.class.getMethod("testUnsafeCopy", int.class);
-        Method[] targets = {equals, equalsAtCap, equalsBeyondCap, copy, unsafe};
+        Method[] targets = {equals, equalsAtCap, equalsBeyondCap, packed, local, copy, unsafe};
         // A child VM inherits neither this VM's heap size nor its compressed
         // reference layout; both decide whether a loaded heap reference is
         // narrow, as the static array of the copy target is.
@@ -91,7 +94,14 @@ public class TestPEAFoldWindows {
             assertFolded(run, equals, 2, "@jeandle.memcmp(");
             assertFolded(run, equalsAtCap, 2, "@jeandle.memcmp(");
             assertNotFolded(run, equalsBeyondCap, 2, "@jeandle.memcmp(");
+            assertFolded(run, packed, 2, "@jeandle.memcmp(");
+            var privateCopy = run.report(local);
+            privateCopy.round0Before().assertPresent("@jeandle.copy(");
+            privateCopy.finalAfter().assertAbsent("@jeandle.copy(");
+            Asserts.assertEquals(privateCopy.finalAfter().peaAllocCount(), 1, "concrete destination");
+            privateCopy.finalAfter().assertLineCount("store i32 ", 8);
             assertFolded(run, copy, 1, "@jeandle.copy(");
+            run.report(copy).finalAfter().assertLineCount("store atomic i32 ", 12);
             assertFolded(run, unsafe, 2, "@jeandle.unsafe_copy_memory(");
         }
     }
@@ -149,6 +159,8 @@ public class TestPEAFoldWindows {
             testEquals();
             testEqualsAtCap();
             testEqualsBeyondCap();
+            testPacked(0, 0, 0, 0, (byte) 0);
+            testLocalCopy(1);
             testCopy(1);
             testUnsafeCopy(1);
             PEATestUtils.compileConfiguredTargetsAtLevel4();
@@ -173,6 +185,14 @@ public class TestPEAFoldWindows {
                 Asserts.assertEquals(differingAtCap, 0, "last byte differs at the cap " + i);
                 int differingBeyondCap = testEqualsBeyondCap() ? 1 : 0;
                 Asserts.assertEquals(differingBeyondCap, 0, "last byte differs past the cap " + i);
+                long x = 0x0123456789ABCDEFL * i;
+                long y = Long.reverse(x);
+                long bit = 1L << (i & 63);
+                Asserts.assertTrue(testPacked(x, y, x, y, (byte) 0));
+                Asserts.assertFalse(testPacked(x, y, x ^ bit, y, (byte) 0));
+                Asserts.assertFalse(testPacked(x, y, x, y ^ bit, (byte) 0));
+                Asserts.assertFalse(testPacked(x, y, x, y, (byte) 1));
+                Asserts.assertEquals(testLocalCopy(i), (i & 15) < 8 ? i : 0);
                 int copied = testCopy(i);
                 Asserts.assertEquals(copied, i + 11, "copied tail " + i);
                 int moved = testUnsafeCopy(i);
@@ -239,6 +259,24 @@ public class TestPEAFoldWindows {
                     b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3, b0,
                     tail};
             return Arrays.equals(left, right);
+        }
+
+        public static boolean testPacked(long x, long y, long u, long v, byte last) {
+            byte[] left = new byte[17];
+            byte[] right = new byte[17];
+            U.putLong(left, BYTE_BASE, x);
+            U.putLong(left, BYTE_BASE + 8, y);
+            U.putLong(right, BYTE_BASE, u);
+            U.putLong(right, BYTE_BASE + 8, v);
+            right[16] = last;
+            return Arrays.equals(left, right);
+        }
+
+        public static int testLocalCopy(int x) {
+            int[] source = {x, x, x, x, x, x, x, x};
+            int[] target = new int[256];
+            System.arraycopy(source, 0, target, 0, source.length);
+            return target[x & 15];
         }
 
         public static int testCopy(int x) {

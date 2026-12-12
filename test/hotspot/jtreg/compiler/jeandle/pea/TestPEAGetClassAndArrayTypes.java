@@ -64,11 +64,12 @@ public class TestPEAGetClassAndArrayTypes {
         Method typePhi = TestWrapper.class.getMethod("typePhi", boolean.class);
         Method lengthLoopPhi = TestWrapper.class.getMethod("lengthLoopPhi", boolean.class);
         Method classLoopPhi = TestWrapper.class.getMethod("classLoopPhi", boolean.class);
+        Method uniform = TestWrapper.class.getMethod("uniformCycle", int.class);
         Method deoptPhi = TestWrapper.class.getMethod("deoptPhi", boolean.class);
         Method requestDeopt = TestWrapper.class.getDeclaredMethod("requestDeopt");
         Method[] targets = {exact, sub, iface, primArr, objArr, ifaceArr, fields,
                             lengthPhi, classPhi, typePhi, deoptPhi,
-                            lengthLoopPhi, classLoopPhi};
+                            lengthLoopPhi, classLoopPhi, uniform};
 
         PEATestUtils.behaviorRun(WRAPPER, targets).dontinline(requestDeopt).runPEAOnOffEquivalent();
 
@@ -99,6 +100,10 @@ public class TestPEAGetClassAndArrayTypes {
             assertMergeFolded(run, lengthLoopPhi, 2, 2, 2, 2, "5", "10", "20");
             assertMergeFolded(run, classLoopPhi, 3, 3, 2, 2,
                     allocationKlasses(run, classLoopPhi));
+            var cycle = run.report(uniform).round0Before();
+            cycle.assertAbsent("jeandle.arraylength");
+            assertMergedValue(cycle, uniform, "4");
+            Asserts.assertEquals(cycle.peaAllocCount(), 2, "both arrays can be published");
             PEATestUtils.IRBody live = run.report(deoptPhi).finalAfter();
             live.assertAbsent("jeandle.get_class");
             Asserts.assertEquals(live.peaAllocCount(), 2, "both returned identities remain available");
@@ -216,6 +221,8 @@ public class TestPEAGetClassAndArrayTypes {
         private static Method deoptTarget;
         private static Class<?> observedMirror;
         private static volatile int trips = 2;
+        private static volatile int choice;
+        private static volatile int[] published;
 
         public static class Pojo { int x; }
         public static class SubPojo extends Pojo { int y; }
@@ -227,6 +234,12 @@ public class TestPEAGetClassAndArrayTypes {
             new Pojo(); new SubPojo(); new Iface2Impl(); new Other();
             deoptPhi(true);
             PEATestUtils.compileConfiguredTargetsAtLevel4();
+
+            for (int i = 0; i <= 8; ++i) {
+                choice = i;
+                Asserts.assertEquals(uniformCycle(8), 4);
+                Asserts.assertEquals(published[0], i < 8 ? 2 : 1);
+            }
 
             long digest = 0x9E3779B97F4A7C15L;
             digest = mix(digest, getClassPojoExact());
@@ -352,6 +365,18 @@ public class TestPEAGetClassAndArrayTypes {
                 object = flag ? new Pojo() : new Other();
             }
             return object.getClass();
+        }
+
+        public static int uniformCycle(int count) {
+            int[] a = new int[4];
+            int[] b = new int[4];
+            a[0] = 1;
+            b[0] = 2;
+            for (int i = 0; i < count; ++i) {
+                a = choice == i ? b : a;
+            }
+            published = a;
+            return a.length;
         }
 
         public static Object deoptPhi(boolean flag) {

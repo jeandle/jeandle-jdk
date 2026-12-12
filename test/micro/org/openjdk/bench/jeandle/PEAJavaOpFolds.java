@@ -86,6 +86,8 @@ public class PEAJavaOpFolds {
     // Alternating branch selector. Unlike a constant profiled flag, a mutable
     // counter keeps both arms of a merge live through compilation.
     int toggle;
+    volatile int trips = 3;
+    static volatile Object published;
 
     // Concrete arrays (static fields always escape).
     static int[] destInt = new int[160];   // holds the largest copy of this file
@@ -427,28 +429,83 @@ public class PEAJavaOpFolds {
         return o.getClass();
     }
 
-    // A conditional reassignment inside the loop: the queried receiver is the
-    // loop header merge of the entry allocation and the body's own merge.
-    @Benchmark public int arrayLengthLoopPhi() {
-        boolean f = (++toggle & 1) != 0;
+    // Each bit decides whether to replace the receiver or carry it over
+    // the backedge. The zero mask keeps the initial allocation throughout.
+    @CompilerControl(CompilerControl.Mode.INLINE)
+    private int loopLength(boolean publish) {
+        int mask = ++toggle;
         int[] a = new int[5];
-        int want = 5;
-        for (int i = 0; i < 2; i++) {
-            a = f ? new int[3] : new int[7];
-            want = f ? 3 : 7;
+        for (int i = 0; i < trips; i++) {
+            if ((mask & (1 << i)) != 0) {
+                a = new int[3];
+            }
         }
-        return a.length == want ? 1 : 0;
+        if (publish) {
+            published = a;
+        }
+        return a.length;
     }
 
-    @Benchmark public int getClassLoopPhi() {
-        boolean f = (++toggle & 1) != 0;
+    @Benchmark public int arrayLengthLoopPhi() {
+        return loopLength(false);
+    }
+
+    @Benchmark public int arrayLengthLoopPhiPublished() {
+        return loopLength(true);
+    }
+
+    @CompilerControl(CompilerControl.Mode.INLINE)
+    private Class<?> loopClass(boolean publish) {
+        int mask = ++toggle;
         Object o = new A(ix);
-        int want = 0;
-        for (int i = 0; i < 2; i++) {
-            o = f ? new A(ix) : new B(ix);
-            want = f ? 1 : 0;
+        for (int i = 0; i < trips; i++) {
+            if ((mask & (1 << i)) != 0) {
+                o = new B(iy);
+            }
         }
-        return (o.getClass() == A.class ? 1 : 0) == want ? 1 : 0;
+        if (publish) {
+            published = o;
+        }
+        return o.getClass();
+    }
+
+    @Benchmark public Class<?> getClassLoopPhi() {
+        return loopClass(false);
+    }
+
+    @Benchmark public Class<?> getClassLoopPhiPublished() {
+        return loopClass(true);
+    }
+
+    @Benchmark public int arrayLengthUniformLoopPublished() {
+        int[] a = new int[4];
+        int[] b = new int[4];
+        a[0] = ix;
+        b[0] = iy;
+        int mask = ++toggle;
+        for (int i = 0; i < trips; i++) {
+            a = (mask & (1 << i)) != 0 ? b : a;
+        }
+        published = a;
+        return a.length;
+    }
+
+    @Benchmark public boolean equalsPackedWords() {
+        byte[] a = new byte[16];
+        byte[] b = new byte[16];
+        U.putLong(a, BYTE_BASE, lx);
+        U.putLong(a, BYTE_BASE + 8, ly);
+        U.putLong(b, BYTE_BASE, lx);
+        U.putLong(b, BYTE_BASE + 8, ly);
+        return Arrays.equals(a, b);
+    }
+
+    @Benchmark public int arraycopyToPrivateArray() {
+        int x = ix;
+        int[] src = {x, x, x, x, x, x, x, x};
+        int[] dst = new int[256];
+        System.arraycopy(src, 0, dst, 0, src.length);
+        return dst[++toggle & 15];
     }
 
     // ------------- I. Wide windows, at the virtualization cap and just beyond it -------------
