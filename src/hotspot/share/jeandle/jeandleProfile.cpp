@@ -31,6 +31,7 @@
 #include "ci/ciMethod.hpp"
 #include "ci/ciMethodData.hpp"
 #include "ci/ciSymbols.hpp"
+#include "interpreter/invocationCounter.hpp"
 #include "logging/log.hpp"
 #include "oops/methodData.hpp"
 #include "opto/c2_globals.hpp"
@@ -46,6 +47,16 @@ bool JeandleProfile::has_profile() const {
 
 bool JeandleProfile::is_mature() const {
   return _mdo != nullptr && _mdo->is_mature();
+}
+
+uint64_t JeandleProfile::entry_count() const {
+  if (!has_profile() || !is_mature()) {
+    return 0;
+  }
+  // CI substitutes one for missing counts. HotSpot reports count_limit
+  // when an invocation counter carries, and CI maps overflow to max_jint.
+  int count = _method->interpreter_invocation_count();
+  return count > 1 && count < InvocationCounter::count_limit ? static_cast<uint64_t>(count) : 0;
 }
 
 bool JeandleProfile::has_trap_at(int bci,
@@ -100,6 +111,40 @@ bool JeandleProfile::has_too_many_recompiles(
 
   return compilation->trap_count(reason) != 0 &&
          compilation->decompile_count() >= method_cutoff;
+}
+
+const ciTypeStackSlotEntries* JeandleProfile::argument_profile_at(int bci) const {
+  if (!UseTypeSpeculation || !ProfileTraps || !UseInterpreter ||
+      !MethodData::profile_arguments() || !is_mature()) {
+    return nullptr;
+  }
+  // Call-site profiles are independent of callee entry parameter profiles.
+  // Even a typed call record may contain only a return value.
+  ciProfileData* data = _mdo->bci_to_data(bci);
+  if (data != nullptr && data->is_CallTypeData()) {
+    auto* call = static_cast<ciCallTypeData*>(data->as_CallTypeData());
+    return call->has_arguments() ? call->args() : nullptr;
+  }
+  if (data != nullptr && data->is_VirtualCallTypeData()) {
+    auto* call = static_cast<ciVirtualCallTypeData*>(data->as_VirtualCallTypeData());
+    return call->has_arguments() ? call->args() : nullptr;
+  }
+  return nullptr;
+}
+
+ProfilePtrKind JeandleProfile::argument_null_kind_at(int bci, const ciTypeStackSlotEntries* args, int index) const {
+  assert(index >= 0 && index < args->number_of_entries(), "invalid argument profile index");
+  ProfilePtrKind kind = args->ptr_kind(index);
+  // An unexecuted call also has a clear null bit.
+  if (kind == ProfileMaybeNull ||
+      (kind == ProfileNeverNull && TypeEntries::is_type_none(args->type(index)))) {
+    return ProfileMaybeNull;
+  }
+  Deoptimization::DeoptReason reason = kind == ProfileNeverNull
+      ? Deoptimization::Reason_speculate_null_check
+      : Deoptimization::Reason_speculate_null_assert;
+  return has_trap_at(bci, reason) || has_too_many_traps(reason) ||
+      has_too_many_recompiles(bci, reason) ? ProfileMaybeNull : kind;
 }
 
 static ciMethod* resolve_profile_virtual_target(ciMethod* caller,

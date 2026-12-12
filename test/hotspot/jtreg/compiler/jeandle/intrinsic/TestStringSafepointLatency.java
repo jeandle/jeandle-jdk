@@ -29,13 +29,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.FutureTask;
 
 import jdk.test.lib.process.ProcessTools;
 
 /**
- * The substring-search kernel is a leaf routine without safepoint polls, so
- * the duration of one search call bounds its contribution to time-to-safepoint
- * (the caller's loop polls between calls). Repetitive text initially matches
+ * The search template polls during scanning and candidate confirmation.
+ * The native Two-Way fallback yields to the caller between bounded steps.
+ * Repetitive text initially matches
  * the fixed filter characters and differs in the middle of the needle.
  * The reverse family uses a uniform needle and inserts mismatches at
  * periodic source positions. Repeated failed confirmations
@@ -82,11 +83,21 @@ public class TestStringSafepointLatency {
     }
 
     private static void runChild() throws Exception {
+        // Resolve both UTF16 search helpers before -Xcomp compiles the caller.
+        if ("\u1261a".indexOf("\u1261", 0) != 0 || "\u1261a".indexOf("a", 0) != 1) {
+            throw new AssertionError("UTF16 search setup failed");
+        }
         String source = "a".repeat(SOURCE_CHARS);
         String needle = "a".repeat(NEEDLE_CHARS / 2) + "b" + "a".repeat(NEEDLE_CHARS - NEEDLE_CHARS / 2 - 1);
         exercise(source, needle);
         String block = "a".repeat(4095) + "b";
         exercise(block.repeat(1024), "a".repeat(8192));
+        // All 513 candidates share a late mismatch. Even the first failed
+        // comparison consumes a full needle of work for equal encodings.
+        for (String unit : List.of("a", "\u1261")) {
+            exercise(unit.repeat(SOURCE_CHARS - 1) + "b" + unit.repeat(512), unit.repeat(SOURCE_CHARS));
+        }
+        exercise("a".repeat(32767) + "\u1261" + "a".repeat(512), "a".repeat(32768));
     }
 
     private static void exercise(String source, String needle) throws Exception {
@@ -103,21 +114,29 @@ public class TestStringSafepointLatency {
             sink += search(source, needle);
             worstSearch = Math.max(worstSearch, System.nanoTime() - begin);
         }
-        Thread worker = new Thread(() -> {
-            while (running) {
-                sink += search(source, needle);
-            }
+        FutureTask<Void> searches = new FutureTask<>(() -> {
+            do {
+                if (search(source, needle) != -1) {
+                    throw new AssertionError("unexpected match while collecting");
+                }
+            } while (running);
+            return null;
         });
+        Thread worker = new Thread(searches);
         worker.start();
         long worstGc = 0;
-        for (int i = 0; i < GC_PROBES; i++) {
-            long begin = System.nanoTime();
-            System.gc();
-            worstGc = Math.max(worstGc, System.nanoTime() - begin);
-            Thread.sleep(50);
+        try {
+            for (int i = 0; i < GC_PROBES; i++) {
+                long begin = System.nanoTime();
+                System.gc();
+                worstGc = Math.max(worstGc, System.nanoTime() - begin);
+                Thread.sleep(50);
+            }
+        } finally {
+            running = false;
+            worker.join();
         }
-        running = false;
-        worker.join();
+        searches.get();
         long searchMs = (worstSearch + 500_000) / 1_000_000;
         long gcMs = (worstGc + 500_000) / 1_000_000;
         System.out.println("worst adversarial search: " + searchMs + " ms");

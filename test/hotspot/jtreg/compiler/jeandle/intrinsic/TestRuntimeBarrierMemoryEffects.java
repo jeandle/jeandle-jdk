@@ -49,6 +49,7 @@ import jdk.test.lib.process.ProcessTools;
 import jdk.test.whitebox.WhiteBox;
 
 public class TestRuntimeBarrierMemoryEffects {
+    private static final int MAX_LENGTH = 64;
     private static final Unsafe U = Unsafe.getUnsafe();
     private static final long COUNT = U.objectFieldOffset(Holder.class, "count");
     private static final long REF = U.objectFieldOffset(Holder.class, "reference");
@@ -62,7 +63,8 @@ public class TestRuntimeBarrierMemoryEffects {
     public static class Ops {
         public static int loop(Holder holder, Object update, int length) {
             int sum = 0;
-            for (int i = 0; i < length; i++) {
+            int end = Math.min(length, MAX_LENGTH);
+            for (int i = 0; i < end; i++) {
                 sum += holder.count;
                 holder.reference = update;
             }
@@ -100,6 +102,8 @@ public class TestRuntimeBarrierMemoryEffects {
                         "-Xbootclasspath/a:.", "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI",
                         "-XX:+UseJeandleCompiler", "-XX:-TieredCompilation", "-Xbatch", "-Xmx256m",
                         "-XX:+Use" + gc + "GC",
+                        // Let the field load move across reference stores in a poll-free loop.
+                        "-XX:JeandleLoopStripMiningIter=" + (MAX_LENGTH + 1),
                         "-XX:" + (compressed ? "+" : "-") + "UseCompressedOops",
                         "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dump,
                         "-XX:CompileCommand=compileonly," + Ops.class.getName() + "::*",
@@ -232,13 +236,11 @@ public class TestRuntimeBarrierMemoryEffects {
 
     public static class Runner {
         private static void cases(Holder holder, Object update) {
-            Asserts.assertEquals(Ops.loop(null, update, 0), 0,
-                    "zero-trip loop must not dereference a null holder");
             for (int i : new int[] {0, 1, -1, Integer.MIN_VALUE, Integer.MAX_VALUE}) {
                 holder.count = i;
                 holder.ordered = i;
-                for (int length : new int[] {-7, 0, 1, 7, 31}) {
-                    Asserts.assertEquals(Ops.loop(holder, update, length), i * Math.max(length, 0));
+                for (int length : new int[] {-7, 0, 1, 7, 31, MAX_LENGTH + 1}) {
+                    Asserts.assertEquals(Ops.loop(holder, update, length), i * Math.clamp(length, 0, MAX_LENGTH));
                 }
                 Asserts.assertEquals(Ops.store(holder, update), i + i);
                 Asserts.assertSame(holder.reference, update);
@@ -266,6 +268,9 @@ public class TestRuntimeBarrierMemoryEffects {
             for (Method method : Ops.class.getDeclaredMethods()) {
                 Asserts.assertTrue(WhiteBox.getWhiteBox().isMethodCompiled(method), method.toString());
             }
+            // A null holder can invalidate a hoisted loop predicate even on a zero-trip loop.
+            Asserts.assertEquals(Ops.loop(null, update, 0), 0,
+                    "zero-trip loop must not dereference a null holder");
             System.out.println("RUNTIME-BARRIER-MEMORY-PASSED");
         }
     }

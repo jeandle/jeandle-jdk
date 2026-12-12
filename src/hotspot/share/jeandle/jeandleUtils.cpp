@@ -33,12 +33,28 @@
 #include "ci/ciKlass.hpp"
 #include "ci/ciObjArrayKlass.hpp"
 #include "ci/ciType.hpp"
+#include "code/codeCache.hpp"
+#include "code/compiledMethod.hpp"
+#include "code/exceptionHandlerTable.hpp"
 #include "compiler/abstractCompiler.hpp"
 #include "compiler/compilerThread.hpp"
 #include "gc/shared/gc_globals.hpp"
 #include "oops/instanceKlass.hpp"
 #include "oops/objArrayKlass.hpp"
+#include "runtime/os.hpp"
 #include "runtime/thread.hpp"
+
+void attach_allocation_result_attrs(llvm::CallBase* call) {
+  call->addRetAttr(llvm::Attribute::NonNull);
+  call->addRetAttr(llvm::Attribute::NoUndef);
+}
+
+void attach_non_null_load_metadata(llvm::LoadInst* load) {
+  assert(load->getType()->isPointerTy(), "must load a pointer");
+  llvm::MDNode* empty = llvm::MDNode::get(load->getContext(), {});
+  load->setMetadata(llvm::LLVMContext::MD_nonnull, empty);
+  load->setMetadata(llvm::LLVMContext::MD_noundef, empty);
+}
 
 // Check if a klass is an interface type that the bytecode verifier does not enforce.
 // This includes interface instance klasses and arrays whose base element is an
@@ -124,7 +140,9 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
   if (existing != nullptr) {
     assert(existing->getFnAttribute(llvm::jeandle::Attribute::JavaMethod).isStringAttribute(),
            "existing Java method function must carry a ciMethod pointer");
-    return existing;
+    if (!existing->isDeclaration()) {
+      return existing;
+    }
   }
 
   llvm::SmallVector<llvm::Type*> args;
@@ -149,10 +167,13 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
       llvm::FunctionType::get(JeandleType::java2llvm(sig->return_type()->basic_type(), context),
                               args,
                               false);
-  llvm::Function* func = llvm::Function::Create(func_type,
-                                                llvm::Function::ExternalLinkage,
-                                                func_name,
-                                                target_module);
+  // A direct call can declare its inlinee before the VM parses the body.
+  // Install the same signature facts when completing such a declaration.
+  llvm::Function* func = existing;
+  if (func == nullptr) {
+    func = llvm::Function::Create(func_type, llvm::Function::ExternalLinkage, func_name, target_module);
+  }
+  assert(func->getFunctionType() == func_type, "inconsistent Java method declaration");
   if (PreserveFramePointer) {
     func->addFnAttr("frame-pointer", "all");
   }
@@ -161,6 +182,10 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
       std::to_string(reinterpret_cast<uintptr_t>(method))));
 
   if (!is_osr_entry) {
+    // Java arguments contain concrete values, including nullable references.
+    for (unsigned i = 0; i < func->arg_size(); i++) {
+      func->addParamAttr(i, llvm::Attribute::NoUndef);
+    }
     // Attach java-klass type attributes to parameters.
     int arg_idx = 0;
     if (!method->is_static()) {
@@ -171,6 +196,12 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
       // so a parameter declared as an interface could hold any Object at runtime.
       // This matches C2's ignore_interfaces behavior (see type.cpp TypePtr::interfaces).
       if (holder->is_loaded() && !is_unverified_interface(holder)) {
+        // A live receiver includes all inherited instance fields. This lets
+        // LICM speculate plain field loads once their addresses are invariant.
+        func->addParamAttr(arg_idx, llvm::Attribute::getWithDereferenceableBytes(
+            context, holder->layout_helper_size_in_bytes()));
+        func->addParamAttr(arg_idx, llvm::Attribute::getWithAlignment(
+            context, llvm::Align(MinObjAlignmentInBytes)));
         Klass* holder_klass = (Klass*)(holder->constant_encoding());
         func->addParamAttr(arg_idx, llvm::Attribute::get(context,
             llvm::jeandle::Attribute::JavaKlass,
@@ -249,6 +280,21 @@ std::string JeandleFuncSig::root_method_name(ciMethod* method, bool is_osr_entry
     signature = "__jeandle_osr." + signature;
   }
   return signature;
+}
+
+bool is_jeandle_negative_null_fault(address pc, void* fault_address) {
+  intptr_t offset = reinterpret_cast<intptr_t>(fault_address);
+  if (offset >= 0 || offset <= -static_cast<intptr_t>(os::vm_page_size())) {
+    return false;
+  }
+  // LLVM accepts displacements on both sides of zero. Only recover a high
+  // address fault when this exact instruction has a Jeandle fault-map entry.
+  CodeBlob* cb = CodeCache::find_blob(pc);
+  if (cb == nullptr || !cb->is_nmethod() || !cb->is_compiled_by_jeandle()) {
+    return false;
+  }
+  CompiledMethod* cm = cb->as_compiled_method();
+  return ImplicitExceptionTable(cm).continuation_offset(pc - cm->code_begin()) != 0;
 }
 
 bool is_jeandle_compiler_thread(Thread* t) {

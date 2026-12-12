@@ -77,6 +77,7 @@
 #include "compiler/compilerOracle.hpp"
 #include "logging/log.hpp"
 #include "memory/resourceArea.hpp"
+#include "oops/compressedOops.inline.hpp"
 #include "opto/c2_globals.hpp"
 #include "runtime/handles.inline.hpp"
 #include "runtime/globals.hpp"
@@ -332,8 +333,11 @@ JeandleCompilation::JeandleCompilation(llvm::TargetMachine* target_machine,
   }
 
   // Optimize.
-  llvm::jeandle::optimize(*_llvm_module, _target_machine, llvm::OptimizationLevel::O3,
-                          llvm::jeandle::PipelineMode::StubCompilation);
+  if (!llvm::jeandle::optimize(*_llvm_module, _target_machine, _optimization_error, llvm::OptimizationLevel::O3,
+                               llvm::jeandle::PipelineMode::StubCompilation)) {
+    report_error(_optimization_error.c_str());
+    return;
+  }
 
   // Verify module in debug builds after optimization.
   DEBUG_ONLY({
@@ -1333,7 +1337,13 @@ void JeandleCompilation::setup_llvm_module(llvm::MemoryBuffer* template_buffer) 
   initialize_inline_tree();
 
   llvm::NamedMDNode* metadata_node = _llvm_module->getOrInsertNamedMetadata(llvm::jeandle::Metadata::JavaMethodCompilation);
-  assert(metadata_node != nullptr, "invalid metadata node");
+  llvm::Constant* compressed = llvm::ConstantInt::getBool(*_context, UseCompressedOops);
+  // A decode is one shift with a zero heap base register and a select with
+  // one. The flag tells the compiler where a comparison in the narrow form
+  // removes that select.
+  llvm::Constant* zero_base = llvm::ConstantInt::getBool(*_context, UseCompressedOops && CompressedOops::base() == nullptr);
+  metadata_node->addOperand(llvm::MDNode::get(*_context, {llvm::ConstantAsMetadata::get(compressed),
+                                                           llvm::ConstantAsMetadata::get(zero_base)}));
 }
 
 static std::string construct_dump_path(const std::string& method_name,
@@ -1381,15 +1391,11 @@ void JeandleCompilation::compile_java_method() {
   // Optimize.
   {
     JeandleTraceTime tt_optimize("Jeandle LLVM Optimize", llvm_optimizer_timer);
-    llvm::jeandle::optimize(*_llvm_module, _target_machine, llvm::OptimizationLevel::O3,
+    log_debug(jeandle)("Optimizing %s compile_id=%d entry_bci=%d",
+                       _llvm_module->getModuleIdentifier().c_str(), _env->task()->compile_id(), _entry_bci);
+    llvm::jeandle::optimize(*_llvm_module, _target_machine, _optimization_error, llvm::OptimizationLevel::O3,
                             llvm::jeandle::PipelineMode::MethodCompilation);
   }
-
-  // Verify module in debug builds after optimization.
-  DEBUG_ONLY({
-    bool is_failed = llvm::verifyModule(*_llvm_module, &llvm::errs());
-    JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(!is_failed, "module verify failed after optimization in Jeandle compilation");
-  });
 
   // Dump the VM callback log for this compilation.
   if (JeandleRecordVMCallbacks) {
@@ -1403,6 +1409,17 @@ void JeandleCompilation::compile_java_method() {
     // compile_module, etc.) are not incorrectly recorded.
     recorder.reset();
   }
+
+  if (!_optimization_error.empty()) {
+    report_error(_optimization_error.c_str());
+    return;
+  }
+
+  // Verify module in debug builds after optimization.
+  DEBUG_ONLY({
+    bool is_failed = llvm::verifyModule(*_llvm_module, &llvm::errs());
+    JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(!is_failed, "module verify failed after optimization in Jeandle compilation");
+  });
 
   if (JeandleDumpIR) {
     dump_ir(true);

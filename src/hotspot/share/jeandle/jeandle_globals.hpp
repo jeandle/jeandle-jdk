@@ -83,6 +83,12 @@
   product(bool, JeandlePrintInlineTree, false,                              \
           "Print Jeandle inline tree before installing compiled code")      \
                                                                             \
+  product(bool, JeandleLoopCheckAnchors, true,                               \
+          "Use bytecode-local recovery checkpoints for loop checks")        \
+                                                                            \
+  product(bool, JeandleSpeculativeNullChecks, true,                          \
+          "Guard observed call argument null profiles before invocation")   \
+                                                                            \
   product(bool, JeandleDoPEA, true,                                         \
           "Run Partial Escape Analysis (PEA) in the Jeandle optimization "  \
           "pipeline")                                                       \
@@ -91,8 +97,9 @@
           "Enable lock elimination in Jeandle PEA")                         \
                                                                             \
   product(uintx, JeandleLoopStripMiningIter, 0,                             \
-          "Number of iterations between safepoint polls in strip-mined "    \
-          "counted loops (0 disables strip mining).")                       \
+          "Poll interval for strip-mined loops. Zero disables fixed "       \
+          "intervals but allows int counted loop poll elimination and "     \
+          "long counted loop splitting.")                                   \
           range(0, max_juint)                                               \
                                                                             \
 // end of JEANDLE_FLAGS

@@ -37,6 +37,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -111,8 +112,7 @@ public class TestSyncTryCatchEscape {
                 .llvmFunctionName() + "\"", 1);
         before.assertLineCount("@\"" + PEATestUtils.MethodId.of(maybeThrow)
                 .llvmFunctionName() + "\"", 1);
-        Asserts.assertTrue(before.lineCount("br i1") >= 3,
-                target + ": escape, throw and conditional-receiver branches survive");
+        assertConditionalEscapeInput(before, target, sink, maybeThrow);
         before.assertPresent("landingpad");
         Asserts.assertEquals(inputMonitors.bodyReceivers().get(0),
                 inputMonitors.bodyReceivers().get(2),
@@ -166,6 +166,35 @@ public class TestSyncTryCatchEscape {
         replayBlock.assertBefore(REF_STORE, 2, MONITOR_ENTER, 0);
         replayBlock.assertBefore(MONITOR_ENTER, 2,
                 "@\"" + PEATestUtils.MethodId.of(sink).llvmFunctionName() + "\"", 0);
+    }
+
+    private static void assertConditionalEscapeInput(PEATestUtils.IRBody body,
+                                                       Method target, Method sink,
+                                                       Method maybeThrow) {
+        String sinkOperand = "@\"" + PEATestUtils.MethodId.of(sink).llvmFunctionName() + "\"";
+        String throwOperand = "@\"" + PEATestUtils.MethodId.of(maybeThrow).llvmFunctionName() + "\"";
+        ReceiverCFG cfg = ReceiverCFG.parse(body.lines(), target);
+        String sinkBlock = cfg.blocks.entrySet().stream()
+                .filter(entry -> lineCount(entry.getValue(), sinkOperand) == 1)
+                .map(Map.Entry::getKey).findFirst().orElseThrow();
+        Asserts.assertTrue(cfg.reachesLine(sinkBlock, throwOperand),
+                target + ": escape path continues to the throwing call");
+        boolean conditionalEscape = false;
+        for (List<String> successors : cfg.successors.values()) {
+            if (successors.size() != 2) {
+                continue;
+            }
+            for (int branch = 0; branch < 2; branch++) {
+                conditionalEscape |= cfg.reachesLine(successors.get(branch), sinkOperand)
+                        && cfg.reachesLine(successors.get(1 - branch), throwOperand,
+                                Set.of(sinkBlock));
+            }
+        }
+        Asserts.assertTrue(conditionalEscape,
+                target + ": distinct paths execute or bypass the conditional escape");
+        Asserts.assertTrue(body.lines().stream()
+                        .anyMatch(line -> line.startsWith("invoke ") && line.contains(throwOperand)),
+                target + ": thrower remains a real invoke with an exceptional successor");
     }
 
     private static void assertPhysicalReplay(PEATestUtils.PEARound round,
@@ -366,12 +395,16 @@ public class TestSyncTryCatchEscape {
         }
 
         boolean reachesLine(String start, String token) {
+            return reachesLine(start, token, Set.of());
+        }
+
+        boolean reachesLine(String start, String token, Set<String> forbidden) {
             ArrayDeque<String> work = new ArrayDeque<>();
             HashSet<String> visited = new HashSet<>();
             work.add(start);
             while (!work.isEmpty()) {
                 String block = work.removeFirst();
-                if (!visited.add(block)) {
+                if (forbidden.contains(block) || !visited.add(block)) {
                     continue;
                 }
                 if (block(block).stream().anyMatch(line -> line.contains(token))) {

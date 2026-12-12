@@ -612,6 +612,7 @@ public class VectorizedMismatchTest {
                 "-Xbatch", "-XX:-TieredCompilation",
                 "-XX:+UnlockDiagnosticVMOptions", "-XX:+UseJeandleCompiler",
                 "-XX:+UseVectorizedMismatchIntrinsic",
+                "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal",
                 "-XX:+PrintFlagsFinal",
                 "-Xlog:jeandle=debug", "-XX:+JeandleDumpIR",
                 "-XX:JeandleDumpDirectory=" + dumpDirectory,

@@ -35,6 +35,9 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import compiler.jeandle.pea.PEATestUtils;
 import jdk.internal.vm.annotation.Stable;
@@ -54,6 +57,7 @@ public class TestStringIntrinsicIntegration {
                 if (input == null) throw new AssertionError("Missing compiled string helper");
                 Files.copy(input, destination);
             }
+            checkBatchDeoptimization(patch);
             ProcessTools.executeTestJava("--patch-module=java.base=" + patch,
                     "--add-exports=java.base/jdk.internal.vm.annotation=ALL-UNNAMED",
                     "-Dtest.jdk=" + System.getProperty("test.jdk"),
@@ -119,6 +123,75 @@ public class TestStringIntrinsicIntegration {
             }
         }
         System.out.println("String integration PASSED");
+    }
+
+    private static void checkBatchDeoptimization(Path patch) throws Exception {
+        Path log = Files.createTempFile("string-batch", ".xml");
+        var output = ProcessTools.executeTestJava(
+                "--patch-module=java.base=" + patch, "-Xbootclasspath/a:.",
+                "-Xmx256m", "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler",
+                "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI",
+                "-XX:+LogCompilation", "-XX:LogFile=" + log,
+                "-XX:JeandleLoopStripMiningIter=1",
+                "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal",
+                "-XX:CompileCommand=compileonly,java.lang.JeandleStringIntrinsicCaller::compareToU",
+                BatchWorker.class.getName());
+        output.shouldHaveExitValue(0);
+        String id = output.firstMatch("BATCH_REPLAY_OK id=([0-9]+)", 1);
+        Asserts.assertNotNull(id);
+        // BCI 2 is the invokestatic after the two array loads. A return
+        // poll, a guard trap or invalidation of idle code cannot satisfy it.
+        var event = Pattern.compile("<deoptimized [^>]*compile_id='" + id
+                + "'[^>]*compiler='jeandle'[^>]*>\\s*<jvms bci='2' "
+                + "method='java\\.lang\\.JeandleStringIntrinsicCaller compareToU ").matcher(Files.readString(log));
+        Asserts.assertTrue(event.find(), "Missing active comparison poll for " + id + " in " + log);
+        System.out.println("BATCH_POLL_DEOPT " + event.group());
+    }
+
+    public static class BatchWorker {
+        private static volatile boolean stop;
+
+        private static boolean inComparison(Thread worker, Method method) {
+            for (StackTraceElement frame : worker.getStackTrace()) {
+                if (frame.getClassName().equals(method.getDeclaringClass().getName())
+                        && frame.getMethodName().equals(method.getName())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static void main(String[] args) throws Exception {
+            WhiteBox wb = WhiteBox.getWhiteBox();
+            byte[] left = new byte[32 << 20];
+            byte[] right = left.clone();
+            right[right.length - 1] = 1;
+            right[right.length - 2] = 1;
+            Method method = JeandleStringIntrinsicCaller.class.getMethod("compareToU", byte[].class, byte[].class);
+            JeandleStringIntrinsicCaller.compareToU(new byte[2], new byte[2]);
+            Asserts.assertTrue(wb.enqueueMethodForCompilation(method, 4));
+            int id = (Integer) wb.getNMethod(method, false)[3];
+            FutureTask<Integer> result = new FutureTask<>(() -> {
+                int value;
+                do {
+                    value = JeandleStringIntrinsicCaller.compareToU(left, right);
+                } while (!stop && value == -257);
+                return value;
+            });
+            Thread worker = new Thread(result);
+            worker.setDaemon(true);
+            worker.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (!inComparison(worker, method)) {
+                if (result.isDone() || System.nanoTime() >= deadline) {
+                    throw new AssertionError("No active comparison");
+                }
+            }
+            Asserts.assertEquals(wb.deoptimizeMethod(method), 1);
+            stop = true;
+            Asserts.assertEquals(result.get(60, TimeUnit.SECONDS), Integer.valueOf(-257));
+            System.out.println("BATCH_REPLAY_OK id=" + id);
+        }
     }
 
     private static PEATestUtils.RunBuilder builder(boolean shape, Method[] targets,

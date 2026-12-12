@@ -50,6 +50,7 @@ import java.util.stream.Stream;
 import com.sun.management.HotSpotDiagnosticMXBean;
 
 import jdk.test.lib.Asserts;
+import jdk.test.lib.Utils;
 import jdk.test.lib.process.OutputAnalyzer;
 import jdk.test.lib.process.ProcessTools;
 import jdk.test.whitebox.WhiteBox;
@@ -57,7 +58,8 @@ import jdk.test.whitebox.WhiteBox;
 /** Shared exact runner and parser support for Jeandle PEA jtreg tests. */
 public final class PEATestUtils {
     private static final int FULL_OPTIMIZATION_LEVEL = 4;
-    private static final long COMPILE_TIMEOUT_NANOS = TimeUnit.MINUTES.toNanos(5);
+    private static final long COMPILE_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(
+            Utils.adjustTimeout(TimeUnit.MINUTES.toMillis(5)));
     private static final String COMPILED_SENTINEL = "PEA-COMPILED:";
     private static final String RESULT_SENTINEL = "PEA-RESULT:";
     private static final String CONFIGURED_TARGETS_PROPERTY =
@@ -2462,9 +2464,14 @@ public final class PEATestUtils {
             if ("new_instance".equals(callee) || "new_array".equals(callee)) {
                 return true;
             }
+            String target = statepointTarget(line, callee);
+            return target != null && LOWERED_ALLOCATION_TARGET.matcher(target).find();
+        }
+
+        private String statepointTarget(String line, String callee) {
             if (callee == null
                     || !callee.startsWith("llvm.experimental.gc.statepoint")) {
-                return false;
+                return null;
             }
 
             int calleeAt = line.indexOf("@" + callee);
@@ -2488,7 +2495,7 @@ public final class PEATestUtils {
                 throw new IllegalStateException(
                         method + ": statepoint lacks a target operand: " + line);
             }
-            return LOWERED_ALLOCATION_TARGET.matcher(operands.get(2)).find();
+            return operands.get(2);
         }
 
         private static AllocationKind allocationKind(String callee) {
@@ -2594,6 +2601,20 @@ public final class PEATestUtils {
                         + " of exact callee @" + exactCallee);
             }
             return parseDeoptBundle(method, matches.get(occurrence));
+        }
+
+        /** Parse the unique statepoint calling the named Java method. */
+        public DeoptBundle deoptBundleAtJavaStatepoint(String exactCallee) {
+            String symbol = " @\"" + exactCallee + "\"";
+            List<String> calls = callInstructions().stream()
+                    .map(CompleteCallInstruction::text)
+                    .filter(line -> {
+                        String target = statepointTarget(line, calledFunctionName(line));
+                        return target != null && target.endsWith(symbol);
+                    })
+                    .toList();
+            Asserts.assertEquals(calls.size(), 1, method + " statepoint for " + exactCallee);
+            return parseDeoptBundle(method, calls.getFirst());
         }
 
         /**
@@ -2975,9 +2996,7 @@ public final class PEATestUtils {
             if (valueType == 0 || valueType == 8) {
                 phase = requireScopePhase(method, phase, 0, "local");
                 requireOperands(method, operands, at, 2, "local value");
-                DeoptValue value = valueType == 8
-                        ? parseVORef(method, encoding, operands.get(at + 1))
-                        : parseConcreteValue(method, encoding, operands.get(at + 1));
+                DeoptValue value = parseScopeSlot(method, encoding, operands.get(at + 1));
                 if (valueType == 0 && encoding.index() != nextLocalSlot) {
                     throw invalidDeopt(method, "out-of-order local index "
                             + encoding.index() + ", expected " + nextLocalSlot);
@@ -2995,9 +3014,7 @@ public final class PEATestUtils {
             } else if (valueType == 1 || valueType == 9) {
                 phase = requireScopePhase(method, phase, 1, "stack");
                 requireOperands(method, operands, at, 2, "stack value");
-                DeoptValue value = valueType == 9
-                        ? parseVORef(method, encoding, operands.get(at + 1))
-                        : parseConcreteValue(method, encoding, operands.get(at + 1));
+                DeoptValue value = parseScopeSlot(method, encoding, operands.get(at + 1));
                 if (valueType == 1 && encoding.index() != nextStackSlot) {
                     throw invalidDeopt(method, "out-of-order stack index "
                             + encoding.index() + ", expected " + nextStackSlot);
@@ -3099,6 +3116,24 @@ public final class PEATestUtils {
                     "duplicate virtual-object id " + header.index());
         }
         return fieldAt;
+    }
+
+    // Only locals and expression-stack slots can have narrow oop encodings.
+    private static DeoptValue parseScopeSlot(
+            MethodId method, DecodedEncoding encoding, String operand) {
+        if (encoding.valueType() == 8 || encoding.valueType() == 9) {
+            return parseVORef(method, encoding, operand);
+        }
+        if (encoding.basicType() != DeoptBasicType.NARROW_OOP) {
+            return parseConcreteValue(method, encoding, operand);
+        }
+        if (!operand.startsWith("ptr addrspace(3) ")) {
+            throw invalidDeopt(method, "narrow oop slot requires a ptr addrspace(3) operand: "
+                    + operand);
+        }
+        DeoptValueKind kind = operand.equals("ptr addrspace(3) null")
+                ? DeoptValueKind.NULL : DeoptValueKind.MATERIALIZED_OOP;
+        return new DeoptValue(kind, encoding.basicType(), operand, -1);
     }
 
     private static DeoptValue parseConcreteValue(
@@ -3713,6 +3748,242 @@ public final class PEATestUtils {
     private static IllegalStateException invalidDeopt(MethodId method, String detail) {
         return new IllegalStateException(
                 "Malformed deopt bundle for " + method + ": " + detail);
+    }
+
+    /** Check two-int-field replay on the positive-trip and zero-trip paths. */
+    public static void assertIntFieldLoopReplay(IRBody original, IRBody body,
+                                                AllocationKey source,
+                                                String trips, String seed) {
+        AllocationSite originalSite = original.allocations().stream()
+                .filter(site -> site.key().equals(source)).findFirst().orElseThrow();
+        AllocationSite retainedSite = body.allocations().stream()
+                .filter(site -> site.key().equals(source)).findFirst().orElseThrow();
+        IRBlock initialization = original.blockContaining("store atomic i32 " + seed + ",", 0);
+        Map<Long, String> fields = intFieldStores(original, initialization, originalSite.result());
+        Asserts.assertEquals(fields.size(), 2, "two source int fields");
+        assertIntFieldLoopReplay(body, retainedSite.result(), trips, fields);
+    }
+
+    private static void assertIntFieldLoopReplay(IRBody body, String receiver,
+                                                 String trips, Map<Long, String> fields) {
+        String publication = "@jeandle.membar_allocation_init";
+        body.assertOccurrenceCount(publication, 2);
+        IRBlock first = body.blockContaining(publication, 0);
+        IRBlock second = body.blockContaining(publication, 1);
+        Asserts.assertNotEquals(first.label(), second.label(), "distinct replay blocks");
+        for (IRBlock replay : List.of(first, second)) {
+            replay.assertOccurrenceCount("store atomic i32", 2);
+            Asserts.assertEquals(intFieldStores(body, replay, receiver), fields,
+                    "replay preserves source field offsets and values");
+            replay.assertPresent(publication + "(ptr addrspace(1) nonnull " + receiver + ")");
+            replay.assertBefore("store atomic i32", 1, publication, 0);
+            Asserts.assertFalse(reachableFromSuccessors(body, replay.label())
+                            .contains(replay.label()),
+                    "field replay must not lie in a loop");
+        }
+        Asserts.assertFalse(reachableFromSuccessors(body, first.label()).contains(second.label())
+                        || reachableFromSuccessors(body, second.label()).contains(first.label()),
+                "entry and bypass replay must be mutually exclusive");
+
+        IRBlock guard = body.blockContaining(" = icmp sgt i32 " + trips + ", 0", 0);
+        String comparison = guard.lines().stream()
+                .filter(line -> line.contains(" = icmp sgt i32 " + trips + ", 0"))
+                .findFirst().orElseThrow().split(" = ", 2)[0];
+        guard.assertPresent("br i1 " + comparison + ",");
+        List<String> arms = guard.conditionalBranchTargets();
+        Set<String> positive = reachableBlocks(body, arms.get(0));
+        Set<String> zero = reachableBlocks(body, arms.get(1));
+        IRBlock entry = positive.contains(first.label()) ? first : second;
+        IRBlock bypass = entry == first ? second : first;
+        Asserts.assertTrue(positive.contains(entry.label())
+                        && !positive.contains(bypass.label())
+                        && zero.contains(bypass.label()) && !zero.contains(entry.label()),
+                "trip guard selects exactly its entry or zero-trip replay");
+        String header = entry.unconditionalBranchTarget();
+        Asserts.assertTrue(reachableFromSuccessors(body, header).contains(header),
+                "entry replay leads directly to a cyclic loop header");
+        Asserts.assertFalse(reachableBlocks(body, bypass.label()).contains(header),
+                "zero-trip replay bypasses the loop");
+        Asserts.assertFalse(reachableBlocks(body, arms.get(0), entry.label()).contains(header),
+                "every positive-trip path to the loop header must cross entry replay");
+        String continuation = bypass.unconditionalBranchTarget();
+        Asserts.assertFalse(reachableBlocks(body, arms.get(1), bypass.label())
+                        .contains(continuation),
+                "every zero-trip path to its continuation must cross bypass replay");
+    }
+
+    private static Map<Long, String> intFieldStores(IRBody body, IRBlock block,
+                                                   String receiver) {
+        Pattern address = Pattern.compile("^(%[-A-Za-z$._0-9]+) = getelementptr "
+                + "(?:inbounds )?(?:nuw )?i8, ptr addrspace\\(1\\) "
+                + Pattern.quote(receiver) + ", i64 ([0-9]+)$");
+        Map<String, Long> offsets = new HashMap<>();
+        for (String line : body.lines()) {
+            Matcher match = address.matcher(line);
+            if (match.matches()) {
+                offsets.put(match.group(1), Long.parseLong(match.group(2)));
+            }
+        }
+        Pattern store = Pattern.compile("^store atomic i32 ([^,]+), ptr addrspace\\(1\\) "
+                + "(%[-A-Za-z$._0-9]+) unordered, align [0-9]+$");
+        Map<Long, String> fields = new HashMap<>();
+        for (String line : block.lines()) {
+            Matcher match = store.matcher(line);
+            if (match.matches() && offsets.containsKey(match.group(2))) {
+                Long offset = offsets.get(match.group(2));
+                Asserts.assertTrue(fields.putIfAbsent(offset, match.group(1)) == null,
+                        "one store per replay field offset");
+            }
+        }
+        return fields;
+    }
+
+    private static Set<String> reachableFromSuccessors(IRBody body, String label) {
+        Set<String> reachable = new HashSet<>();
+        for (String successor : replaySuccessors(body.blockByLabel(label))) {
+            reachable.addAll(reachableBlocks(body, successor));
+        }
+        return reachable;
+    }
+
+    private static Set<String> reachableBlocks(IRBody body, String start) {
+        return reachableBlocks(body, start, null);
+    }
+
+    private static Set<String> reachableBlocks(IRBody body, String start, String excluded) {
+        Set<String> reachable = new HashSet<>();
+        ArrayList<String> pending = new ArrayList<>(List.of(start));
+        for (int next = 0; next < pending.size(); next++) {
+            String label = pending.get(next);
+            if (!label.equals(excluded) && reachable.add(label)) {
+                pending.addAll(replaySuccessors(body.blockByLabel(label)));
+            }
+        }
+        return reachable;
+    }
+
+    private static List<String> replaySuccessors(IRBlock block) {
+        String last = block.lines().get(block.lines().size() - 1);
+        if (last.startsWith("br i1 ")) {
+            return block.conditionalBranchTargets();
+        }
+        if (last.startsWith("br label ")) {
+            return List.of(block.unconditionalBranchTarget());
+        }
+        if (last.startsWith("to label ")) {
+            ArrayList<String> destinations = new ArrayList<>();
+            Matcher destination = LLVM_LABEL_REFERENCE.matcher(last);
+            while (destination.find()) {
+                destinations.add("%" + destination.group(1));
+            }
+            Asserts.assertEquals(destinations.size(), 2, "complete invoke destinations");
+            return destinations;
+        }
+        if (last.startsWith("ret ") || last.equals("unreachable") || last.startsWith("resume ")) {
+            return List.of();
+        }
+        throw new IllegalStateException("Unsupported replay CFG terminator: " + last);
+    }
+
+    /** Bounded positive and negative probes for the loop replay oracle. */
+    public static void assertLoopReplayParserContracts() throws ReflectiveOperationException {
+        MethodId method = MethodId.of(PEATestUtils.class.getMethod("assertLoopReplayParserContracts"));
+        String valid = """
+                entry:
+                %left = getelementptr inbounds nuw i8, ptr addrspace(1) %box, i64 12
+                %right = getelementptr inbounds nuw i8, ptr addrspace(1) %box, i64 16
+                %positive = icmp sgt i32 %trips, 0
+                br i1 %positive, label %enter, label %zero
+                enter:
+                store atomic i32 %seed, ptr addrspace(1) %left unordered, align 4
+                store atomic i32 1, ptr addrspace(1) %right unordered, align 4
+                call hotspotcc void @jeandle.membar_allocation_init(ptr addrspace(1) nonnull %box)
+                br label %header
+                header:
+                br i1 %again, label %header, label %exit
+                zero:
+                store atomic i32 %seed, ptr addrspace(1) %left unordered, align 4
+                store atomic i32 1, ptr addrspace(1) %right unordered, align 4
+                call hotspotcc void @jeandle.membar_allocation_init(ptr addrspace(1) nonnull %box)
+                br label %exit
+                exit:
+                ret void
+                """;
+        Map<Long, String> fields = Map.of(12L, "%seed", 16L, "1");
+        assertIntFieldLoopReplay(replayFixture(method, valid), "%box", "%trips", fields);
+        Map<String, String> invalid = Map.ofEntries(
+                Map.entry("missing publication", valid.replaceFirst(
+                        "call hotspotcc void @jeandle\\.membar_allocation_init[^\\n]+", "")),
+                Map.entry("duplicate publication", valid.replace("br label %header",
+                        "call hotspotcc void @jeandle.membar_allocation_init"
+                                + "(ptr addrspace(1) nonnull %box)\nbr label %header")),
+                Map.entry("missing field", valid.replaceFirst(
+                        "store atomic i32 1,[^\\n]+", "")),
+                Map.entry("wrong field value", valid.replace("store atomic i32 %seed,",
+                        "store atomic i32 0,")),
+                Map.entry("wrong receiver", valid.replace("nonnull %box)", "nonnull %other)")),
+                Map.entry("wrong field receiver", valid.replace("%box, i64 16", "%other, i64 16")),
+                Map.entry("duplicate offset", valid.replace("i64 16", "i64 12")),
+                Map.entry("replay on both arms", valid.replace("br label %exit", "br label %enter")),
+                Map.entry("replay in loop", valid.replace("label %header, label %exit",
+                        "label %enter, label %exit")),
+                Map.entry("swapped trip arms", valid.replace("label %enter, label %zero",
+                        "label %zero, label %enter")),
+                Map.entry("skipped entry replay", valid.replace("label %enter, label %zero",
+                        "label %dispatch, label %zero").replace("enter:\n",
+                                "dispatch:\nbr i1 %skip, label %header, label %enter\nenter:\n")),
+                Map.entry("skipped zero-trip replay", valid.replace("label %enter, label %zero",
+                        "label %enter, label %dispatch").replace("enter:\n",
+                                "dispatch:\nbr i1 %skip, label %exit, label %zero\nenter:\n")),
+                Map.entry("malformed branch", valid.replace("br i1 %again, label %header, label %exit",
+                        "br i1 %again, label %header")));
+        for (Map.Entry<String, String> probe : invalid.entrySet()) {
+            boolean rejected = false;
+            try {
+                assertIntFieldLoopReplay(replayFixture(method, probe.getValue()),
+                        "%box", "%trips", fields);
+            } catch (RuntimeException expected) {
+                rejected = true;
+            }
+            Asserts.assertTrue(rejected, "loop replay oracle must reject " + probe.getKey());
+        }
+    }
+
+    private static IRBody replayFixture(MethodId method, String text) {
+        return new IRBody(method, text.lines().map(String::strip)
+                .filter(line -> !line.isEmpty()).toList());
+    }
+
+    /** Check the final widened guard for two accesses to a four-element int array. */
+    public static void assertMergedIntArrayBounds(IRBody body, String consumer) {
+        IRBlock guard = body.blockContaining(" = or i32", 0);
+        Matcher combined = Pattern.compile(
+                "(%[-A-Za-z$._0-9]+) = or i32 (%[01]), (%[01])")
+                .matcher(String.join("\n", guard.lines()));
+        Asserts.assertTrue(combined.find(), body.methodId() + ": combined index guard");
+        Asserts.assertNotEquals(combined.group(2), combined.group(3),
+                body.methodId() + ": both distinct index parameters contribute");
+        Matcher comparison = Pattern.compile("(%[-A-Za-z$._0-9]+) = icmp ult i32 "
+                + Pattern.quote(combined.group(1)) + ", 4")
+                .matcher(String.join("\n", guard.lines()));
+        Asserts.assertTrue(comparison.find(), body.methodId() + ": combined unsigned bound");
+        guard.assertPresent("br i1 " + comparison.group(1) + ",");
+        IRBlock success = body.blockContaining(consumer, 0);
+        IRBlock failure = body.blockContaining("@__llvm_deoptimize", 0);
+        List<String> edges = guard.conditionalBranchTargets();
+        Asserts.assertEquals(edges, List.of(success.label(), failure.label()),
+                body.methodId() + ": merged guard selects replay or original failure");
+        body.assertOccurrenceCount("@__llvm_deoptimize", 1);
+        failure.assertAbsent("store atomic");
+        failure.assertAbsent("load atomic");
+        failure.assertPresent("i32 -139, i32 -26");
+        failure.assertPresent("\"deopt\"(i64 1, i32 26, i32 26");
+        success.assertOccurrenceCount("store atomic i32", 5);
+        for (int replay = 0; replay < 4; replay++) {
+            success.assertBefore("store atomic i32", replay, "load atomic i32", 0);
+        }
+        success.assertBefore("load atomic i32", 0, "store atomic i32", 4);
+        success.assertBefore("store atomic i32", 4, consumer, 0);
     }
 
     /** One labeled LLVM basic block with occurrence-aware assertions. */

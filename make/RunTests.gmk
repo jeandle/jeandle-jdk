@@ -589,6 +589,25 @@ define SetupRunMicroTestBody
   # Current tests needs to open java.io
   $1_MICRO_JAVA_OPTIONS += --add-opens=java.base/java.io=ALL-UNNAMED
 
+  # JMH chooses Blackhole mode in the controller before it starts any forks.
+  # Jeandle needs the Java consumer, including for comparisons with C2.
+  ifneq ($$(or $$(findstring jeandle,$$($1_TEST_NAME)), $$(findstring Jeandle,$$($1_TEST_NAME)), \
+      $$(findstring shortosr,$$($1_TEST_NAME)), $$(findstring ShortOSR,$$($1_TEST_NAME))), )
+    ifeq ($$(filter -Djmh.blackhole.mode=%, $$($1_MICRO_JAVA_OPTIONS)), )
+      $1_MICRO_JAVA_OPTIONS += -Djmh.blackhole.mode=FULL_DONTINLINE
+    endif
+    # Only Short OSR requests -Xbootclasspath/a:whitebox.jar in @Fork.
+    # Stage the jar for mixed selections without changing other forks' CDS.
+    $1_MICRO_WHITEBOX := $$(wildcard $$(dir $$($1_MICRO_BENCHMARKS_JAR))whitebox.jar)
+    ifneq ($$($1_MICRO_WHITEBOX), )
+      $1_MICRO_SETUP := $$(CP) $$($1_MICRO_WHITEBOX) $$($1_TEST_SUPPORT_DIR)/ && cd $$($1_TEST_SUPPORT_DIR) &&
+    endif
+    # Propagate setup and measurement failures to the test result.
+    ifeq ($$(filter -foe, $$(MICRO_OPTIONS)), )
+      $1_MICRO_BASIC_OPTIONS += -foe true
+    endif
+  endif
+
   # Save output as JSON or CSV file
   ifneq ($$(MICRO_RESULTS_FORMAT), )
     $1_MICRO_BASIC_OPTIONS += -rf $$(MICRO_RESULTS_FORMAT)
@@ -625,7 +644,7 @@ define SetupRunMicroTestBody
 	$$(call LogWarn, Running test '$$($1_TEST)')
 	$$(call MakeDir, $$($1_TEST_RESULTS_DIR) $$($1_TEST_SUPPORT_DIR))
 	$$(call ExecuteWithLog, $$($1_TEST_SUPPORT_DIR)/micro, ( \
-	    $$(FIXPATH) $$($1_MICRO_TEST_JDK)/bin/java $$($1_MICRO_JAVA_OPTIONS) \
+	    $$($1_MICRO_SETUP) $$(FIXPATH) $$($1_MICRO_TEST_JDK)/bin/java $$($1_MICRO_JAVA_OPTIONS) \
 	        -jar $$($1_MICRO_BENCHMARKS_JAR) \
 	        $$($1_MICRO_ITER) $$($1_MICRO_FORK) $$($1_MICRO_TIME) \
 	        $$($1_MICRO_WARMUP_ITER) $$($1_MICRO_WARMUP_TIME) \

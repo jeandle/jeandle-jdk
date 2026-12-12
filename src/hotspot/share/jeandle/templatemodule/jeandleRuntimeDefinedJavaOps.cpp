@@ -25,12 +25,14 @@
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #if defined(RISCV64)
 #include "llvm/IR/IntrinsicsRISCV.h"
 #endif
 
 #include "jeandle/templatemodule/jeandleRuntimeDefinedJavaOps.hpp"
 #include "jeandle/jeandleRuntimeRoutine.hpp"
+#include "jeandle/jeandleIntrinsicLowering.hpp"
 #include "jeandle/jeandleRegister.hpp"
 #include "jeandle/jeandleUtils.hpp"
 #include "jeandle/jeandleCompiledCall.hpp"
@@ -94,6 +96,8 @@ llvm::OperandBundleDef create_empty_deopt_bundle() {
 }
 
 DEF_JAVA_OP(current_thread, 0, llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace))
+  func->addRetAttr(llvm::Attribute::NonNull);
+  func->addRetAttr(llvm::Attribute::NoUndef);
   llvm::NamedMDNode* thread_register = template_module.getNamedMetadata(llvm::jeandle::Metadata::CurrentThread);
   assert(thread_register != nullptr, "current_thread metadata must exist");
   llvm::Value* read_register_args[] = {llvm::MetadataAsValue::get(context, thread_register->getOperand(0))};
@@ -608,8 +612,11 @@ DEF_JAVA_OP(safepoint_poll, 1, llvm::Type::getVoidTy(context))
   llvm::Value* poll_word_ptr = ir_builder.CreateIntToPtr(ir_builder.getInt64((uint64_t)JavaThread::polling_word_offset()),
                                                          llvm::PointerType::get(context, llvm::jeandle::AddrSpace::TLSAddrSpace));
   // Do poll.
-  llvm::Value* poll_word = ir_builder.CreateLoad(intptr_type, poll_word_ptr, true /* is_volatile */);
-  llvm::Value* masked = ir_builder.CreateAnd(poll_word, llvm::ConstantInt::get(intptr_type, SafepointMechanism::poll_bit()));
+  llvm::LoadInst* poll_word = ir_builder.CreateLoad(intptr_type, poll_word_ptr, true /* is_volatile */);
+  llvm::Constant* poll_bit = llvm::ConstantInt::get(intptr_type, SafepointMechanism::poll_bit());
+  poll_word->setMetadata(llvm::jeandle::Metadata::PollWord,
+                         llvm::MDNode::get(context, llvm::ConstantAsMetadata::get(poll_bit)));
+  llvm::Value* masked = ir_builder.CreateAnd(poll_word, poll_bit);
   llvm::Value* need_safepoint = ir_builder.CreateICmpNE(masked, llvm::ConstantInt::get(intptr_type, 0));
   llvm::MDNode* weights = llvm::MDBuilder(context).createBranchWeights(1, 9999, /* IsExpected */ true);
   ir_builder.CreateCondBr(need_safepoint, do_safepoint_block, return_block, weights);
@@ -745,7 +752,10 @@ JAVA_OP_END
 // whose exact Klass is unavailable.
 DEF_JAVA_OP(get_class, 1, llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))  // obj (receiver)
+  func->addParamAttr(0, llvm::Attribute::NonNull);
+  func->addParamAttr(0, llvm::Attribute::NoUndef);
   func->addRetAttr(llvm::Attribute::NonNull);
+  func->addRetAttr(llvm::Attribute::NoUndef);
   llvm::Value* obj = func->getArg(0);
   // Step 1: load klass pointer from object header
   llvm::Function* load_klass_func = template_module.getFunction("jeandle.load_klass");
@@ -764,10 +774,12 @@ DEF_JAVA_OP(get_class, 1, llvm::PointerType::get(context, llvm::jeandle::AddrSpa
   llvm::Value* mirror_offset = ir_builder.CreateLoad(ir_builder.getInt32Ty(), mirror_offset_gv);
   llvm::Value* oop_handle_addr = ir_builder.CreateInBoundsGEP(ir_builder.getInt8Ty(), klass, mirror_offset);
   llvm::Type* c_heap_ptr_ty = llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace);
-  llvm::Value* oop_handle = ir_builder.CreateLoad(c_heap_ptr_ty, oop_handle_addr);
+  llvm::LoadInst* oop_handle = ir_builder.CreateLoad(c_heap_ptr_ty, oop_handle_addr);
+  attach_non_null_load_metadata(oop_handle);
   // Step 3: dereference OopHandle to get the actual mirror oop in the Java heap
   llvm::Type* mirror_ty = llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace);
-  llvm::Value* mirror = ir_builder.CreateLoad(mirror_ty, oop_handle);
+  llvm::LoadInst* mirror = ir_builder.CreateLoad(mirror_ty, oop_handle);
+  attach_non_null_load_metadata(mirror);
   ir_builder.CreateRet(mirror);
 JAVA_OP_END
 
@@ -817,18 +829,26 @@ static void store_native_handle(llvm::IRBuilder<>& builder, llvm::Module& module
   store->setAlignment(llvm::Align(HeapWordSize));
 }
 
+static void return_thread_oop(llvm::Function* func, llvm::IRBuilder<>& builder,
+                              llvm::Module& module, ByteSize offset) {
+  func->addRetAttr(llvm::Attribute::NonNull);
+  func->addRetAttr(llvm::Attribute::NoUndef);
+  llvm::Value* thread = current_java_thread(builder, module);
+  llvm::Value* handle = thread_oop_handle(builder, thread, offset);
+  attach_non_null_load_metadata(llvm::cast<llvm::LoadInst>(handle));
+  llvm::Value* thread_oop = load_native_handle(builder, handle);
+  attach_non_null_load_metadata(llvm::cast<llvm::LoadInst>(thread_oop));
+  builder.CreateRet(thread_oop);
+}
+
 DEF_JAVA_OP(current_thread_obj, 1,
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
-  llvm::Value* thread = current_java_thread(ir_builder, template_module);
-  ir_builder.CreateRet(load_native_handle(ir_builder,
-      thread_oop_handle(ir_builder, thread, JavaThread::vthread_offset())));
+  return_thread_oop(func, ir_builder, template_module, JavaThread::vthread_offset());
 JAVA_OP_END
 
 DEF_JAVA_OP(current_carrier_thread_obj, 1,
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
-  llvm::Value* thread = current_java_thread(ir_builder, template_module);
-  ir_builder.CreateRet(load_native_handle(ir_builder,
-      thread_oop_handle(ir_builder, thread, JavaThread::threadObj_offset())));
+  return_thread_oop(func, ir_builder, template_module, JavaThread::threadObj_offset());
 JAVA_OP_END
 
 DEF_JAVA_OP(scoped_value_cache, 1,
@@ -870,6 +890,8 @@ JAVA_OP_END
 DEF_JAVA_OP(reference_refers_to, 1, llvm::Type::getInt32Ty(context),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),  // reference (this)
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))  // obj
+  func->addParamAttr(0, llvm::Attribute::NonNull);
+  func->addParamAttr(0, llvm::Attribute::NoUndef);
   llvm::Value* ref_obj    = func->getArg(0);
   llvm::Value* compare_to = func->getArg(1);
   llvm::GlobalVariable* offset_gv = template_module.getGlobalVariable("java_lang_ref_Reference.referent_offset", /*AllowInternal=*/true);
@@ -909,6 +931,8 @@ JAVA_OP_END
 DEF_JAVA_OP(reference_get, 1,
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
+  func->addParamAttr(0, llvm::Attribute::NonNull);
+  func->addParamAttr(0, llvm::Attribute::NoUndef);
   llvm::Value* ref_obj = func->getArg(0);
   llvm::GlobalVariable* offset_gv = template_module.getGlobalVariable("java_lang_ref_Reference.referent_offset", /*AllowInternal=*/true);
   if (!offset_gv) {
@@ -956,6 +980,8 @@ JAVA_OP_END
 // receiver and replayed its state; phase 1 expands the mark-word access later.
 DEF_JAVA_OP(hashcode_fast, 1, llvm::Type::getInt32Ty(context),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))
+  func->addParamAttr(0, llvm::Attribute::NonNull);
+  func->addParamAttr(0, llvm::Attribute::NoUndef);
   llvm::Value* obj = func->getArg(0);
 
   llvm::IntegerType* mark_ty = ir_builder.getIntNTy(sizeof(uintptr_t) * 8);
@@ -1062,6 +1088,8 @@ DEF_JAVA_OP(decode_heap_oop, 9, llvm::PointerType::get(context, llvm::jeandle::A
 JAVA_OP_END
 
 DEF_JAVA_OP(encode_klass, 1, llvm::Type::getInt32Ty(context), llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace))
+  func->addParamAttr(0, llvm::Attribute::NonNull);
+  func->addParamAttr(0, llvm::Attribute::NoUndef);
   llvm::Value* klass_ptr = func->getArg(0);
   llvm::Value* wide = ir_builder.CreatePtrToInt(klass_ptr, llvm::Type::getInt64Ty(context));
 
@@ -1080,6 +1108,8 @@ DEF_JAVA_OP(encode_klass, 1, llvm::Type::getInt32Ty(context), llvm::PointerType:
 JAVA_OP_END
 
 DEF_JAVA_OP(decode_klass, 1, llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace), llvm::Type::getInt32Ty(context))
+  func->addRetAttr(llvm::Attribute::NonNull);
+  func->addRetAttr(llvm::Attribute::NoUndef);
   llvm::Value* narrow_klass = func->getArg(0);
   llvm::Value* wide = ir_builder.CreateZExt(narrow_klass, llvm::Type::getInt64Ty(context));
 
@@ -1168,6 +1198,10 @@ DEF_JAVA_OP(clone_payload, 1, llvm::Type::getVoidTy(context),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),
             llvm::Type::getInt64Ty(context), llvm::Type::getInt64Ty(context),
             llvm::Type::getInt1Ty(context))
+  func->addParamAttr(0, llvm::Attribute::NonNull);
+  func->addParamAttr(0, llvm::Attribute::NoUndef);
+  func->addParamAttr(2, llvm::Attribute::NonNull);
+  func->addParamAttr(2, llvm::Attribute::NoUndef);
   llvm::Value* src = func->getArg(0);
   llvm::Value* src_offset = func->getArg(1);
   llvm::Value* dst = func->getArg(2);
@@ -1237,6 +1271,12 @@ bool RuntimeDefinedJavaOps::define_all(llvm::Module& template_module) {
   define_card_table_barrier(template_module);
   define_pre_barrier(template_module);
   define_pre_barrier_loaded(template_module);
+  if (!UseG1GC || !UseCompressedOops) {
+    if (llvm::Function* barrier = template_module.getFunction("jeandle.g1_pre_barrier_loaded_narrow")) {
+      llvm::removeFromUsedLists(template_module, [barrier](llvm::Constant* value) { return value == barrier; });
+      barrier->eraseFromParent();
+    }
+  }
   define_post_barrier(template_module);
   define_get_class(template_module);
   define_current_thread_obj(template_module);
@@ -1437,6 +1477,7 @@ void RuntimeDefinedJavaOps::define_global_variables(llvm::Module& template_modul
   define_global("G1BarrierSetRuntime.write_ref_field_pre_entry",    int64_type, static_cast<uint64_t>(p2i(CAST_FROM_FN_PTR(address, G1BarrierSetRuntime::write_ref_field_pre_entry))));
   define_global("G1BarrierSetRuntime.write_ref_field_post_entry",   int64_type, static_cast<uint64_t>(p2i(CAST_FROM_FN_PTR(address, G1BarrierSetRuntime::write_ref_field_post_entry))));
   define_global("SharedRuntime.complete_monitor_unlocking_C",       int64_type, static_cast<uint64_t>(p2i(CAST_FROM_FN_PTR(address, SharedRuntime::complete_monitor_unlocking_C))));
+  define_global("Jeandle.string_equals_batch",                     int64_type, JeandleIntrinsicLowering::string_comparison_batch(true));
   // Linear fallback of the string-indexOf kernel; the kernel calls it
   // through this baked absolute address (see template.ll).
   define_global("JeandleRuntimeRoutine.string_indexof_linear",      int64_type, static_cast<uint64_t>(p2i(CAST_FROM_FN_PTR(address, JeandleRuntimeRoutine::string_indexof_linear))));

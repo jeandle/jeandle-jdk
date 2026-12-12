@@ -28,6 +28,7 @@
 #include "llvm/IR/Jeandle/GCStrategy.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -2591,8 +2592,8 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
     BasicType memory_type = desc.type;
     if (UseCompressedOops) {
       memory_type = T_NARROWOOP;
-      value = builder.CreateAddrSpaceCast(
-          value, JeandleType::java2llvm(memory_type, context));
+      value = llvm::jeandle::createOopCast(
+          builder, value, JeandleType::java2llvm(memory_type, context));
     }
     _interp->store_to_address(address, value, memory_type, ordering);
   } else {
@@ -2606,8 +2607,8 @@ bool JeandleIntrinsicLowering::lower_unsafe_memory_access(
       load->setName("unsafe_get_ref_raw");
     }
     if (memory_type == T_NARROWOOP) {
-      result = builder.CreateAddrSpaceCast(
-          result, result_type, "unsafe_get_ref");
+      result = llvm::jeandle::createOopCast(
+          builder, result, result_type, "unsafe_get_ref");
     }
     _interp->_jvm->push(desc.type, result);
   }
@@ -2665,7 +2666,7 @@ llvm::Value* JeandleIntrinsicLowering::emit_unsafe_direct_atomic(
 
   auto to_storage = [&](llvm::Value* operand) -> llvm::Value* {
     if (desc.type == T_OBJECT) {
-      return builder.CreateAddrSpaceCast(operand, storage_type);
+      return llvm::jeandle::createOopCast(builder, operand, storage_type);
     }
     return builder.CreateIntCast(operand, storage_type, true);
   };
@@ -2695,7 +2696,7 @@ llvm::Value* JeandleIntrinsicLowering::emit_unsafe_direct_atomic(
 
   llvm::Type* result_type = JeandleType::java2llvm(desc.type, context);
   if (desc.type == T_OBJECT) {
-    return builder.CreateAddrSpaceCast(result, result_type);
+    return llvm::jeandle::createOopCast(builder, result, result_type);
   }
   return builder.CreateIntCast(result, result_type, true, "unsafe_atomic_old");
 }
@@ -2968,6 +2969,7 @@ llvm::CallBase* JeandleIntrinsicLowering::emit_callsite(llvm::FunctionCallee cal
     site->setDoesNotThrow();
     apply_memory_attr(site, attrs);
   }
+  RETURN_ON_JEANDLE_ERROR(nullptr);
   annotate_call(site, attrs, is_gc_leaf_entry);
   if (_target != nullptr && site->getType()->isPointerTy()) {
     attach_java_klass_ret_attr(site,
@@ -3683,8 +3685,8 @@ llvm::Value* JeandleIntrinsicLowering::load_instance_object_field(
   llvm::Value* value = _interp->load_from_address(
       field_addr, ref_type, llvm::AtomicOrdering::Unordered);
   if (ref_type == T_NARROWOOP) {
-    value = builder.CreateAddrSpaceCast(
-        value, JeandleType::java2llvm(T_OBJECT, *_interp->_context), name);
+    value = llvm::jeandle::createOopCast(
+          builder, value, JeandleType::java2llvm(T_OBJECT, *_interp->_context), name);
   }
   return value;
 }
@@ -4643,6 +4645,7 @@ bool JeandleIntrinsicLowering::lower_java_op(const char* java_op_name,
   }
 
   llvm::CallBase* site = emit_callsite(java_op, llvm::CallingConv::Hotspot_JIT, args, attrs);
+  RETURN_ON_JEANDLE_ERROR(true);
 
   const BasicType result_type =
       JeandleType::actual2computational(sig->return_type()->basic_type());
@@ -5551,6 +5554,8 @@ bool JeandleIntrinsicLowering::lower_new_array() {
                      /*uninitialized=*/builder.getFalse(),
                      /*defer_initialization_membar=*/builder.getFalse()},
                     fast_attrs);
+  RETURN_ON_JEANDLE_ERROR(true);
+  attach_allocation_result_attrs(fast_call);
   // emit_callsite with exception edge moves builder to a new normal_dest block.
   builder.CreateBr(merge_bb);
   llvm::BasicBlock* fast_normal_bb = builder.GetInsertBlock();
@@ -5567,6 +5572,8 @@ bool JeandleIntrinsicLowering::lower_new_array() {
       JeandleRuntimeRoutine::new_array_from_mirror_callee(m),
       llvm::CallingConv::Hotspot_JIT,
       {mirror, length, current_thread}, slow_attrs);
+  RETURN_ON_JEANDLE_ERROR(true);
+  attach_allocation_result_attrs(slow_call);
   builder.CreateBr(merge_bb);
   llvm::BasicBlock* slow_normal_bb = builder.GetInsertBlock();
 
@@ -5935,9 +5942,8 @@ bool JeandleIntrinsicLowering::lower_unsafe_allocate_instance() {
   llvm::CallBase* result = emit_callsite(
       new_instance_op, llvm::CallingConv::Hotspot_JIT,
       {klass, size_in_bytes, needs_slow_path}, allocation_attrs);
-  // A successful Java allocation is never null. Preserve that fact for
-  // consumers such as conservative Unsafe reference-base nullability checks.
-  result->addRetAttr(llvm::Attribute::NonNull);
+  RETURN_ON_JEANDLE_ERROR(true);
+  attach_allocation_result_attrs(result);
 
   _interp->_jvm->apush(result);
   return true;
@@ -6020,7 +6026,7 @@ bool JeandleIntrinsicLowering::lower_vectorized_mismatch() {
 
     // Tier 2: inline 128-bit vector IR up to the platform medium limit.
     b.SetInsertPoint(medium_bb);
-    medium_result = emit_vectorized_mismatch_medium(a_addr, b_addr, byte_length, scale64);
+    medium_result = emit_vectorized_mismatch_medium(a_addr, b_addr, byte_length, scale64, medium_path_limit);
     medium_done_bb = b.GetInsertBlock();
     b.CreateBr(done_bb);
   } else {
@@ -6190,10 +6196,8 @@ llvm::Value* JeandleIntrinsicLowering::emit_vectorized_mismatch_small(
 }
 
 llvm::Value* JeandleIntrinsicLowering::emit_vectorized_mismatch_medium(
-    llvm::Value* a_addr, llvm::Value* b_addr, llvm::Value* byte_length, llvm::Value* scale) {
-
-  // We are generating a loop that does not have any safepoint.
-  _interp->_module.getOrInsertNamedMetadata(llvm::jeandle::Metadata::SkipSafepointCoverageVerifier);
+    llvm::Value* a_addr, llvm::Value* b_addr, llvm::Value* byte_length, llvm::Value* scale,
+    uint64_t medium_path_limit) {
 
   llvm::LLVMContext& ctx = *_interp->_context;
   llvm::IRBuilder<>& b = _interp->_ir_builder;
@@ -6205,34 +6209,41 @@ llvm::Value* JeandleIntrinsicLowering::emit_vectorized_mismatch_medium(
   llvm::Type* vec_ty = llvm::FixedVectorType::get(i8, vector_bytes);
   llvm::Function* f = _interp->_llvm_func;
 
-  llvm::BasicBlock* pred = b.GetInsertBlock();
-  llvm::BasicBlock* head = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_head", f);
   llvm::BasicBlock* hit = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_hit", f);
-  llvm::BasicBlock* matched = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_matched", f);
-  llvm::BasicBlock* advance = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_advance", f);
   llvm::BasicBlock* done = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_done", f);
-
-  // The final vector load starts at byte_length - 16. When the range is not a
-  // multiple of 16, this overlaps the preceding load and covers the tail
-  // without an out-of-bounds access or a scalar cleanup loop.
-  llvm::Value* last_start = b.CreateSub(
-      byte_length, llvm::ConstantInt::get(i64, vector_bytes),
-      "mismatch_inline_vector_last_start");
-  b.CreateBr(head);
-
-  // Compare one 16-byte window and reduce the per-byte comparison to a mask.
-  b.SetInsertPoint(head);
-  llvm::PHINode* pos = b.CreatePHI(i64, 2, "mismatch_inline_vector_pos");
-  pos->addIncoming(llvm::ConstantInt::get(i64, 0), pred);
-  llvm::Value* a_ptr = b.CreateGEP(i8, a_addr, pos, "mismatch_inline_vector_a_addr");
-  llvm::Value* b_ptr = b.CreateGEP(i8, b_addr, pos, "mismatch_inline_vector_b_addr");
-  llvm::Value* va = b.CreateAlignedLoad(vec_ty, a_ptr, llvm::Align(1),
-                                        "mismatch_inline_vector_a");
-  llvm::Value* vb = b.CreateAlignedLoad(vec_ty, b_ptr, llvm::Align(1),
-                                        "mismatch_inline_vector_b");
-  llvm::Value* byte_diff = b.CreateICmpNE(va, vb, "mismatch_inline_vector_diff");
-  llvm::Value* mask = b.CreateBitCast(byte_diff, i16, "mismatch_inline_vector_mask");
-  b.CreateCondBr(b.CreateICmpNE(mask, llvm::ConstantInt::get(i16, 0)), hit, matched);
+  const unsigned windows = checked_cast<unsigned>((medium_path_limit + vector_bytes - 1) / vector_bytes);
+  llvm::PHINode* pos = llvm::PHINode::Create(i64, windows, "mismatch_inline_vector_pos", hit);
+  llvm::PHINode* mask = llvm::PHINode::Create(i16, windows, "mismatch_inline_vector_mask", hit);
+  llvm::PHINode* result = llvm::PHINode::Create(i32, windows + 1, "mismatch_inline_vector_result", done);
+  llvm::Value* last_start = b.CreateSub(byte_length, b.getInt64(vector_bytes));
+  // The medium tier spans two windows on x86 and at most one SVE vector on
+  // AArch64. Compare the final overlapping window without reading past it.
+  for (unsigned index = 0; index < windows; ++index) {
+    llvm::BasicBlock* load = b.GetInsertBlock();
+    llvm::Value* sequential = b.getInt64(index * vector_bytes);
+    llvm::Value* offset = index == 0 ? sequential
+                                     : b.CreateBinaryIntrinsic(llvm::Intrinsic::umin, sequential, last_start);
+    llvm::Value* a_ptr = b.CreateGEP(i8, a_addr, offset);
+    llvm::Value* b_ptr = b.CreateGEP(i8, b_addr, offset);
+    llvm::Value* va = b.CreateAlignedLoad(vec_ty, a_ptr, llvm::Align(1), "mismatch_inline_vector_a");
+    llvm::Value* vb = b.CreateAlignedLoad(vec_ty, b_ptr, llvm::Align(1), "mismatch_inline_vector_b");
+    llvm::Value* bits = b.CreateBitCast(b.CreateICmpNE(va, vb), i16);
+    pos->addIncoming(offset, load);
+    mask->addIncoming(bits, load);
+    llvm::Value* different = b.CreateICmpNE(bits, b.getInt16(0));
+    if (index + 1 == windows) {
+      b.CreateCondBr(different, hit, done);
+      result->addIncoming(b.getInt32(-1), load);
+    } else {
+      llvm::BasicBlock* matched = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_matched", f);
+      llvm::BasicBlock* next = llvm::BasicBlock::Create(ctx, "mismatch_inline_vector_next", f);
+      b.CreateCondBr(different, hit, matched);
+      b.SetInsertPoint(matched);
+      b.CreateCondBr(b.CreateICmpUGE(sequential, last_start), done, next);
+      result->addIncoming(b.getInt32(-1), matched);
+      b.SetInsertPoint(next);
+    }
+  }
 
   // Each bit in the mask represents one byte. cttz therefore gives the first
   // differing byte directly.
@@ -6245,27 +6256,8 @@ llvm::Value* JeandleIntrinsicLowering::emit_vectorized_mismatch_medium(
                                               "mismatch_inline_vector_element_index");
   b.CreateBr(done);
 
-  // Reaching last_start means the entire byte range has been compared.
-  b.SetInsertPoint(matched);
-  b.CreateCondBr(b.CreateICmpEQ(pos, last_start), done, advance);
-
-  // Advance normally when another full vector fits. Otherwise compare the
-  // overlapping final window at last_start.
-  b.SetInsertPoint(advance);
-  llvm::Value* sequential = b.CreateAdd(
-      pos, llvm::ConstantInt::get(i64, vector_bytes),
-      "mismatch_inline_vector_sequential");
-  llvm::Value* sequential_end = b.CreateAdd(
-      sequential, llvm::ConstantInt::get(i64, vector_bytes));
-  llvm::Value* next_pos = b.CreateSelect(b.CreateICmpULE(sequential_end, byte_length), sequential,
-                                         last_start, "mismatch_inline_vector_next");
-  pos->addIncoming(next_pos, advance);
-  b.CreateBr(head);
-
-  b.SetInsertPoint(done);
-  llvm::PHINode* result = b.CreatePHI(i32, 2, "mismatch_inline_vector_result");
   result->addIncoming(element_index, hit);
-  result->addIncoming(llvm::ConstantInt::getSigned(i32, -1), matched);
+  b.SetInsertPoint(done);
   return result;
 }
 
@@ -6777,6 +6769,7 @@ bool JeandleIntrinsicLowering::lower_arraycopy() {
        _interp->load_object_klass(src), _interp->load_object_klass(dest),
        src_length_x, dest_length_x},
       arraycopy_attrs);
+  RETURN_ON_JEANDLE_ERROR(true);
   arraycopy_call->addFnAttr(llvm::Attribute::get(
       ctx, llvm::jeandle::Attribute::CopyKind,
       llvm::jeandle::Attribute::CopyKindArrayCopy));
@@ -7183,18 +7176,21 @@ bool JeandleIntrinsicLowering::lower_arrays_copy_of(bool is_copy_of_range) {
   llvm::Value* end = _interp->_jvm->raw_peek(1).value();
   llvm::Value* array_type_mirror = _interp->_jvm->raw_peek(0).value();
 
-  // Keep the original arguments on the JVM stack until allocation and the
-  // copy pseudo call have captured the reexecute state.
-  _interp->null_check(array_type_mirror);
-  _interp->null_check(original);
-
-  llvm::Value* orig_length = _interp->emit_array_length(original);
-  llvm::Value* klass_node = _interp->call_java_op(
-      "jeandle.load_mirror_klass", {array_type_mirror});
-  _interp->null_check(klass_node);
-
   llvm::BasicBlock* bailout =
       llvm::BasicBlock::Create(ctx, "copyof_bailout", f);
+
+  // copyOfRange checks the wrapping Java int difference before accessing
+  // either reference. Even a hot null check may throw directly.
+  llvm::Value* length = is_copy_of_range ? b.CreateSub(end, start, "copyof.length") : end;
+  generate_negative_guard(length, bailout);
+
+  // Keep the arguments on the JVM stack until the copy captures its state.
+  _interp->null_check(array_type_mirror);
+  llvm::Value* klass_node = _interp->call_java_op(
+      "jeandle.load_mirror_klass", {array_type_mirror});
+  // A primitive mirror has no Klass*. Reexecute the Java operation instead
+  // of granting a metadata pointer Java null-check permissions.
+  generate_slow_guard(b.CreateIsNull(klass_node), bailout);
 
   // Despite the generic Java signature, newType can be a primitive class or
   // a primitive-array class. Only reference-array destinations are handled by
@@ -7205,18 +7201,14 @@ bool JeandleIntrinsicLowering::lower_arrays_copy_of(bool is_copy_of_range) {
     return true;
   }
 
-  // Bail out if either start or end is negative.
-  generate_negative_guard(start, bailout);
-  generate_negative_guard(end, bailout);
-
-  llvm::Value* length = end;
+  // Java allocates the result before dereferencing the source. Reexecute
+  // on null so a failed allocation still takes precedence over an NPE.
+  generate_slow_guard(b.CreateIsNull(original), bailout);
+  llvm::Value* orig_length = _interp->emit_array_length(original);
   if (is_copy_of_range) {
-    length = b.CreateSub(end, start, "copyof.length");
+    generate_negative_guard(start, bailout);
+    generate_negative_guard(end, bailout);
   }
-
-  // If start > end, Java must throw IllegalArgumentException. Reexecute the
-  // Java method instead of allowing new_array to throw NegativeArraySizeException.
-  generate_negative_guard(length, bailout);
 
   // start > original.length is an ArrayIndexOutOfBoundsException in the Java
   // implementation and must also be handled by reexecution.

@@ -339,6 +339,7 @@ class JeandleCompilation : public StackObj {
 
   JeandleCompiledCode _code; // Compiled code.
 
+  std::string _optimization_error;
   const char* _error_msg;
 
   bool _has_monitors;

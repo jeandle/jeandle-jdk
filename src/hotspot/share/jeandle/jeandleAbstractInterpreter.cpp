@@ -32,6 +32,7 @@
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include <string>
 
 #include "jeandle/jeandleAbstractInterpreter.hpp"
@@ -766,6 +767,7 @@ void BasicBlockBuilder::mark_loops(JeandleBasicBlock* block) {
   if (_visited.at(block_id)) {
     if (_active.at(block_id)) {
       // Reached block via backward branch.
+      _has_loops = true;
       block->set(JeandleBasicBlock::is_loop_header);
     }
     return;
@@ -822,6 +824,14 @@ JeandleAbstractInterpreter::JeandleAbstractInterpreter(const JeandleParseContext
                                                        _work_list(),
                                                        _sync_lock(LockValue()),
                                                        _trap_hist(trap_hist) {
+  // Interpreter invocations count ordinary method entries, not OSR or inline
+  // entries. LLVM uses the observation only for optimization profitability.
+  if (_parse_context.is_root() && !is_osr()) {
+    uint64_t count = _profile.entry_count();
+    if (count != 0) {
+      _llvm_func->setEntryCount(count);
+    }
+  }
   // Fill basic blocks with LLVM IR.
   interpret();
 }
@@ -979,8 +989,9 @@ void JeandleAbstractInterpreter::initialize_VM_state_from_osr_buffer(JeandleVMSt
     llvm::Value* local_addr = _ir_builder.CreateInBoundsGEP(llvm::Type::getInt8Ty(*_context),
                                                             osr_buffer,
                                                             _ir_builder.getInt64(locals_addr_offset - (index + index_offset) * wordSize));
+    // Only live, typed interpreter slots contain initialized Java values.
     llvm::Value* local = load_from_address(
-        local_addr, local_type, llvm::AtomicOrdering::Unordered);
+        local_addr, local_type, llvm::AtomicOrdering::Unordered, true /* is_java_value */);
     initial_jvm->set_locals_at(index, TypedValue(local_type, local));
   }
 
@@ -1084,6 +1095,7 @@ void JeandleAbstractInterpreter::interpret() {
   RETURN_VOID_ON_JEANDLE_ERROR();
 
   accumulate_trap_counts_from_mdo(_method);
+  prepare_loop_check_entries();
 
   if (!is_osr()) {
     if (_method->is_synchronized()) {
@@ -1101,8 +1113,7 @@ void JeandleAbstractInterpreter::interpret() {
       // Setup Object Pointer
       llvm::Value* lock_obj = nullptr;
       if (_method->is_static()) {
-        llvm::Value* oop_handle = JeandleCompilation::current()->find_or_insert_oop(_method->holder()->java_mirror());
-        lock_obj = _ir_builder.CreateLoad(JeandleType::java2llvm(BasicType::T_OBJECT, *_context), oop_handle);
+        lock_obj = load_oop_constant(_method->holder()->java_mirror());
       } else {
         // Lock the "this" pointer, which is the first parameter
         lock_obj = _jvm->locals_at(0);
@@ -1154,8 +1165,10 @@ void JeandleAbstractInterpreter::interpret() {
   }
   _ir_builder.CreateBr(current->header_llvm_block());
 
+  llvm::BasicBlock* incoming = create_loop_check_entry(current, _block_builder->entry_block(),
+      _block_builder->entry_block()->tail_llvm_block(), _block_builder->entry_block()->VM_state());
   bool merged = current->merge_VM_state_from(_block_builder->entry_block()->VM_state(),
-                                             _block_builder->entry_block()->tail_llvm_block(),
+                                             incoming,
                                              _method, is_osr());
   JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(merged, "failed to create initial VM state");
 
@@ -1218,6 +1231,141 @@ llvm::Value* JeandleAbstractInterpreter::ensure_orig_pc_slot() {
   return slot;
 }
 
+bool JeandleAbstractInterpreter::interpret_pure_bytecode(Bytecodes::Code code) {
+  switch (code) {
+      case Bytecodes::_nop: break;
+
+      // Constants:
+
+      case Bytecodes::_iconst_m1: _jvm->ipush(JeandleType::int_const(_ir_builder, -1)); break;
+      case Bytecodes::_iconst_0: _jvm->ipush(JeandleType::int_const(_ir_builder, 0)); break;
+      case Bytecodes::_iconst_1: _jvm->ipush(JeandleType::int_const(_ir_builder, 1)); break;
+      case Bytecodes::_iconst_2: _jvm->ipush(JeandleType::int_const(_ir_builder, 2)); break;
+      case Bytecodes::_iconst_3: _jvm->ipush(JeandleType::int_const(_ir_builder, 3)); break;
+      case Bytecodes::_iconst_4: _jvm->ipush(JeandleType::int_const(_ir_builder, 4)); break;
+      case Bytecodes::_iconst_5: _jvm->ipush(JeandleType::int_const(_ir_builder, 5)); break;
+
+      case Bytecodes::_lconst_0: _jvm->lpush(JeandleType::long_const(_ir_builder, 0)); break;
+      case Bytecodes::_lconst_1: _jvm->lpush(JeandleType::long_const(_ir_builder, 1)); break;
+
+      case Bytecodes::_fconst_0: _jvm->fpush(JeandleType::float_const(_ir_builder, 0)); break;
+      case Bytecodes::_fconst_1: _jvm->fpush(JeandleType::float_const(_ir_builder, 1)); break;
+      case Bytecodes::_fconst_2: _jvm->fpush(JeandleType::float_const(_ir_builder, 2)); break;
+
+      case Bytecodes::_dconst_0: _jvm->dpush(JeandleType::double_const(_ir_builder, 0)); break;
+      case Bytecodes::_dconst_1: _jvm->dpush(JeandleType::double_const(_ir_builder, 1)); break;
+
+      case Bytecodes::_aconst_null:
+        _jvm->apush(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(JeandleType::java2llvm(BasicType::T_OBJECT, *_context))));
+        break;
+
+      case Bytecodes::_bipush: _jvm->ipush(JeandleType::int_const(_ir_builder, (((signed char*)_bytecodes.cur_bcp())[1]))); break;
+      case Bytecodes::_sipush: _jvm->ipush(JeandleType::int_const(_ir_builder, (short)Bytes::get_Java_u2(_bytecodes.cur_bcp()+1))); break;
+
+      case Bytecodes::_iload_0: _jvm->ipush(_jvm->iload(0)); break;
+      case Bytecodes::_iload_1: _jvm->ipush(_jvm->iload(1)); break;
+      case Bytecodes::_iload_2: _jvm->ipush(_jvm->iload(2)); break;
+      case Bytecodes::_iload_3: _jvm->ipush(_jvm->iload(3)); break;
+      case Bytecodes::_iload: _jvm->ipush(_jvm->iload(_bytecodes.get_index())); break;
+
+      case Bytecodes::_lload_0: _jvm->lpush(_jvm->lload(0)); break;
+      case Bytecodes::_lload_1: _jvm->lpush(_jvm->lload(1)); break;
+      case Bytecodes::_lload_2: _jvm->lpush(_jvm->lload(2)); break;
+      case Bytecodes::_lload_3: _jvm->lpush(_jvm->lload(3)); break;
+      case Bytecodes::_lload: _jvm->lpush(_jvm->lload(_bytecodes.get_index())); break;
+
+      case Bytecodes::_fload_0: _jvm->fpush(_jvm->fload(0)); break;
+      case Bytecodes::_fload_1: _jvm->fpush(_jvm->fload(1)); break;
+      case Bytecodes::_fload_2: _jvm->fpush(_jvm->fload(2)); break;
+      case Bytecodes::_fload_3: _jvm->fpush(_jvm->fload(3)); break;
+      case Bytecodes::_fload: _jvm->fpush(_jvm->fload(_bytecodes.get_index())); break;
+
+      case Bytecodes::_dload_0: _jvm->dpush(_jvm->dload(0)); break;
+      case Bytecodes::_dload_1: _jvm->dpush(_jvm->dload(1)); break;
+      case Bytecodes::_dload_2: _jvm->dpush(_jvm->dload(2)); break;
+      case Bytecodes::_dload_3: _jvm->dpush(_jvm->dload(3)); break;
+      case Bytecodes::_dload: _jvm->dpush(_jvm->dload(_bytecodes.get_index())); break;
+
+      case Bytecodes::_aload_0: _jvm->apush(_jvm->aload(0)); break;
+      case Bytecodes::_aload_1: _jvm->apush(_jvm->aload(1)); break;
+      case Bytecodes::_aload_2: _jvm->apush(_jvm->aload(2)); break;
+      case Bytecodes::_aload_3: _jvm->apush(_jvm->aload(3)); break;
+      case Bytecodes::_aload: _jvm->apush(_jvm->aload(_bytecodes.get_index())); break;
+
+      case Bytecodes::_istore_0: _jvm->istore(0, _jvm->ipop()); break;
+      case Bytecodes::_istore_1: _jvm->istore(1, _jvm->ipop()); break;
+      case Bytecodes::_istore_2: _jvm->istore(2, _jvm->ipop()); break;
+      case Bytecodes::_istore_3: _jvm->istore(3, _jvm->ipop()); break;
+      case Bytecodes::_istore: _jvm->istore(_bytecodes.get_index(), _jvm->ipop()); break;
+
+      case Bytecodes::_lstore_0: _jvm->lstore(0, _jvm->lpop()); break;
+      case Bytecodes::_lstore_1: _jvm->lstore(1, _jvm->lpop()); break;
+      case Bytecodes::_lstore_2: _jvm->lstore(2, _jvm->lpop()); break;
+      case Bytecodes::_lstore_3: _jvm->lstore(3, _jvm->lpop()); break;
+      case Bytecodes::_lstore: _jvm->lstore(_bytecodes.get_index(), _jvm->lpop()); break;
+
+      case Bytecodes::_fstore_0: _jvm->fstore(0, _jvm->fpop()); break;
+      case Bytecodes::_fstore_1: _jvm->fstore(1, _jvm->fpop()); break;
+      case Bytecodes::_fstore_2: _jvm->fstore(2, _jvm->fpop()); break;
+      case Bytecodes::_fstore_3: _jvm->fstore(3, _jvm->fpop()); break;
+      case Bytecodes::_fstore: _jvm->fstore(_bytecodes.get_index(), _jvm->fpop()); break;
+
+      case Bytecodes::_dstore_0: _jvm->dstore(0, _jvm->dpop()); break;
+      case Bytecodes::_dstore_1: _jvm->dstore(1, _jvm->dpop()); break;
+      case Bytecodes::_dstore_2: _jvm->dstore(2, _jvm->dpop()); break;
+      case Bytecodes::_dstore_3: _jvm->dstore(3, _jvm->dpop()); break;
+      case Bytecodes::_dstore: _jvm->dstore(_bytecodes.get_index(), _jvm->dpop()); break;
+
+      case Bytecodes::_astore_0: _jvm->astore(0, _jvm->apop()); break;
+      case Bytecodes::_astore_1: _jvm->astore(1, _jvm->apop()); break;
+      case Bytecodes::_astore_2: _jvm->astore(2, _jvm->apop()); break;
+      case Bytecodes::_astore_3: _jvm->astore(3, _jvm->apop()); break;
+      case Bytecodes::_astore: _jvm->astore(_bytecodes.get_index(), _jvm->apop()); break;
+
+      case Bytecodes::_pop:      // fall through
+      case Bytecodes::_pop2:     // fall through
+      case Bytecodes::_dup:      // fall through
+      case Bytecodes::_dup_x1:   // fall through
+      case Bytecodes::_dup_x2:   // fall through
+      case Bytecodes::_dup2:     // fall through
+      case Bytecodes::_dup2_x1:  // fall through
+      case Bytecodes::_dup2_x2:  // fall through
+      case Bytecodes::_swap: stack_op(code); break;
+
+      case Bytecodes::_iadd: // fall through
+      case Bytecodes::_isub: // fall through
+      case Bytecodes::_imul: // fall through
+      case Bytecodes::_iand: // fall through
+      case Bytecodes::_ior:  // fall through
+      case Bytecodes::_ixor: // fall through
+      case Bytecodes::_ineg: arith_op(BasicType::T_INT, code); break;
+      case Bytecodes::_ishl:  // fall through
+      case Bytecodes::_ishr:  // fall through
+      case Bytecodes::_iushr: shift_op(BasicType::T_INT, code); break;
+      case Bytecodes::_iinc: increment(); break;
+
+      case Bytecodes::_ladd: // fall through
+      case Bytecodes::_lsub: // fall through
+      case Bytecodes::_lmul: // fall through
+      case Bytecodes::_land: // fall through
+      case Bytecodes::_lor:  // fall through
+      case Bytecodes::_lxor: // fall through
+      case Bytecodes::_lneg: arith_op(BasicType::T_LONG, code); break;
+      case Bytecodes::_lshl:  // fall through
+      case Bytecodes::_lshr:  // fall through
+      case Bytecodes::_lushr: shift_op(BasicType::T_LONG, code); break;
+
+      case Bytecodes::_i2l: _jvm->lpush(_ir_builder.CreateSExt(_jvm->ipop(), JeandleType::java2llvm(BasicType::T_LONG, *_context))); break;
+      case Bytecodes::_i2b: _jvm->ipush(_ir_builder.CreateSExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt8Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
+      case Bytecodes::_i2c: _jvm->ipush(_ir_builder.CreateZExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt16Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
+      case Bytecodes::_i2s: _jvm->ipush(_ir_builder.CreateSExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt16Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
+      case Bytecodes::_l2i: _jvm->ipush(_ir_builder.CreateTrunc(_jvm->lpop(), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
+      case Bytecodes::_lcmp: lcmp(); break;
+    default: return false;
+  }
+  return true;
+}
+
 void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
   assert(block != nullptr, "compile a null block");
 
@@ -1269,71 +1417,15 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
           bci2block()[_bytecodes.cur_bci()] == _block &&
           !_block->is_set(JeandleBasicBlock::always_uncommon_trap)) {
     // Handle by opcode, see: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-7.html
+    if (interpret_pure_bytecode(code)) {
+      continue;
+    }
     switch (code) {
-      case Bytecodes::_nop: break;
-
-      // Constants:
-
-      case Bytecodes::_iconst_m1: _jvm->ipush(JeandleType::int_const(_ir_builder, -1)); break;
-      case Bytecodes::_iconst_0: _jvm->ipush(JeandleType::int_const(_ir_builder, 0)); break;
-      case Bytecodes::_iconst_1: _jvm->ipush(JeandleType::int_const(_ir_builder, 1)); break;
-      case Bytecodes::_iconst_2: _jvm->ipush(JeandleType::int_const(_ir_builder, 2)); break;
-      case Bytecodes::_iconst_3: _jvm->ipush(JeandleType::int_const(_ir_builder, 3)); break;
-      case Bytecodes::_iconst_4: _jvm->ipush(JeandleType::int_const(_ir_builder, 4)); break;
-      case Bytecodes::_iconst_5: _jvm->ipush(JeandleType::int_const(_ir_builder, 5)); break;
-
-      case Bytecodes::_lconst_0: _jvm->lpush(JeandleType::long_const(_ir_builder, 0)); break;
-      case Bytecodes::_lconst_1: _jvm->lpush(JeandleType::long_const(_ir_builder, 1)); break;
-
-      case Bytecodes::_fconst_0: _jvm->fpush(JeandleType::float_const(_ir_builder, 0)); break;
-      case Bytecodes::_fconst_1: _jvm->fpush(JeandleType::float_const(_ir_builder, 1)); break;
-      case Bytecodes::_fconst_2: _jvm->fpush(JeandleType::float_const(_ir_builder, 2)); break;
-
-      case Bytecodes::_dconst_0: _jvm->dpush(JeandleType::double_const(_ir_builder, 0)); break;
-      case Bytecodes::_dconst_1: _jvm->dpush(JeandleType::double_const(_ir_builder, 1)); break;
-
-      case Bytecodes::_aconst_null:
-        _jvm->apush(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(JeandleType::java2llvm(BasicType::T_OBJECT, *_context))));
-        break;
-
-      case Bytecodes::_bipush: _jvm->ipush(JeandleType::int_const(_ir_builder, (((signed char*)_bytecodes.cur_bcp())[1]))); break;
-      case Bytecodes::_sipush: _jvm->ipush(JeandleType::int_const(_ir_builder, (short)Bytes::get_Java_u2(_bytecodes.cur_bcp()+1))); break;
-
       case Bytecodes::_ldc:    // fall through
       case Bytecodes::_ldc_w:  // fall through
       case Bytecodes::_ldc2_w: load_constant(); break;
 
       // Loads:
-
-      case Bytecodes::_iload_0: _jvm->ipush(_jvm->iload(0)); break;
-      case Bytecodes::_iload_1: _jvm->ipush(_jvm->iload(1)); break;
-      case Bytecodes::_iload_2: _jvm->ipush(_jvm->iload(2)); break;
-      case Bytecodes::_iload_3: _jvm->ipush(_jvm->iload(3)); break;
-      case Bytecodes::_iload: _jvm->ipush(_jvm->iload(_bytecodes.get_index())); break;
-
-      case Bytecodes::_lload_0: _jvm->lpush(_jvm->lload(0)); break;
-      case Bytecodes::_lload_1: _jvm->lpush(_jvm->lload(1)); break;
-      case Bytecodes::_lload_2: _jvm->lpush(_jvm->lload(2)); break;
-      case Bytecodes::_lload_3: _jvm->lpush(_jvm->lload(3)); break;
-      case Bytecodes::_lload: _jvm->lpush(_jvm->lload(_bytecodes.get_index())); break;
-
-      case Bytecodes::_fload_0: _jvm->fpush(_jvm->fload(0)); break;
-      case Bytecodes::_fload_1: _jvm->fpush(_jvm->fload(1)); break;
-      case Bytecodes::_fload_2: _jvm->fpush(_jvm->fload(2)); break;
-      case Bytecodes::_fload_3: _jvm->fpush(_jvm->fload(3)); break;
-      case Bytecodes::_fload: _jvm->fpush(_jvm->fload(_bytecodes.get_index())); break;
-
-      case Bytecodes::_dload_0: _jvm->dpush(_jvm->dload(0)); break;
-      case Bytecodes::_dload_1: _jvm->dpush(_jvm->dload(1)); break;
-      case Bytecodes::_dload_2: _jvm->dpush(_jvm->dload(2)); break;
-      case Bytecodes::_dload_3: _jvm->dpush(_jvm->dload(3)); break;
-      case Bytecodes::_dload: _jvm->dpush(_jvm->dload(_bytecodes.get_index())); break;
-
-      case Bytecodes::_aload_0: _jvm->apush(_jvm->aload(0)); break;
-      case Bytecodes::_aload_1: _jvm->apush(_jvm->aload(1)); break;
-      case Bytecodes::_aload_2: _jvm->apush(_jvm->aload(2)); break;
-      case Bytecodes::_aload_3: _jvm->apush(_jvm->aload(3)); break;
-      case Bytecodes::_aload: _jvm->apush(_jvm->aload(_bytecodes.get_index())); break;
 
       case Bytecodes::_iaload: do_array_load(T_INT); break;
       case Bytecodes::_laload: do_array_load(T_LONG); break;
@@ -1346,36 +1438,6 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
 
       // Stores:
 
-      case Bytecodes::_istore_0: _jvm->istore(0, _jvm->ipop()); break;
-      case Bytecodes::_istore_1: _jvm->istore(1, _jvm->ipop()); break;
-      case Bytecodes::_istore_2: _jvm->istore(2, _jvm->ipop()); break;
-      case Bytecodes::_istore_3: _jvm->istore(3, _jvm->ipop()); break;
-      case Bytecodes::_istore: _jvm->istore(_bytecodes.get_index(), _jvm->ipop()); break;
-
-      case Bytecodes::_lstore_0: _jvm->lstore(0, _jvm->lpop()); break;
-      case Bytecodes::_lstore_1: _jvm->lstore(1, _jvm->lpop()); break;
-      case Bytecodes::_lstore_2: _jvm->lstore(2, _jvm->lpop()); break;
-      case Bytecodes::_lstore_3: _jvm->lstore(3, _jvm->lpop()); break;
-      case Bytecodes::_lstore: _jvm->lstore(_bytecodes.get_index(), _jvm->lpop()); break;
-
-      case Bytecodes::_fstore_0: _jvm->fstore(0, _jvm->fpop()); break;
-      case Bytecodes::_fstore_1: _jvm->fstore(1, _jvm->fpop()); break;
-      case Bytecodes::_fstore_2: _jvm->fstore(2, _jvm->fpop()); break;
-      case Bytecodes::_fstore_3: _jvm->fstore(3, _jvm->fpop()); break;
-      case Bytecodes::_fstore: _jvm->fstore(_bytecodes.get_index(), _jvm->fpop()); break;
-
-      case Bytecodes::_dstore_0: _jvm->dstore(0, _jvm->dpop()); break;
-      case Bytecodes::_dstore_1: _jvm->dstore(1, _jvm->dpop()); break;
-      case Bytecodes::_dstore_2: _jvm->dstore(2, _jvm->dpop()); break;
-      case Bytecodes::_dstore_3: _jvm->dstore(3, _jvm->dpop()); break;
-      case Bytecodes::_dstore: _jvm->dstore(_bytecodes.get_index(), _jvm->dpop()); break;
-
-      case Bytecodes::_astore_0: _jvm->astore(0, _jvm->apop()); break;
-      case Bytecodes::_astore_1: _jvm->astore(1, _jvm->apop()); break;
-      case Bytecodes::_astore_2: _jvm->astore(2, _jvm->apop()); break;
-      case Bytecodes::_astore_3: _jvm->astore(3, _jvm->apop()); break;
-      case Bytecodes::_astore: _jvm->astore(_bytecodes.get_index(), _jvm->apop()); break;
-
       case Bytecodes::_iastore: do_array_store(T_INT); break;
       case Bytecodes::_lastore: do_array_store(T_LONG); break;
       case Bytecodes::_fastore: do_array_store(T_FLOAT); break;
@@ -1387,44 +1449,12 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
 
       // Stack:
 
-      case Bytecodes::_pop:      // fall through
-      case Bytecodes::_pop2:     // fall through
-      case Bytecodes::_dup:      // fall through
-      case Bytecodes::_dup_x1:   // fall through
-      case Bytecodes::_dup_x2:   // fall through
-      case Bytecodes::_dup2:     // fall through
-      case Bytecodes::_dup2_x1:  // fall through
-      case Bytecodes::_dup2_x2:  // fall through
-      case Bytecodes::_swap: stack_op(code); break;
-
       // Math:
 
-      case Bytecodes::_iadd: // fall through
-      case Bytecodes::_isub: // fall through
-      case Bytecodes::_imul: // fall through
       case Bytecodes::_idiv: // fall through
-      case Bytecodes::_irem: // fall through
-      case Bytecodes::_iand: // fall through
-      case Bytecodes::_ior:  // fall through
-      case Bytecodes::_ixor: // fall through
-      case Bytecodes::_ineg: arith_op(BasicType::T_INT, code); break;
-      case Bytecodes::_ishl:  // fall through
-      case Bytecodes::_ishr:  // fall through
-      case Bytecodes::_iushr: shift_op(BasicType::T_INT, code); break;
-      case Bytecodes::_iinc: increment(); break;
-
-      case Bytecodes::_ladd: // fall through
-      case Bytecodes::_lsub: // fall through
-      case Bytecodes::_lmul: // fall through
+      case Bytecodes::_irem: arith_op(BasicType::T_INT, code); break;
       case Bytecodes::_ldiv: // fall through
-      case Bytecodes::_lrem: // fall through
-      case Bytecodes::_land: // fall through
-      case Bytecodes::_lor:  // fall through
-      case Bytecodes::_lxor: // fall through
-      case Bytecodes::_lneg: arith_op(BasicType::T_LONG, code); break;
-      case Bytecodes::_lshl:  // fall through
-      case Bytecodes::_lshr:  // fall through
-      case Bytecodes::_lushr: shift_op(BasicType::T_LONG, code); break;
+      case Bytecodes::_lrem: arith_op(BasicType::T_LONG, code); break;
 
       case Bytecodes::_fadd: // fall through
       case Bytecodes::_fsub: // fall through
@@ -1442,14 +1472,9 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
 
       // Conversions:
 
-      case Bytecodes::_i2l: _jvm->lpush(_ir_builder.CreateSExt(_jvm->ipop(), JeandleType::java2llvm(BasicType::T_LONG, *_context))); break;
       case Bytecodes::_i2f: _jvm->fpush(_ir_builder.CreateSIToFP(_jvm->ipop(), JeandleType::java2llvm(BasicType::T_FLOAT, *_context))); break;
       case Bytecodes::_i2d: _jvm->dpush(_ir_builder.CreateSIToFP(_jvm->ipop(), JeandleType::java2llvm(BasicType::T_DOUBLE, *_context))); break;
-      case Bytecodes::_i2b: _jvm->ipush(_ir_builder.CreateSExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt8Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
-      case Bytecodes::_i2c: _jvm->ipush(_ir_builder.CreateZExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt16Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
-      case Bytecodes::_i2s: _jvm->ipush(_ir_builder.CreateSExt(_ir_builder.CreateTrunc(_jvm->ipop(), llvm::Type::getInt16Ty(*_context)), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
 
-      case Bytecodes::_l2i: _jvm->ipush(_ir_builder.CreateTrunc(_jvm->lpop(), JeandleType::java2llvm(BasicType::T_INT, *_context))); break;
       case Bytecodes::_l2f: _jvm->fpush(_ir_builder.CreateSIToFP(_jvm->lpop(), JeandleType::java2llvm(BasicType::T_FLOAT, *_context))); break;
       case Bytecodes::_l2d: _jvm->dpush(_ir_builder.CreateSIToFP(_jvm->lpop(), JeandleType::java2llvm(BasicType::T_DOUBLE, *_context))); break;
 
@@ -1477,7 +1502,6 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
       case Bytecodes::_if_icmpge: if_icmp(llvm::CmpInst::ICMP_SGE); break;
       case Bytecodes::_if_icmple: if_icmp(llvm::CmpInst::ICMP_SLE); break;
 
-      case Bytecodes::_lcmp: lcmp(); break;
 
       case Bytecodes::_fcmpl: fcmp(T_FLOAT, false); break;
       case Bytecodes::_fcmpg: fcmp(T_FLOAT, true); break;
@@ -1587,7 +1611,11 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
       continue;
     }
     // Don't update handlers' VM state here. They are updated by exception throwers.
-    if (!suc->is_exception_handler() && !suc->merge_VM_state_from(block->VM_state(), block->tail_llvm_block(), _method, is_osr())) {
+    llvm::BasicBlock* incoming = block->tail_llvm_block();
+    if (!suc->is_exception_handler()) {
+      incoming = create_loop_check_entry(suc, block, incoming, block->VM_state());
+    }
+    if (!suc->is_exception_handler() && !suc->merge_VM_state_from(block->VM_state(), incoming, _method, is_osr())) {
       JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(false, "failed to merge VM state into successor block");
     }
 
@@ -1597,11 +1625,12 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
   }
 }
 
-void JeandleAbstractInterpreter::uncommon_trap(Deoptimization::DeoptReason reason, Deoptimization::DeoptAction action, llvm::BasicBlock* insert_block) {
-  uncommon_trap(Deoptimization::make_trap_request(reason, action), insert_block);
+void JeandleAbstractInterpreter::uncommon_trap(Deoptimization::DeoptReason reason, Deoptimization::DeoptAction action,
+                                                llvm::BasicBlock* insert_block, llvm::Value* original_check) {
+  uncommon_trap(Deoptimization::make_trap_request(reason, action), insert_block, original_check);
 }
 
-void JeandleAbstractInterpreter::uncommon_trap(int trap_request, llvm::BasicBlock* insert_block) {
+void JeandleAbstractInterpreter::uncommon_trap(int trap_request, llvm::BasicBlock* insert_block, llvm::Value* original_check) {
   JeandlePreserveReexecuteState reexecute_scope(this);
   _should_reexecute = true;
   auto saved_insert_block = _ir_builder.GetInsertBlock();
@@ -1612,6 +1641,16 @@ void JeandleAbstractInterpreter::uncommon_trap(int trap_request, llvm::BasicBloc
   }
 
   llvm::Value* request = _ir_builder.getInt32(trap_request);
+  if (original_check != nullptr) {
+    // A widened condition may fail even when this bytecode's check succeeds.
+    // Record that failed speculation separately, using this original state.
+    llvm::Value* predicate_request = _ir_builder.getInt32(Deoptimization::make_trap_request(
+        (trap_count(Deoptimization::Reason_predicate) == 0 &&
+         _method->method_data()->trap_count(Deoptimization::Reason_predicate) == 0)
+            ? Deoptimization::Reason_predicate : Deoptimization::Reason_profile_predicate,
+        Deoptimization::Action_reinterpret));
+    request = _ir_builder.CreateSelect(original_check, predicate_request, request, "check.trap_request");
+  }
 
   // Emit the trap via `llvm.experimental.deoptimize.<ret_type>`. LLVM's
   // optimization passes (CFG-simplify, JumpThreading, CVP/SCCP, InstCombine)
@@ -1627,6 +1666,19 @@ void JeandleAbstractInterpreter::uncommon_trap(int trap_request, llvm::BasicBloc
   llvm::CallInst* call = _ir_builder.CreateCall(
       deopt_decl, {request}, {create_current_deopt_bundle()});
   call->setCallingConv(llvm::CallingConv::Hotspot_JIT);
+  // The reason also classifies VM metadata guards. Only carry permission
+  // from a Java null check, either widened or explicitly marked implicit.
+  bool implicit_null_check = original_check != nullptr;
+  if (!implicit_null_check && insert_block != nullptr) {
+    if (llvm::BasicBlock* pred = insert_block->getSinglePredecessor()) {
+      implicit_null_check = pred->getTerminator()->getMetadata(llvm::LLVMContext::MD_make_implicit) != nullptr;
+    }
+  }
+  Deoptimization::DeoptReason reason = Deoptimization::trap_request_reason(trap_request);
+  if (ImplicitNullChecks && implicit_null_check && reason == Deoptimization::Reason_null_check && ProfileTraps && UseInterpreter &&
+      Deoptimization::trap_request_action(trap_request) != Deoptimization::Action_none && !builtin_throw_is_hot(reason)) {
+    call->addFnAttr(llvm::Attribute::get(*_context, llvm::jeandle::Metadata::ImplicitNullCheck));
+  }
 
   // LangRef: the block holding this intrinsic must terminate with a `ret`
   // returning the intrinsic's result. Never executed at runtime (the trap
@@ -2140,9 +2192,7 @@ void JeandleAbstractInterpreter::invoke() {
   // Push appendix argument (MethodType, CallSite, etc.), if one.
   if (_bytecodes.has_appendix()) {
     assert(Bytecodes::has_optional_appendix(bc), "appendix only valid for invokedynamic or invokehandle");
-    llvm::Value* appendix_oop_handle = JeandleCompilation::current()->find_or_insert_oop(_bytecodes.get_appendix());
-    llvm::Value* appendix_oop = _ir_builder.CreateLoad(JeandleType::java2llvm(BasicType::T_OBJECT, *_context), appendix_oop_handle);
-    _jvm->push(T_OBJECT, appendix_oop);
+    _jvm->push(T_OBJECT, load_oop_constant(_bytecodes.get_appendix()));
   }
 
   // Special handling for signature-polymorphic methods
@@ -2151,6 +2201,46 @@ void JeandleAbstractInterpreter::invoke() {
     method_signature = target->signature();
   } else {
     assert(method_signature == target->signature(), "method signature unmatched");
+  }
+
+  // Keep the full invocation stack until all speculative argument guards have
+  // their pre-call state. Reexecution resumes here without replaying effects
+  // that preceded this invocation, including argument evaluation.
+  const int bci = _bytecodes.cur_bci();
+  const ciTypeStackSlotEntries* profile = JeandleSpeculativeNullChecks && !Bytecodes::has_optional_appendix(bc)
+      ? _profile.argument_profile_at(bci) : nullptr;
+  if (profile != nullptr) {
+    int depth = method_signature->size();
+    int profile_index = 0;
+    for (int i = 0; i < method_signature->count() && profile_index < profile->number_of_entries(); i++) {
+      ciType* type = method_signature->type_at(i);
+      depth -= type->size();
+      if (!is_reference_type(type->basic_type())) {
+        continue;
+      }
+      int index = profile_index++;
+      llvm::Value* value = _jvm->raw_peek(depth).value();
+      if (llvm::isa<llvm::Constant>(value)) {
+        continue;
+      }
+      ProfilePtrKind kind = _profile.argument_null_kind_at(bci, profile, index);
+      if (kind == ProfileMaybeNull) {
+        continue;
+      }
+      auto* pass = llvm::BasicBlock::Create(*_context, "argument_null_profile_pass", _llvm_func);
+      auto* fail = llvm::BasicBlock::Create(*_context, "argument_null_profile_fail", _llvm_func);
+      // Keep the profile opaque until the inliner has exposed null tests
+      // that can consume it. The backend drops the guard otherwise.
+      llvm::Function* condition = _module.getFunction("jeandle.argument.null.profile");
+      llvm::Value* expected = _ir_builder.CreateCall(condition,
+          {value, _ir_builder.getInt1(kind == ProfileNeverNull)});
+      _ir_builder.CreateCondBr(expected, pass, fail);
+      uncommon_trap(kind == ProfileNeverNull ? Deoptimization::Reason_speculate_null_check
+                                             : Deoptimization::Reason_speculate_null_assert,
+                    Deoptimization::Action_make_not_entrant, fail);
+      _ir_builder.SetInsertPoint(pass);
+      _block->set_tail_llvm_block(pass);
+    }
   }
 
   // Pop arguments from the JVM stack in reverse order, then the receiver.
@@ -2310,8 +2400,8 @@ llvm::InvokeInst* JeandleAbstractInterpreter::emit_java_call(ciMethod* target,
   invoke->addFnAttr(patch_bytes_attr);
   invoke->addFnAttr(bc_attr);
   invoke->addFnAttr(declared_holder_attr);
-  if (dest == SharedRuntime::get_resolve_opt_virtual_call_stub()) {
-    assert(has_receiver, "opt virtual call must have a receiver");
+  if (has_receiver) {
+    invoke->addParamAttr(0, llvm::Attribute::NonNull);
     invoke->addParamAttr(0, llvm::Attribute::NoUndef);
   }
   if (call_type != JeandleCompiledCall::DYNAMIC_CALL) {
@@ -2326,6 +2416,9 @@ llvm::InvokeInst* JeandleAbstractInterpreter::emit_java_call(ciMethod* target,
   if (result_is_non_null) {
     assert(return_type == T_OBJECT, "non-null result must be an object");
     invoke->addRetAttr(llvm::Attribute::NonNull);
+  }
+  if (return_type != T_VOID) {
+    invoke->addRetAttr(llvm::Attribute::NoUndef);
   }
 
   // Attach java-klass return type attribute to the call site.
@@ -2658,6 +2751,10 @@ llvm::InvokeInst* JeandleAbstractInterpreter::call_java_op_ex(llvm::StringRef ja
   llvm::Function* java_op_func = _module.getFunction(java_op);
   assert(java_op_func != nullptr, "invalid JavaOp");
   llvm::InvokeInst* invoke_inst = create_call_ex(java_op_func, args, llvm::CallingConv::Hotspot_JIT, deopt_bundle, deoptimize_on_exception);
+  RETURN_ON_JEANDLE_ERROR(nullptr);
+  if (java_op == "jeandle.new_instance" || java_op == "jeandle.new_array") {
+    attach_allocation_result_attrs(invoke_inst);
+  }
   return invoke_inst;
 }
 
@@ -2670,6 +2767,14 @@ llvm::OperandBundleDef JeandleAbstractInterpreter::create_current_deopt_bundle()
   // in debug modes (retain locals / DeoptimizeALot) it returns all-live -> no pruning.
   MethodLivenessResult liveness = _method->liveness_at_bci(bci);
   return llvm::OperandBundleDef("deopt", _jvm->deopt_args(_ir_builder, liveness, _parse_context, bci, _should_reexecute));
+}
+
+llvm::Value* JeandleAbstractInterpreter::load_oop_constant(ciObject* object) {
+  assert(object != nullptr && !object->is_null_object(), "must be a non-null constant");
+  llvm::Value* handle = JeandleCompilation::current()->find_or_insert_oop(object);
+  llvm::LoadInst* value = _ir_builder.CreateLoad(JeandleType::java2llvm(T_OBJECT, *_context), handle);
+  attach_non_null_load_metadata(value);
+  return value;
 }
 
 TypedValue JeandleAbstractInterpreter::constant_to_value(ciConstant con) {
@@ -2694,9 +2799,7 @@ TypedValue JeandleAbstractInterpreter::constant_to_value(ciConstant con) {
             llvm::cast<llvm::PointerType>(JeandleType::java2llvm(BasicType::T_OBJECT, *_context)));
         return TypedValue(T_OBJECT, value);
       }
-      llvm::Value* oop_handle = JeandleCompilation::current()->find_or_insert_oop(con_obj);
-      llvm::Value* value = _ir_builder.CreateLoad(JeandleType::java2llvm(BasicType::T_OBJECT, *_context), oop_handle);
-      return TypedValue(T_OBJECT, value);
+      return TypedValue(T_OBJECT, load_oop_constant(con_obj));
     }
     default:
       Unimplemented();
@@ -2782,9 +2885,12 @@ void JeandleAbstractInterpreter::do_get_xxx(ciField* field, bool is_static) {
   llvm::Value* value;
   if (is_referent) {
     value = call_java_op("jeandle.reference_get", {receiver});
+    // GC may clear the initialized referent to null. Decoding and the SATB
+    // barrier preserve that Java value without making it non-null.
+    llvm::cast<llvm::CallBase>(value)->addRetAttr(llvm::Attribute::NoUndef);
     bt = T_OBJECT; // The JavaOp performs compressed-oop decoding itself.
   } else {
-    value = load_from_address(addr, bt, ordering);
+    value = load_from_address(addr, bt, ordering, true /* is_java_value */);
   }
 
   // Attach java-klass metadata to the actual field load before decoding.
@@ -2818,7 +2924,7 @@ void JeandleAbstractInterpreter::do_get_xxx(ciField* field, bool is_static) {
 
   if (bt == T_NARROWOOP) {
     llvm::Type* oop_type = JeandleType::java2llvm(T_OBJECT, *_context);
-    value = _ir_builder.CreateAddrSpaceCast(value, oop_type);
+    value = llvm::jeandle::createOopCast(_ir_builder, value, oop_type);
   }
 
   _jvm->push(field->type()->basic_type(), value);
@@ -2843,7 +2949,7 @@ void JeandleAbstractInterpreter::do_put_xxx(ciField* field, bool is_static) {
       : llvm::AtomicOrdering::Unordered;
   if (UseCompressedOops && is_reference_type(bt)) {
     llvm::Type* narrow_oop_type = JeandleType::java2llvm(T_NARROWOOP, *_context);
-    value = _ir_builder.CreateAddrSpaceCast(value, narrow_oop_type);
+    value = llvm::jeandle::createOopCast(_ir_builder, value, narrow_oop_type);
     bt = T_NARROWOOP;
   }
   store_to_address(addr, value, bt, ordering);
@@ -2867,15 +2973,15 @@ llvm::Value* JeandleAbstractInterpreter::compute_instance_field_address(llvm::Va
 
 llvm::Value* JeandleAbstractInterpreter::compute_static_field_address(ciInstanceKlass* holder, int offset) {
   ciInstance* holder_instance = holder->java_mirror();
-  llvm::Value* holder_oop_handle = JeandleCompilation::current()->find_or_insert_oop(holder_instance);
-  llvm::Value* holder_oop = _ir_builder.CreateLoad(JeandleType::java2llvm(BasicType::T_OBJECT, *_context), holder_oop_handle);
+  llvm::Value* holder_oop = load_oop_constant(holder_instance);
   return _ir_builder.CreateInBoundsGEP(llvm::Type::getInt8Ty(*_context),
                                        holder_oop,
                                        _ir_builder.getInt64(offset));
 }
 
 llvm::Value* JeandleAbstractInterpreter::load_from_address(
-    llvm::Value* addr, BasicType type, llvm::AtomicOrdering ordering) {
+    llvm::Value* addr, BasicType type, llvm::AtomicOrdering ordering,
+    bool is_java_value) {
   llvm::Type* expected_ty = JeandleType::java2llvm(type, *_context);
   llvm::LoadInst* load_inst = nullptr;
   llvm::Value* res_inst = nullptr;
@@ -2905,6 +3011,10 @@ llvm::Value* JeandleAbstractInterpreter::load_from_address(
       res_inst = load_inst;
       break;
     }
+  }
+
+  if (is_java_value) {
+    load_inst->setMetadata(llvm::LLVMContext::MD_noundef, llvm::MDNode::get(*_context, {}));
   }
 
   load_inst->setAtomic(ordering);
@@ -3025,6 +3135,9 @@ llvm::Value* JeandleAbstractInterpreter::do_array_load_inner(BasicType basic_typ
   llvm::Value* element_address = compute_array_element_address(basic_type, load_type);
   llvm::LoadInst* load_inst = _ir_builder.CreateLoad(load_type, element_address);
   load_inst->setAtomic(llvm::AtomicOrdering::Unordered);
+  load_inst->setMetadata(llvm::LLVMContext::MD_noundef, llvm::MDNode::get(*_context, {}));
+  load_inst->setMetadata("jeandle.array.access", llvm::MDNode::get(*_context,
+      llvm::ConstantAsMetadata::get(_ir_builder.getInt32(_bytecodes.cur_bci()))));
   return load_inst;
 }
 
@@ -3074,7 +3187,7 @@ void JeandleAbstractInterpreter::do_array_load(BasicType basic_type) {
 
       if (UseCompressedOops) {
         llvm::Type* oop_type = JeandleType::java2llvm(T_OBJECT, *_context);
-        load_value = _ir_builder.CreateAddrSpaceCast(load_value, oop_type);
+        load_value = llvm::jeandle::createOopCast(_ir_builder, load_value, oop_type);
       }
 
       _jvm->apush(load_value);
@@ -3103,6 +3216,8 @@ void JeandleAbstractInterpreter::do_array_store_inner(BasicType basic_type, llvm
   llvm::Value* element_address = compute_array_element_address(basic_type, store_type);
   llvm::StoreInst* store_inst = _ir_builder.CreateStore(value, element_address);
   store_inst->setAtomic(llvm::AtomicOrdering::Unordered);
+  store_inst->setMetadata("jeandle.array.access", llvm::MDNode::get(*_context,
+      llvm::ConstantAsMetadata::get(_ir_builder.getInt32(_bytecodes.cur_bci()))));
 }
 
 void JeandleAbstractInterpreter::do_array_store(BasicType basic_type) {
@@ -3152,7 +3267,7 @@ void JeandleAbstractInterpreter::do_array_store(BasicType basic_type) {
           ? llvm::jeandle::AddrSpace::NarrowOopAddrSpace
           : llvm::jeandle::AddrSpace::JavaHeapAddrSpace);
       if (UseCompressedOops) {
-        value = _ir_builder.CreateAddrSpaceCast(value, store_type);
+        value = llvm::jeandle::createOopCast(_ir_builder, value, store_type);
       }
       do_array_store_inner(T_OBJECT, store_type, value);
       break;
@@ -3240,11 +3355,13 @@ void JeandleAbstractInterpreter::do_new() {
                               {create_current_deopt_bundle()});
   } else {
     llvm::Value* size_in_bytes = _ir_builder.getInt32(Klass::layout_helper_size_in_bytes(layout_helper));
-    new_inst = llvm::cast<llvm::InvokeInst>(
-        call_java_op_ex("jeandle.new_instance",
-                        {klass_ptr, size_in_bytes, _ir_builder.getFalse()},
-                        {create_current_deopt_bundle()}));
+    new_inst = call_java_op_ex("jeandle.new_instance",
+                              {klass_ptr, size_in_bytes, _ir_builder.getFalse()},
+                              {create_current_deopt_bundle()});
   }
+  RETURN_VOID_ON_JEANDLE_ERROR();
+
+  attach_allocation_result_attrs(new_inst);
 
   // new always produces an exact type.
   new_inst->addRetAttr(llvm::Attribute::get(*_context,
@@ -3285,8 +3402,9 @@ JeandleAbstractInterpreter::DispatchedDest JeandleAbstractInterpreter::dispatch_
   llvm::Value* exception_oop_addr = _ir_builder.CreateIntToPtr(
       _ir_builder.getInt64((uint64_t)JavaThread::exception_oop_offset()),
       llvm::PointerType::get(*_context, llvm::jeandle::AddrSpace::TLSAddrSpace));
-  llvm::Value* exception_oop = _ir_builder.CreateLoad(
+  llvm::LoadInst* exception_oop = _ir_builder.CreateLoad(
       oop_type, exception_oop_addr, true /* is_volatile */);
+  attach_non_null_load_metadata(exception_oop);
   _ir_builder.CreateStore(
       llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(oop_type)),
       exception_oop_addr, true /* is_volatile */);
@@ -3384,6 +3502,7 @@ void JeandleAbstractInterpreter::dispatch_exception_to_handler(llvm::Value* exce
                             {current_method_ptr, _ir_builder.getInt32(handler->catch_klass_index()), exception_klass, current_thread},
                             llvm::CallingConv::Hotspot_JIT);
       _bytecodes.force_bci(cur_bci);
+      RETURN_VOID_ON_JEANDLE_ERROR();
     }
     // if match, the right handler is found, else try the next
     llvm::BasicBlock* match_dest = handler_block->header_llvm_block();
@@ -3492,7 +3611,7 @@ bool JeandleAbstractInterpreter::has_exception_handler() {
 
 // This is a logical copy of GraphKit::builtin_throw
 // TODO: may need to adjust it for Jeandle's features.
-void JeandleAbstractInterpreter::builtin_throw(Deoptimization::DeoptReason reason, llvm::BasicBlock* insert_block) {
+bool JeandleAbstractInterpreter::builtin_throw_is_hot(Deoptimization::DeoptReason reason) {
   bool treat_throw_as_hot = false;
   int cur_bci = _bytecodes.cur_bci();
 
@@ -3512,6 +3631,56 @@ void JeandleAbstractInterpreter::builtin_throw(Deoptimization::DeoptReason reaso
     }
   }
 
+  return treat_throw_as_hot;
+}
+
+llvm::Value* JeandleAbstractInterpreter::create_check_branch(
+    llvm::Value* ok, llvm::BasicBlock* pass, llvm::BasicBlock* fail,
+    Deoptimization::DeoptReason reason) {
+  assert(reason == Deoptimization::Reason_null_check || reason == Deoptimization::Reason_range_check,
+         "only null and bounds checks can be widened");
+  // After a predicate trap in the compilation or the current method,
+  // widening requires explicit permission at a recoverable loop entry.
+  bool hot = builtin_throw_is_hot(reason);
+  Bytecodes::Code code = _bytecodes.cur_bc();
+  bool array_access = (code >= Bytecodes::_iaload && code <= Bytecodes::_saload) ||
+                      (code >= Bytecodes::_iastore && code <= Bytecodes::_sastore);
+  // A widenable null branch can absorb the following bounds failure. Preserve
+  // hot bounds handling by withholding that permission at the same access.
+  bool hot_range = reason == Deoptimization::Reason_null_check && array_access &&
+                   builtin_throw_is_hot(Deoptimization::Reason_range_check);
+  bool legacy = trap_count(Deoptimization::Reason_predicate) == 0 &&
+                _method->method_data()->trap_count(Deoptimization::Reason_predicate) == 0;
+  bool widen = ProfileTraps && UseInterpreter && !hot && !hot_range &&
+               (legacy || has_loop_check_permission(_bytecodes.cur_bci()));
+  llvm::Value* condition = ok;
+  if (widen) {
+    llvm::Function* wc = llvm::Intrinsic::getOrInsertDeclaration(
+        &_module, llvm::Intrinsic::experimental_widenable_condition);
+    condition = _ir_builder.CreateAnd(ok, _ir_builder.CreateCall(wc), "check.widenable");
+  }
+  llvm::BranchInst* branch = _ir_builder.CreateCondBr(condition, pass, fail);
+  if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(ok)) {
+    const char* kind = reason == Deoptimization::Reason_range_check
+        ? llvm::jeandle::Metadata::RangeCheck : llvm::jeandle::Metadata::NullCheck;
+    auto* origin = llvm::MDNode::get(*_context, llvm::ConstantAsMetadata::get(_ir_builder.getInt32(_bytecodes.cur_bci())));
+    cmp->setMetadata(kind, origin);
+    branch->setMetadata(kind, origin);
+  }
+  llvm::MDBuilder md_builder(*_context);
+  if (!hot) {
+    branch->setMetadata(llvm::LLVMContext::MD_prof, md_builder.createBranchWeights(1048575, 1));
+  }
+  if (ImplicitNullChecks && !widen && reason == Deoptimization::Reason_null_check && ProfileTraps && UseInterpreter && !hot) {
+    branch->setMetadata(llvm::LLVMContext::MD_make_implicit, llvm::MDNode::get(*_context, {}));
+  }
+  return widen ? ok : nullptr;
+}
+
+void JeandleAbstractInterpreter::builtin_throw(Deoptimization::DeoptReason reason, llvm::BasicBlock* insert_block,
+                                               llvm::Value* original_check) {
+  bool treat_throw_as_hot = builtin_throw_is_hot(reason);
+  int cur_bci = _bytecodes.cur_bci();
   // If this throw happens frequently, an uncommon trap might cause
   // a performance pothole.  If there is a local exception handler,
   // and if this particular bytecode appears to be deoptimizing often,
@@ -3552,8 +3721,7 @@ void JeandleAbstractInterpreter::builtin_throw(Deoptimization::DeoptReason reaso
         uncommon_trap_if_should_post_on_exceptions(reason);
       }
 
-      llvm::Value* oop_handle = JeandleCompilation::current()->find_or_insert_oop(ex_obj);
-      llvm::Value* value = _ir_builder.CreateLoad(JeandleType::java2llvm(BasicType::T_OBJECT, *_context), oop_handle);
+      llvm::Value* value = load_oop_constant(ex_obj);
 
       int offset = java_lang_Throwable::get_detailMessage_offset();
       llvm::Value* exception_oop_field_addr = compute_instance_field_address(value, offset);
@@ -3575,13 +3743,12 @@ void JeandleAbstractInterpreter::builtin_throw(Deoptimization::DeoptReason reaso
   // Slow path: Bail to interpreter
   ciMethod* m = Deoptimization::reason_is_speculate(reason) ? JeandleCompilation::current()->method() : nullptr;
   Deoptimization::DeoptAction action = Deoptimization::Action_maybe_recompile;
-  // If we have triggered deoptimization too many times,
-  // Immediately invalidate the code using Deoptimization::Action_none.
+  // Keep the code when further recompilation is unlikely to help this hot throw.
   if (treat_throw_as_hot && (_method->method_data()->trap_recompiled_at(cur_bci, m) || too_many_traps(reason))) {
     action = Deoptimization::Action_none;
   }
 
-  uncommon_trap(reason, action, insert_block);
+  uncommon_trap(reason, action, insert_block, original_check);
 }
 
 void JeandleAbstractInterpreter::newarray(int element_type) {
@@ -3911,6 +4078,7 @@ void JeandleAbstractInterpreter::multianewarray() {
   llvm::InvokeInst* result = create_call_ex(callee, args, llvm::CallingConv::Hotspot_JIT,
                                           {create_current_deopt_bundle()});
   RETURN_VOID_ON_JEANDLE_ERROR();
+  attach_allocation_result_attrs(result);
   result->addRetAttr(llvm::Attribute::get(*_context,
       llvm::jeandle::Attribute::JavaKlass,
       std::to_string((uintptr_t)array_klass->constant_encoding())));
@@ -4029,10 +4197,9 @@ void JeandleAbstractInterpreter::monitorexit() {
 }
 
 void JeandleAbstractInterpreter::null_check(llvm::Value* obj) {
-  // Match C2 GraphKit::null_check(): both Java oops and metadata pointers can
-  // be null-checked. LibraryCallKit::inline_array_copyOf(), for example,
-  // checks the Klass* loaded from a Class mirror.
-  assert(obj->getType()->isPointerTy(), "must be a pointer");
+  assert(obj->getType()->isPointerTy() &&
+         obj->getType()->getPointerAddressSpace() == llvm::jeandle::AddrSpace::JavaHeapAddrSpace,
+         "only Java objects may receive implicit null check permission");
 
   int cur_bci = _bytecodes.cur_bci();
   llvm::BasicBlock* null_check_pass = llvm::BasicBlock::Create(*_context,
@@ -4041,16 +4208,10 @@ void JeandleAbstractInterpreter::null_check(llvm::Value* obj) {
   llvm::BasicBlock* null_check_fail = llvm::BasicBlock::Create(*_context,
                                                                "bci_" + std::to_string(cur_bci) + "_null_check_fail",
                                                                _llvm_func);
-  llvm::Value* if_null = _ir_builder.CreateICmp(llvm::CmpInst::ICMP_EQ,
-                                                obj,
-                                                llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(obj->getType())));
-  llvm::BranchInst* null_check_br = _ir_builder.CreateCondBr(if_null, null_check_fail, null_check_pass);
-
-  // Add make.implicit metadata, and the ImplicitNullChecksPass will transform it into an implicit check.
-  llvm::MDNode* make_implicit = llvm::MDNode::get(*_context, {});
-  null_check_br->setMetadata(llvm::LLVMContext::MD_make_implicit, make_implicit);
-
-  builtin_throw(Deoptimization::Reason_null_check, null_check_fail);
+  llvm::Value* ok = _ir_builder.CreateIsNotNull(obj);
+  llvm::Value* original_check = create_check_branch(ok, null_check_pass, null_check_fail,
+                                                   Deoptimization::Reason_null_check);
+  builtin_throw(Deoptimization::Reason_null_check, null_check_fail, original_check);
 
   _ir_builder.SetInsertPoint(null_check_pass);
   _block->set_tail_llvm_block(null_check_pass);
@@ -4113,10 +4274,10 @@ void JeandleAbstractInterpreter::boundary_check(llvm::Value* array_oop, llvm::Va
                                                                    "bci_" + std::to_string(cur_bci) + "_boundary_check_fail",
                                                                    _llvm_func);
   llvm::CallInst* call = call_java_op("jeandle.arraylength", {array_oop});
-  llvm::Value* if_out_of_bounds = _ir_builder.CreateICmp(llvm::CmpInst::ICMP_UGE, index, call);
-  _ir_builder.CreateCondBr(if_out_of_bounds, boundary_check_fail, boundary_check_pass);
-
-  builtin_throw(Deoptimization::Reason_range_check, boundary_check_fail);
+  llvm::Value* ok = _ir_builder.CreateICmpULT(index, call);
+  llvm::Value* original_check = create_check_branch(ok, boundary_check_pass, boundary_check_fail,
+                                                   Deoptimization::Reason_range_check);
+  builtin_throw(Deoptimization::Reason_range_check, boundary_check_fail, original_check);
 
   _ir_builder.SetInsertPoint(boundary_check_pass);
   _block->set_tail_llvm_block(boundary_check_pass);

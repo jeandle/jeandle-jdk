@@ -33,7 +33,7 @@ import org.openjdk.jmh.annotations.State;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @State(Scope.Thread)
 public class JeandleStringComparePrefixes {
-    @Param({"32", "64", "256"})
+    @Param({"32", "64", "256", "2048"})
     public int length;
 
     @Param({"LATIN1", "UTF16", "LU", "UL"})
@@ -48,6 +48,7 @@ public class JeandleStringComparePrefixes {
 
     @Setup
     public void setup() {
+        JeandleBenchmarkSupport.requireJavaBlackhole();
         Fixture[] prepared = new Fixture[32];
         for (int lane = 0; lane < prepared.length; lane++) {
             char[] left = new char[length];

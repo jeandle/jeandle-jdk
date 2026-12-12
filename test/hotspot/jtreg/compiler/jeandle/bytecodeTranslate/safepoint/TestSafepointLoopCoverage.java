@@ -64,17 +64,19 @@ public class TestSafepointLoopCoverage {
         return value + 1;
     }
 
-    static int unconditionalCall(int n) {
+    // Keep the step dynamic so coverage depends on servicing every backedge
+    // path, even on collectors that elide int counted-loop polls.
+    static int unconditionalCall(int n, int step) {
         int sum = 0;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n; i += step) {
             sum += guaranteedSafepoint(i);
         }
         return sum;
     }
 
-    static int conditionalCall(int n) {
+    static int conditionalCall(int n, int step) {
         int sum = 0;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n; i += step) {
             if ((i & 1) == 0) {
                 guaranteedSafepoint(i);
             }
@@ -83,18 +85,18 @@ public class TestSafepointLoopCoverage {
         return sum;
     }
 
-    static int allocationOnly(int n) {
+    static int allocationOnly(int n, int step) {
         int sum = 0;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n; i += step) {
             objectSink = new int[1];
             sum += i;
         }
         return sum;
     }
 
-    static int callsOnBothBranches(int n) {
+    static int callsOnBothBranches(int n, int step) {
         int sum = 0;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n; i += step) {
             if ((i & 1) == 0) {
                 sum += guaranteedSafepoint(i);
             } else {
@@ -104,25 +106,27 @@ public class TestSafepointLoopCoverage {
         return sum;
     }
 
-    static int multipleBackedges(int n) {
+    static int multipleBackedges(int n, int step) {
         int sum = 0;
         for (int i = 0; i < n;) {
             if ((i & 1) == 0) {
-                sum += i++;
+                sum += i;
+                i += step;
                 continue;
             }
-            sum += i++;
+            sum += i;
+            i += step;
         }
         return sum;
     }
 
-    static int nestedDoWhileCall(int outer, int inner) {
+    static int nestedDoWhileCall(int outer, int inner, int step) {
         int sum = 0;
-        for (int i = 0; i < outer; i++) {
+        for (int i = 0; i < outer; i += step) {
             int j = 0;
             do {
                 sum += guaranteedSafepoint(i + j);
-                j++;
+                j += step;
             } while (j < inner);
         }
         return sum;
@@ -141,12 +145,12 @@ public class TestSafepointLoopCoverage {
     }
 
     private static void runChild() {
-        System.out.println("RESULT unconditionalCall " + unconditionalCall(N));
-        System.out.println("RESULT conditionalCall " + conditionalCall(N));
-        System.out.println("RESULT allocationOnly " + allocationOnly(N));
-        System.out.println("RESULT callsOnBothBranches " + callsOnBothBranches(N));
-        System.out.println("RESULT multipleBackedges " + multipleBackedges(N));
-        System.out.println("RESULT nestedDoWhileCall " + nestedDoWhileCall(101, 3));
+        System.out.println("RESULT unconditionalCall " + unconditionalCall(N, 1));
+        System.out.println("RESULT conditionalCall " + conditionalCall(N, 1));
+        System.out.println("RESULT allocationOnly " + allocationOnly(N, 1));
+        System.out.println("RESULT callsOnBothBranches " + callsOnBothBranches(N, 1));
+        System.out.println("RESULT multipleBackedges " + multipleBackedges(N, 1));
+        System.out.println("RESULT nestedDoWhileCall " + nestedDoWhileCall(101, 3, 1));
     }
 
     private static OutputAnalyzer runChild(String llvmOptions) throws Exception {
@@ -217,7 +221,7 @@ public class TestSafepointLoopCoverage {
         assertEarlyPolls(output, "unconditionalCall", 1);
         assertEarlyPolls(output, "conditionalCall", 2);
         assertEarlyPolls(output, "allocationOnly", 2);
-        assertEarlyPolls(output, "callsOnBothBranches", 2);
+        assertEarlyPolls(output, "callsOnBothBranches", 1);
         assertEarlyPolls(output, "multipleBackedges", 3);
         assertEarlyPolls(output, "nestedDoWhileCall", 1);
     }
@@ -234,11 +238,11 @@ public class TestSafepointLoopCoverage {
         verifyResults(out.getStdout());
         String output = out.getOutput();
 
-        assertTrace(output, "unconditionalCall", "delete-all (call-covered)");
-        assertTrace(output, "conditionalCall", "keep-one (keeper in");
-        assertTrace(output, "allocationOnly", "keep-one (keeper in");
-        assertTrace(output, "callsOnBothBranches", "keep-one (keeper in");
-        assertTrace(output, "multipleBackedges", "keep-all (no dominating keeper)");
-        assertTrace(output, "nestedDoWhileCall", "delete-all (call-covered)");
+        assertTrace(output, "unconditionalCall", "retained-poll-cut (kept 0 of 1)");
+        assertTrace(output, "conditionalCall", "retained-poll-cut (kept 1 of 1)");
+        assertTrace(output, "allocationOnly", "retained-poll-cut (kept 1 of 1)");
+        assertTrace(output, "callsOnBothBranches", "retained-poll-cut (kept 0 of 1)");
+        assertTrace(output, "multipleBackedges", "retained-poll-cut (kept 2 of 2)");
+        assertTrace(output, "nestedDoWhileCall", "retained-poll-cut (kept 0 of 1)");
     }
 }

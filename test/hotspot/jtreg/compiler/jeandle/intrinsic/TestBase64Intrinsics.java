@@ -60,6 +60,11 @@ public class TestBase64Intrinsics {
             boolean compiled = args[0].equals("compiled");
             if (compiled) {
                 ChecksumBase64TestSupport.compile(callers);
+                // Settle the tail predicate before checking the stable compiled batch.
+                Asserts.assertEQ(encoders[0].encodeToString(new byte[]{'f'}), "Zg==");
+                if (!WhiteBox.getWhiteBox().isMethodCompiled(callers.get(0))) {
+                    ChecksumBase64TestSupport.compile(List.of(callers.get(0)));
+                }
             }
             ChecksumBase64TestSupport.flags("UseBASE64Intrinsics");
             String[] plain = {"", "f", "fo", "foo", "foob", "fooba", "foobar"};

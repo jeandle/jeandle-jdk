@@ -413,4 +413,3 @@ public class TestUnsafePlainGetPut {
                 "missing expected IR for " + what + "; pattern: " + regex);
     }
 }
-

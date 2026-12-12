@@ -438,6 +438,44 @@ ciProfileData* ciMethodData::bci_to_data(int bci, ciMethod* m) {
   return nullptr;
 }
 
+ciMethodData::TrapRecordability ciMethodData::trap_recordability_at(int bci) {
+  if (is_empty() || _data == nullptr || bci < 0) {
+    return TrapRecordUnavailable;
+  }
+  for (DataLayout* dp = data_layout_before(bci); is_valid(dp); dp = next_data_layout(dp)) {
+    if (dp->bci() == bci) {
+      return TrapRecordExisting;
+    }
+    if (dp->bci() > bci) {
+      break;
+    }
+  }
+  DataLayout* end = args_data_limit();
+  for (DataLayout* dp = extra_data_base(); dp < end; ) {
+    switch (dp->tag()) {
+      case DataLayout::no_tag:
+        return TrapRecordFreeExtraSlot;
+      case DataLayout::arg_info_data_tag:
+        return TrapRecordUnavailable;
+      case DataLayout::bit_data_tag:
+        if (dp->bci() == bci) {
+          return TrapRecordExisting;
+        }
+        break;
+      case DataLayout::speculative_trap_data_tag:
+        break;
+      default:
+        return TrapRecordUnavailable;
+    }
+    DataLayout* next = MethodData::next_extra(dp);
+    if (next <= dp || next > end) {
+      return TrapRecordUnavailable;
+    }
+    dp = next;
+  }
+  return TrapRecordUnavailable;
+}
+
 // Conservatively decode the trap_state of a ciProfileData.
 int ciMethodData::has_trap_at(ciProfileData* data, int reason) {
   typedef Deoptimization::DeoptReason DR_t;

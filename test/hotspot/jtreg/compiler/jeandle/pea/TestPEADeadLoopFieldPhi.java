@@ -27,10 +27,10 @@
  *          predecessor on every round. Note: the malformed-%pea.field.phi
  *          crash itself ( EliminateUnreachableBlocks -> removePredecessor ->
  *          removeIncomingValue(-1) ) is owned by lit tests 752/753/754,
- *          because the pre-PEA pipeline masks this shape at the VM level
- *          (LoopRotate preloads the merged field on the dead exit path, which
- *          keeps the phi receiver real until round-1 canonicalization removes
- *          the dead nest). `o == null` on a fresh allocation does not work
+ *          because pre-PEA canonicalization can change the field-load and exit
+ *          topology at the VM level, allowing the receiver to be eliminated
+ *          in the same round as the identity operands. `o == null` on a fresh
+ *          allocation does not work
  *          either: the implicit null check on the <init> receiver lets
  *          pre-PEA GVN fold the guard before PEA ever sees the loop.
  * @library /test/lib /
@@ -44,6 +44,7 @@
 package compiler.jeandle.pea;
 
 import java.lang.reflect.Method;
+import java.util.List;
 
 import jdk.test.lib.Asserts;
 
@@ -75,17 +76,36 @@ public class TestPEADeadLoopFieldPhi {
             // The guarded loop must survive the pre-PEA pipeline, otherwise
             // the test exercises nothing.
             before.assertPresent("sink(I)V");
-            Asserts.assertEquals(report.round(0).neverEscapes(), 2,
-                    deadLoop + ": the identity-compared a and b die first");
-            Asserts.assertEquals(
-                    report.round(0).effectCount("EliminateAllocation"), 2L,
-                    deadLoop + ": a and b are eliminated in round 0");
-            Asserts.assertTrue(
-                    report.round(1).effectCount("CreatePHI") == 1,
-                    deadLoop + ": the merge synthesizes the field PHI once "
-                            + "the dead nest is gone (round 1)");
-            Asserts.assertEquals(report.round(1).neverEscapes(), 1,
-                    deadLoop + ": o is eliminated once the dead nest is gone");
+            List<PEATestUtils.AllocationSite> allocations = before.allocations();
+            Asserts.assertEquals(before.allocationBCIs(), List.of(0, 9, 18),
+                    deadLoop + ": source identities of o, a and b");
+            before.assertPresent("icmp eq ptr addrspace(1) " + allocations.get(1).result()
+                    + ", " + allocations.get(2).result());
+            for (PEATestUtils.AllocationSite allocation : allocations) {
+                int bci = allocation.key().bci();
+                String source = "[ \"deopt\"(i64 0, i32 " + bci + ", i32 " + bci + ",";
+                List<PEATestUtils.PEAEffect> eliminated = report.effects("EliminateAllocation")
+                        .stream().filter(effect -> effect.detail().contains("@jeandle.new_instance(")
+                                && effect.detail().contains(source)).toList();
+                Asserts.assertEquals(eliminated.size(), 1,
+                        deadLoop + ": each original allocation is eliminated exactly once: "
+                                + allocation.key());
+                int latestRound = allocation.key().bci() == 0 ? 1 : 0;
+                Asserts.assertTrue(eliminated.get(0).iteration() <= latestRound,
+                        deadLoop + ": identity operands die in round 0; the receiver dies "
+                                + "in that round or the next");
+            }
+            Asserts.assertEquals(report.rounds().stream()
+                            .mapToInt(PEATestUtils.PEARound::neverEscapes).sum(), 3,
+                    deadLoop + ": all source objects never escape");
+            Asserts.assertEquals(report.effects("CreatePHI").size(), 1,
+                    deadLoop + ": the field merge synthesizes one PHI");
+            PEATestUtils.PEAEffect fieldPhi = report.effects("CreatePHI").get(0);
+            Asserts.assertTrue(fieldPhi.detail().contains("[VO=0]")
+                            && fieldPhi.detail().contains("offset=16"),
+                    deadLoop + ": the PHI belongs to o.f");
+            Asserts.assertTrue(report.effects("Materialize").isEmpty(),
+                    deadLoop + ": no source object needs materialization");
             Asserts.assertEquals(report.effects("EliminateAllocation").size(), 3,
                     deadLoop + ": all three allocations eliminated across rounds");
 

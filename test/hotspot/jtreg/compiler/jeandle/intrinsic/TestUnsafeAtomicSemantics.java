@@ -102,6 +102,14 @@ public class TestUnsafeAtomicSemantics {
         return method;
     }
 
+    private static int alignmentTraps(Method method) {
+        // The alignment guard can widen the Unsafe receiver check at the same invoke BCI.
+        return WB.getMethodTrapCount(method, "intrinsic")
+                + WB.getMethodTrapCount(method, "intrinsic_or_type_checked_inlining")
+                + WB.getMethodTrapCount(method, "predicate")
+                + WB.getMethodTrapCount(method, "profile_predicate");
+    }
+
     public static void main(String[] args) throws Exception {
         byte[] heap = new byte[64];
         long nativeAddress = U.allocateMemory(64);
@@ -139,30 +147,30 @@ public class TestUnsafeAtomicSemantics {
             Asserts.assertTrue(WB.isMethodCompiled(local), "local materialized execution");
 
             U.putShort(heap, BYTES + 25, (short) -123);
-            int traps = WB.getDeoptCount("intrinsic_or_type_checked_inlining", null);
+            int traps = WB.getMethodTrapCount(shorts);
             Asserts.assertEQ(Ops.caxShort(heap, BYTES + 25, (short) -123, (short) 300), (short) -123);
             Asserts.assertEQ(U.getShort(heap, BYTES + 25), (short) 300);
-            Asserts.assertEQ(WB.getDeoptCount("intrinsic_or_type_checked_inlining", null), traps,
+            Asserts.assertEQ(WB.getMethodTrapCount(shorts), traps,
                     "legal odd short uses compiled fast path without alignment trap");
             Asserts.assertTrue(WB.isMethodCompiled(shorts), "legal odd short stays compiled");
-            traps = WB.getDeoptCount("intrinsic_or_type_checked_inlining", null);
+            traps = alignmentTraps(shorts);
             for (int i = 0; i < 4; i++) {
                 try {
                     Ops.caxShort(heap, BYTES + 27, (short) 0, (short) 1);
                     throw new AssertionError("cross-word short must throw");
                 } catch (IllegalArgumentException expected) { }
             }
-            Asserts.assertGT(WB.getDeoptCount("intrinsic_or_type_checked_inlining", null), traps,
+            Asserts.assertGT(alignmentTraps(shorts), traps,
                     "cross-word short alignment guard executed");
 
             if (Platform.isX64()) {
                 long expected = 0x1234567887654321L;
                 long value = 0xfedcba9876543210L;
                 U.putLong(heap, BYTES + 1, expected);
-                traps = WB.getDeoptCount("intrinsic_or_type_checked_inlining", null);
+                traps = alignmentTraps(cax);
                 Asserts.assertEQ(Ops.caxLong(heap, BYTES + 1, expected, value), expected);
                 Asserts.assertEQ(U.getLong(heap, BYTES + 1), value);
-                Asserts.assertGT(WB.getDeoptCount("intrinsic_or_type_checked_inlining", null), traps, "long guard retained both double-slot arguments");
+                Asserts.assertGT(alignmentTraps(cax), traps, "long guard retained both double-slot arguments");
                 for (int i = 0; i < 4; i++) {
                     Asserts.assertEQ(Ops.caxLong(heap, BYTES + 1, value, expected), value);
                     Asserts.assertEQ(Ops.caxLong(heap, BYTES + 1, expected, value), expected);

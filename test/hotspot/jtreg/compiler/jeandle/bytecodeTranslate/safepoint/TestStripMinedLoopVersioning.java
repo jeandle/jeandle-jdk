@@ -212,7 +212,7 @@ public class TestStripMinedLoopVersioning {
         Asserts.assertFalse(IRDumpParser.traceChunkContains(
                 output, suffix(method), "strip-mine: wrapped loop"),
             method + ": rejected loop must remain unwrapped");
-        assertTrace(output, method, "keep-one");
+        assertTrace(output, method, "retained-poll-cut (kept 1 of 1)");
     }
 
     private static void runStructural() throws Exception {
@@ -229,7 +229,7 @@ public class TestStripMinedLoopVersioning {
         out.shouldHaveExitValue(0);
         for (String method : METHODS) {
             assertTrace(out.getOutput(), method,
-                        "inclusive-versioning: versioned");
+                        "inclusive: versioned");
             assertTrace(out.getOutput(), method, "strip-mine: wrapped loop");
             assertTrace(out.getOutput(), method,
                         "N=8, inclusive=1, batch-stride=7");

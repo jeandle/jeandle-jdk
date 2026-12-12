@@ -46,9 +46,10 @@ public class TestStripMinedLoopShapes {
     private static final int BUDGET = 8;
     private static final String STRUCTURAL_OPTIONS =
         "--print-after=safepoint-strip-mining " +
+        "--print-after=safepoint-budget-strip-mining " +
         "--print-after=safepoint-poll-elimination";
     private static final String TRACE_OPTIONS =
-        "--debug-only=safepoint-strip-mining,safepoint-poll-elimination";
+        "--debug-only=safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination";
     private static final String[] SCENARIOS = {
         "exclusiveLess", "decreasingArray", "notEqualIncreasing",
         "strideTwoConstant", "arrayLength", "twoRecurrences",
@@ -212,7 +213,10 @@ public class TestStripMinedLoopShapes {
         check("arrayLength", arrayLength(values), refArrayLength(values));
         check("twoRecurrences", twoRecurrences(73), refTwoRecurrences(73));
         check("withContinue", withContinue(61), refWithContinue(61));
-        check("withBreak", withBreak(80, 53), refWithBreak(80, 53));
+        for (int stop : new int[] {Integer.MIN_VALUE, 0, 1, BUDGET, 53, 80, Integer.MAX_VALUE}) {
+            check("withBreak", withBreak(80, stop), refWithBreak(80, stop));
+        }
+        check("withBreakZeroTrip", withBreak(0, 53), 0);
         check("withEarlyReturn", withEarlyReturn(80, 53),
               refWithEarlyReturn(80, 53));
         check("exactBudget", exactBudget(17), refExactBudget(17));
@@ -360,13 +364,21 @@ public class TestStripMinedLoopShapes {
             method + ": the relocated outer poll must carry the marker attribute");
     }
 
-    private static void assertUnminedWithPoll(String output, String method) {
+    private static void assertBudgetMined(String output, String method) {
         Asserts.assertTrue(minedSection(output, method).isEmpty(),
-            method + ": unsupported shape must remain unwrapped");
+            method + ": expected the independent-counter fallback");
+        String batch = IRDumpParser.extractNthSection(
+            output, "After", "SafepointBudgetStripMining", suffix(method), 0);
+        Asserts.assertTrue(batch.contains(".batch.poll"),
+            method + ": missing bounded-counter outer poll");
+        assertOuterAndReturnPolls(output, method);
+    }
+
+    private static void assertOuterAndReturnPolls(String output, String method) {
         String afterElimination = IRDumpParser.extractNthSection(
             output, "After", "SafepointPollElimination", suffix(method), 1);
         Asserts.assertEquals(IRDumpParser.countPolls(afterElimination), 2,
-            method + ": the original loop poll and return poll must survive");
+            method + ": the outer poll and return poll must survive");
     }
 
     private static void runStructural() throws Exception {
@@ -380,9 +392,10 @@ public class TestStripMinedLoopShapes {
         assertMined(output, "twoRecurrences");
         assertMined(output, "withContinue");
         assertMined(output, "withEarlyReturn");
-        assertUnminedWithPoll(output, "decreasingArray");
-        assertUnminedWithPoll(output, "arrayLength");
-        assertUnminedWithPoll(output, "withBreak");
+        assertBudgetMined(output, "decreasingArray");
+        assertMined(output, "arrayLength");
+        assertMined(output, "withBreak");
+        assertOuterAndReturnPolls(output, "withBreak");
 
         Asserts.assertTrue(minedSection(output, "exactBudget").isEmpty(),
             "exactBudget: a loop of exactly N iterations is within budget");
@@ -408,15 +421,15 @@ public class TestStripMinedLoopShapes {
 
         for (String method : List.of("exclusiveLess", "notEqualIncreasing",
                                      "strideTwoConstant", "twoRecurrences",
-                                     "withContinue",
-                                     "withEarlyReturn", "overBudget",
+                                     "withContinue", "arrayLength",
+                                     "withBreak", "withEarlyReturn", "overBudget",
                                      "exclusiveDoWhile", "inclusiveDoWhile")) {
             assertTrace(output, method, "strip-mine: wrapped loop");
         }
         assertTrace(output, "strideTwoConstant", "batch-stride=14");
-        assertTrace(output, "decreasingArray", "inclusive loop not versionable");
-        assertTrace(output, "arrayLength", "no canonical integer induction");
-        assertTrace(output, "withBreak", "no supported latch compare");
+        assertTrace(output, "decreasingArray", "no canonical integer induction");
+        assertTrace(output, "decreasingArray", "bounded-counter batch:");
+        assertTrace(output, "withBreak", "batch-stride=" + BUDGET);
         assertTrace(output, "exactBudget", "within budget (short loop)");
     }
 }

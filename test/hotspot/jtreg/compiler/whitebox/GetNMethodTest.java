@@ -74,6 +74,15 @@ public class GetNMethodTest extends CompilerWhiteBoxTest {
         Asserts.assertGT(nmethod.insts.length, 0,
                 "compiled method's instructions is empty");
         Asserts.assertNotNull(nmethod.code_blob_type, "blob type is null");
+        String compiler = "c1";
+        if (nmethod.comp_level == 4) {
+            if (Boolean.TRUE.equals(WHITE_BOX.getBooleanVMFlag("UseJVMCICompiler"))) {
+                compiler = "jvmci";
+            } else {
+                compiler = Boolean.TRUE.equals(WHITE_BOX.getBooleanVMFlag("UseJeandleCompiler")) ? "jeandle" : "c2";
+            }
+        }
+        Asserts.assertEQ(nmethod.compiler, compiler, "unexpected nmethod compiler");
         if (WHITE_BOX.getBooleanVMFlag("SegmentedCodeCache")) {
             Asserts.assertNE(nmethod.code_blob_type, BlobType.All);
             switch (nmethod.comp_level) {

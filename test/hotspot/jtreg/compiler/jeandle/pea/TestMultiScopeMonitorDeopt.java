@@ -19,8 +19,9 @@
 
 /*
  * @test
- * @summary PEA reconstructs every nested, reentrant, and interleaved virtual
- *          monitor across root and forced-inline scopes at active-frame deopt
+ * @summary Check virtual monitors and narrow oop locals in root and forced-inline
+ *          scopes at active-frame deoptimization
+ * @requires vm.gc.Serial
  * @library /test/lib /
  * @modules java.base/jdk.internal.misc
  * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
@@ -41,6 +42,7 @@ import java.util.Set;
 
 import jdk.internal.misc.Unsafe;
 import jdk.test.lib.Asserts;
+import jdk.test.whitebox.WhiteBox;
 
 public class TestMultiScopeMonitorDeopt {
     private static final String WRAPPER =
@@ -61,7 +63,11 @@ public class TestMultiScopeMonitorDeopt {
         }
 
         try (PEATestUtils.RunResult run =
-                builder(true, 2, target, inlineScope, requestDeopt).run()) {
+                builder(true, 2, target, inlineScope, requestDeopt)
+                        .extraFlags("-XX:+UseCompressedOops", "-Xms128m", "-Xmx128m",
+                                "-XX:HeapBaseMinAddress=64g", "-XX:+UseSerialGC",
+                                "-DcheckMovedOops=true")
+                        .run()) {
             assertShape(run, target, requestDeopt);
         }
     }
@@ -99,7 +105,8 @@ public class TestMultiScopeMonitorDeopt {
                 target + ": no owner always escapes");
         Asserts.assertEquals(after.allocationBCIs(), List.of(),
                 target + ": every virtual owner allocation is eliminated");
-        Asserts.assertEquals(run.finalIR(target).loweredAllocCount(), 0,
+        PEATestUtils.IRBody optimized = run.finalIR(target);
+        Asserts.assertEquals(optimized.loweredAllocCount(), 0,
                 target + ": no lowered owner allocation remains");
 
         String callee = PEATestUtils.MethodId.of(requestDeopt).llvmFunctionName();
@@ -117,6 +124,26 @@ public class TestMultiScopeMonitorDeopt {
         Asserts.assertEquals(bundle.inlineScopes().size(), 1,
                 target + ": exactly one forced-inline Java scope");
 
+        assertMonitors(bundle, target);
+
+        // Narrowing happens after PEA. Inspect the exact call that deoptimizes
+        // this activation, including its final monitor owners and object pool.
+        PEATestUtils.DeoptBundle state = optimized.deoptBundleAtJavaStatepoint(callee);
+        Asserts.assertEquals(state.scopes().size(), 2);
+        assertMonitors(state, target);
+        for (int index = 0; index < state.scopes().size(); index++) {
+            PEATestUtils.DeoptScope scope = state.scopes().get(index);
+            Asserts.assertEquals(scope.bci(), source.scopes().get(index).bci());
+            // savedRoot and savedInline occupy local 3 in their respective scopes.
+            PEATestUtils.DeoptValue ref = scope.locals().get(3);
+            Asserts.assertNotNull(ref, "missing saved reference in scope " + index);
+            Asserts.assertEquals(ref.basicType(), PEATestUtils.DeoptBasicType.NARROW_OOP);
+            Asserts.assertEquals(ref.kind(), PEATestUtils.DeoptValueKind.MATERIALIZED_OOP);
+        }
+    }
+
+    private static void assertMonitors(PEATestUtils.DeoptBundle bundle, Method target)
+            throws Exception {
         Map<Integer, Integer> ownerByMarker = descriptorIdsByMarker(bundle, target);
         int outerOwner = ownerByMarker.get(101);
         int innerOwner = ownerByMarker.get(202);
@@ -134,7 +161,6 @@ public class TestMultiScopeMonitorDeopt {
                 target + ": inline reentrant outer owner");
         assertMonitor(inline, 2, monitorOnlyOwner,
                 target + ": inline innermost monitor-only owner");
-
     }
 
     private static PEATestUtils.DeoptBundle exactBundle(
@@ -221,6 +247,8 @@ public class TestMultiScopeMonitorDeopt {
     public static class TestWrapper {
         private static final Method DEOPT_TARGET = target();
         private static int deoptRequests;
+        private static Object rootRef;
+        private static Object inlineRef;
 
         public static class LockState {
             public int id;
@@ -233,6 +261,8 @@ public class TestMultiScopeMonitorDeopt {
             new LockState();
             new MetadataLock();
             PEATestUtils.compileConfiguredTargetsAtLevel4();
+            rootRef = new Object();
+            inlineRef = new Object();
             int result = testNestedReentrantInterleaved(7);
             if (result != 38_039) {
                 throw new AssertionError("multi-scope monitor result " + result);
@@ -251,11 +281,12 @@ public class TestMultiScopeMonitorDeopt {
             inner.id = 202;
             inner.value = seed * 2;
 
+            Object savedRoot = rootRef;
             int innerResult;
             synchronized (outer) {
                 outer.value++;
                 innerResult = inlineScope(outer, inner, seed);
-                if (!Thread.holdsLock(outer)) {
+                if (savedRoot != rootRef || !Thread.holdsLock(outer)) {
                     return Integer.MIN_VALUE + 1;
                 }
                 outer.value += 7;
@@ -281,13 +312,14 @@ public class TestMultiScopeMonitorDeopt {
 
         private static int inlineScope(
                 LockState outer, LockState inner, int seed) {
+            Object savedInline = inlineRef;
             synchronized (inner) {
                 inner.value += 2;
                 synchronized (outer) {
                     outer.value += 4;
                     synchronized (new MetadataLock()) {
                         int token = requestDeopt();
-                        if (!Thread.holdsLock(outer)
+                        if (savedInline != inlineRef || !Thread.holdsLock(outer)
                                 || !Thread.holdsLock(inner)) {
                             return Integer.MIN_VALUE + 5;
                         }
@@ -313,6 +345,14 @@ public class TestMultiScopeMonitorDeopt {
             deoptRequests++;
             if (deoptRequests != 1) {
                 throw new AssertionError("deopt helper reexecuted");
+            }
+            if (Boolean.getBoolean("checkMovedOops")) {
+                WhiteBox wb = WhiteBox.getWhiteBox();
+                long rootAddress = wb.getObjectAddress(rootRef);
+                long inlineAddress = wb.getObjectAddress(inlineRef);
+                wb.youngGC();
+                Asserts.assertNE(wb.getObjectAddress(rootRef), rootAddress);
+                Asserts.assertNE(wb.getObjectAddress(inlineRef), inlineAddress);
             }
             PEATestUtils.ActiveFrameDeoptEvidence evidence =
                     PEATestUtils.deoptimizeActiveFrame(DEOPT_TARGET, 2);
