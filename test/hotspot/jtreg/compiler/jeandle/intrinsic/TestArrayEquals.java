@@ -47,6 +47,8 @@ public class TestArrayEquals {
                 "-XX:JeandleDumpDirectory=" + dump_path,
                 "-XX:CompileCommand=compileonly," + TestWrapper.class.getName() + "::arrayEqualsB",
                 "-XX:CompileCommand=compileonly," + TestWrapper.class.getName() + "::arrayEqualsC",
+                "-XX:CompileCommand=compileonly," + TestWrapper.class.getName() + "::arrayEqualsF",
+                "-XX:CompileCommand=compileonly," + TestWrapper.class.getName() + "::arrayEqualsD",
 
                 TestWrapper.class.getName()));
 
@@ -65,6 +67,11 @@ public class TestArrayEquals {
         FileCheck equalsC_Checker = new FileCheck(dump_path,
                 TestWrapper.class.getMethod("arrayEqualsC", char[].class, char[].class), false);
         equalsC_Checker.checkPattern("call hotspotcc i32 @jeandle.memcmp");
+
+        new FileCheck(dump_path, TestWrapper.class.getMethod("arrayEqualsF",
+                float[].class, float[].class), false).checkPattern("call hotspotcc i32 @jeandle.array_equals_float");
+        new FileCheck(dump_path, TestWrapper.class.getMethod("arrayEqualsD",
+                double[].class, double[].class), false).checkPattern("call hotspotcc i32 @jeandle.array_equals_double");
     }
 
     static public class TestWrapper {
@@ -108,6 +115,39 @@ public class TestArrayEquals {
             Asserts.assertFalse(arrayEqualsC(null, c1));
             Asserts.assertTrue(arrayEqualsC(null, null));
 
+            Asserts.assertTrue(arrayEqualsF(null, null));
+            Asserts.assertTrue(arrayEqualsD(null, null));
+            Asserts.assertFalse(arrayEqualsF(new float[0], null));
+            Asserts.assertFalse(arrayEqualsD(null, new double[0]));
+            Asserts.assertFalse(arrayEqualsF(new float[0], new float[1]));
+            Asserts.assertFalse(arrayEqualsD(new double[1], new double[0]));
+
+            // Exercise the vector body, its NaN correction and the scalar tail.
+            for (int len = 0; len <= 33; len++) {
+                float[] fa = new float[len];
+                float[] fb = new float[len];
+                double[] da = new double[len];
+                double[] db = new double[len];
+                Asserts.assertTrue(arrayEqualsF(fa, fb));
+                Asserts.assertTrue(arrayEqualsD(da, db));
+                for (int i = 0; i < len; i++) {
+                    fb[i] = -0.0f;
+                    db[i] = -0.0;
+                    Asserts.assertFalse(arrayEqualsF(fa, fb));
+                    Asserts.assertFalse(arrayEqualsD(da, db));
+                    fa[i] = Float.NaN;
+                    da[i] = Double.NaN;
+                    fb[i] = Float.POSITIVE_INFINITY;
+                    db[i] = Double.NEGATIVE_INFINITY;
+                    Asserts.assertFalse(arrayEqualsF(fa, fb));
+                    Asserts.assertFalse(arrayEqualsD(da, db));
+                    fb[i] = Float.intBitsToFloat(0xff800001 + i);
+                    db[i] = Double.longBitsToDouble(0xfff0000000000001L + i);
+                    Asserts.assertTrue(arrayEqualsF(fa, fb));
+                    Asserts.assertTrue(arrayEqualsD(da, db));
+                }
+            }
+
             // Sweep every length across the jeandle.memcmp dispatch paths
             // (byte loop n < 8, qword loop 8 <= n < 32, vector loop n >= 32)
             // with a mismatch at every offset, so the overlapping-tail
@@ -138,6 +178,14 @@ public class TestArrayEquals {
                     cb[p] ^= 1;
                 }
             }
+        }
+
+        public static boolean arrayEqualsF(float[] a, float[] b) {
+            return Arrays.equals(a, b);
+        }
+
+        public static boolean arrayEqualsD(double[] a, double[] b) {
+            return Arrays.equals(a, b);
         }
 
         public static boolean arrayEqualsB(byte[] a, byte[] b) {

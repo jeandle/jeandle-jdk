@@ -2363,6 +2363,7 @@ public final class Arrays {
      * @param a2 the other array to be tested for equality
      * @return {@code true} if the two arrays are equal
      */
+    @IntrinsicCandidate
     public static boolean equals(long[] a, long[] a2) {
         if (a==a2)
             return true;
@@ -2435,6 +2436,7 @@ public final class Arrays {
      * @param a2 the other array to be tested for equality
      * @return {@code true} if the two arrays are equal
      */
+    @IntrinsicCandidate
     public static boolean equals(int[] a, int[] a2) {
         if (a==a2)
             return true;
@@ -2507,6 +2509,7 @@ public final class Arrays {
      * @param a2 the other array to be tested for equality
      * @return {@code true} if the two arrays are equal
      */
+    @IntrinsicCandidate
     public static boolean equals(short[] a, short[] a2) {
         if (a==a2)
             return true;
@@ -2725,6 +2728,7 @@ public final class Arrays {
      * @param a2 the other array to be tested for equality
      * @return {@code true} if the two arrays are equal
      */
+    @IntrinsicCandidate
     public static boolean equals(boolean[] a, boolean[] a2) {
         if (a==a2)
             return true;
@@ -2803,6 +2807,7 @@ public final class Arrays {
      * @return {@code true} if the two arrays are equal
      * @see Double#equals(Object)
      */
+    @IntrinsicCandidate
     public static boolean equals(double[] a, double[] a2) {
         if (a==a2)
             return true;
@@ -2886,6 +2891,7 @@ public final class Arrays {
      * @return {@code true} if the two arrays are equal
      * @see Float#equals(Object)
      */
+    @IntrinsicCandidate
     public static boolean equals(float[] a, float[] a2) {
         if (a==a2)
             return true;

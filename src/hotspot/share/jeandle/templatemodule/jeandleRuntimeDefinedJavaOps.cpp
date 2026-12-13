@@ -106,8 +106,7 @@ DEF_JAVA_OP(current_thread, 0, llvm::PointerType::get(context, llvm::jeandle::Ad
   ir_builder.CreateRet(current_thread_ptr);
 JAVA_OP_END
 
-// Materialize the object bases before exposing the dispatcher and unsafe flag
-// stores. PEA treats this phase-1 operation as a conservative escaping call.
+// Only copies that survive PEA need the protected dispatch and real bases.
 // TODO: Investigate lowering after RS4GC to form raw addresses next to a single
 // protected leaf call and avoid address-space dispatch. Keep heap bases visible
 // to GC until then, without letting raw derived addresses cross a safepoint.
@@ -867,8 +866,9 @@ JAVA_OP_END
 // No GC barrier is applied (AS_NO_KEEPALIVE semantics): refersTo0 should not keep
 // the referent alive. Equivalent to C2's inline_reference_refersTo0() which uses
 // the AS_NO_KEEPALIVE decorator to suppress the G1 SATB pre-barrier.
-// Expose the comparison to PEA while retaining the referent read and CPUOrder.
-DEF_JAVA_OP(reference_refers_to, 0, llvm::Type::getInt32Ty(context),
+// Keep the read and CPUOrder together until PEA has folded comparisons
+// against unpublished objects. Live comparisons still need both operations.
+DEF_JAVA_OP(reference_refers_to, 1, llvm::Type::getInt32Ty(context),
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace),  // reference (this)
             llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace))  // obj
   llvm::Value* ref_obj    = func->getArg(0);

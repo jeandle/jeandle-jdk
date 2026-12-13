@@ -21,7 +21,7 @@
  *   - jeandle.memcmp on virtual byte/char array payloads, virtual against
  *     virtual and virtual against a concrete operand
  *   - validated arraycopy from a virtual primitive array to a concrete array
- *   - jeandle.unsafe_copy_memory between two virtual primitive arrays
+ *   - jeandle.unsafe_copy_memory with one or two virtual primitive arrays
  *   - one-sided aastore predicates (jeandle.array_store_check)
  *   - jeandle.reference_refers_to with a fresh referent argument
  *   - getClass / arraylength on merges of fresh allocations, including
@@ -136,6 +136,14 @@ public class PEAJavaOpFolds {
     }
 
     // ---------------- A. Arrays.equals: virtual vs virtual ----------------
+
+    @Benchmark public boolean equalsVirtualInts() {
+        return Arrays.equals(new int[] {ix, iy, iz, ix}, new int[] {ix, iy, iz, ix});
+    }
+
+    @Benchmark public boolean equalsVirtualDoubles() {
+        return Arrays.equals(new double[] {dx, dy}, new double[] {dx, dy});
+    }
 
     @Benchmark public boolean equalsVirtualBytes2() {
         byte[] a = {bx, by}, b = {bx, by};
@@ -275,7 +283,7 @@ public class PEAJavaOpFolds {
         return destDouble[3];
     }
 
-    // ---------------- C. Unsafe.copyMemory: virtual to virtual ----------------
+    // ---------------- C. Unsafe.copyMemory ----------------
 
     @Benchmark public int unsafeCopyVirtualBytes4() {
         byte[] s = {bx, by, bz, bw}, d = new byte[4];
@@ -308,10 +316,44 @@ public class PEAJavaOpFolds {
         return s[1] + s[2];
     }
 
-    @Benchmark public int unsafeCopyVirtualToConcrete8() {      // concrete destination (control)
+    @Benchmark public int unsafeCopyConcreteToVirtual8() {
+        byte[] d = new byte[8];
+        U.copyMemory(concreteBytes8, BYTE_BASE, d, BYTE_BASE, 8);
+        return d[0] + d[7];
+    }
+
+    // A null base denotes a native address. Guard the same reference used
+    // by copyMemory so this path remains heap-only after caller inlining.
+    @Benchmark public int unsafeCopyNonNullConcreteToVirtual8() {
+        byte[] s = concreteBytes8;
+        if (s == null) {
+            return 0;
+        }
+        byte[] d = new byte[8];
+        U.copyMemory(s, BYTE_BASE, d, BYTE_BASE, 8);
+        return d[0] + d[7];
+    }
+
+    @Benchmark public int unsafeCopyDynamicLength() {
+        byte[] d = new byte[8];
+        U.copyMemory(concreteBytes8, BYTE_BASE, d, BYTE_BASE, ix & 7);
+        return d[0] + d[6];
+    }
+
+    @Benchmark public int unsafeCopyVirtualToConcrete8() {
         byte[] s = {bx, by, bz, bw, bx, by, bz, bw};
         U.copyMemory(s, BYTE_BASE, destByte, BYTE_BASE, 8);
         return destByte[0] + destByte[7];
+    }
+
+    @Benchmark public int unsafeCopyVirtualToNonNullConcrete8() {
+        byte[] d = destByte;
+        if (d == null) {
+            return 0;
+        }
+        byte[] s = {bx, by, bz, bw, bx, by, bz, bw};
+        U.copyMemory(s, BYTE_BASE, d, BYTE_BASE, 8);
+        return d[0] + d[7];
     }
 
     // ---------------- D. aastore predicates ----------------

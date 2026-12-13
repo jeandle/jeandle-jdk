@@ -558,6 +558,12 @@ bool JeandleIntrinsicLowering::is_supported(vmIntrinsics::ID id) {
     // arrayequals
     case vmIntrinsics::_equalsB:
     case vmIntrinsics::_equalsC:
+    case vmIntrinsics::_equalsZ:
+    case vmIntrinsics::_equalsS:
+    case vmIntrinsics::_equalsI:
+    case vmIntrinsics::_equalsJ:
+    case vmIntrinsics::_equalsF:
+    case vmIntrinsics::_equalsD:
       return true;
 
     // Checksums and Base64 use conditionally generated platform stubs.
@@ -1581,11 +1587,23 @@ bool JeandleIntrinsicLowering::lower(vmIntrinsics::ID id, const ciMethod* target
     case vmIntrinsics::_isWhitespace:
       return lower_character_intrinsic(id);
 
-    // arraycopy
+    // Arrays.equals
     case vmIntrinsics::_equalsB:
       return lower_arrayequals(T_BYTE);
     case vmIntrinsics::_equalsC:
       return lower_arrayequals(T_CHAR);
+    case vmIntrinsics::_equalsZ:
+      return lower_arrayequals(T_BOOLEAN);
+    case vmIntrinsics::_equalsS:
+      return lower_arrayequals(T_SHORT);
+    case vmIntrinsics::_equalsI:
+      return lower_arrayequals(T_INT);
+    case vmIntrinsics::_equalsJ:
+      return lower_arrayequals(T_LONG);
+    case vmIntrinsics::_equalsF:
+      return lower_arrayequals(T_FLOAT);
+    case vmIntrinsics::_equalsD:
+      return lower_arrayequals(T_DOUBLE);
 
     case vmIntrinsics::_updateCRC32:
       return lower_update_crc32();
@@ -7387,7 +7405,9 @@ bool JeandleIntrinsicLowering::lower_arrayequals(BasicType element_type) {
 
   // Both arrays are non-null and have the same length on this edge. Only
   // this call may rely on the entire payload being readable after a mismatch.
-  llvm::CallInst* memcmp_result = _interp->call_java_op("jeandle.memcmp", {left_array_base, right_array_base, left_byte_length});
+  const char* op = element_type == T_FLOAT ? "jeandle.array_equals_float" :
+                   element_type == T_DOUBLE ? "jeandle.array_equals_double" : "jeandle.memcmp";
+  llvm::CallInst* memcmp_result = _interp->call_java_op(op, {left_array_base, right_array_base, left_byte_length});
   memcmp_result->addFnAttr(llvm::Attribute::get(ctx, llvm::jeandle::Attribute::ValidatedMemCmp));
   llvm::Value* is_equal = b.CreateICmpEQ(memcmp_result,
                                         llvm::ConstantInt::get(memcmp_result->getType(), 0));

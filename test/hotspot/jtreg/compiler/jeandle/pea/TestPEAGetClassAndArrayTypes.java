@@ -47,7 +47,7 @@ import jdk.test.lib.Asserts;
 public class TestPEAGetClassAndArrayTypes {
     private static final String WRAPPER =
             "compiler.jeandle.pea.TestPEAGetClassAndArrayTypes$TestWrapper";
-    private static final Pattern JAVA_KLASS = Pattern.compile("\"java-klass\"=\"([0-9]+)\"");
+    private static final Pattern CLASS_HANDLE = Pattern.compile("@oop_handle_java\\.lang\\.Class_[0-9]+");
 
     public static void main(String[] args) throws Exception {
         PEATestUtils.assertPhiParserContracts();
@@ -90,16 +90,17 @@ public class TestPEAGetClassAndArrayTypes {
             // per-path property is a value of the merge, and what PEA does
             // with the allocations.
             assertMergeFolded(run, lengthPhi, 0, 0, 0, 0, "10", "20");
-            assertMergeFolded(run, classPhi, 2, 2, 0, 0,
-                    allocationKlasses(run, classPhi));
+            assertMergeFolded(run, classPhi, 2, 2, 0, 0);
+            assertMirrorMerge(run, classPhi);
             assertMergeFolded(run, typePhi, 2, 2, 0, 0);
             // A merge that the loop carries across its backedge is not one
             // virtual object: its reference is live in the deoptimization
             // state of the safepoint poll in the loop, so the allocations of
             // the body are materialized again.
             assertMergeFolded(run, lengthLoopPhi, 2, 2, 2, 2, "5", "10", "20");
-            assertMergeFolded(run, classLoopPhi, 3, 3, 2, 2,
-                    allocationKlasses(run, classLoopPhi));
+            assertMergeFolded(run, classLoopPhi, 3, 3, 2, 2);
+            assertMirrorMerge(run, classLoopPhi);
+            assertMirrorMerge(run, deoptPhi);
             var cycle = run.report(uniform).round0Before();
             cycle.assertAbsent("jeandle.arraylength");
             assertMergedValue(cycle, uniform, "4");
@@ -167,19 +168,21 @@ public class TestPEAGetClassAndArrayTypes {
         Asserts.assertTrue(merged, target + ": " + property + " is not a value of the merge");
     }
 
-    /** The exact classes of the allocations of the first round, as IR operands. */
-    private static String[] allocationKlasses(PEATestUtils.RunResult run, Method target) {
+    /** The two possible classes are registered oop slots, including across loop polls. */
+    private static void assertMirrorMerge(PEATestUtils.RunResult run, Method target) {
         PEATestUtils.IRBody before = run.report(target).round0Before();
-        Set<String> klasses = new HashSet<>();
+        before.assertAbsent("jeandle.get_class");
+        before.assertAbsent("jeandle.klass_mirror");
+        Set<String> handles = new HashSet<>();
         for (String line : before.lines()) {
-            if (!line.contains("@jeandle.new_instance(") && !line.contains("@jeandle.new_array(")) {
-                continue;
+            if (line.contains(" = phi ptr ") || line.contains(" = select ")) {
+                Matcher handle = CLASS_HANDLE.matcher(line);
+                while (handle.find()) {
+                    handles.add(handle.group());
+                }
             }
-            Matcher klass = JAVA_KLASS.matcher(line);
-            Asserts.assertTrue(klass.find(), target + ": an allocation without a class: " + line);
-            klasses.add("inttoptr (i64 " + klass.group(1) + " to ptr)");
         }
-        return klasses.toArray(String[]::new);
+        Asserts.assertEquals(handles.size(), 2, target + ": expected both mirror handles");
     }
 
     private static void assertGetClassFolded(PEATestUtils.RunResult run, Method target,
@@ -262,6 +265,9 @@ public class TestPEAGetClassAndArrayTypes {
             deoptTarget = TestWrapper.class.getMethod("deoptPhi", boolean.class);
             Asserts.assertEquals(deoptPhi(false).getClass(), Other.class);
             Asserts.assertEquals(observedMirror, Other.class);
+            // Exercise both slots in the installed code again after the collection.
+            Asserts.assertEquals(classPhi(true), Pojo.class);
+            Asserts.assertEquals(classPhi(false), Other.class);
 
             String payload = Long.toUnsignedString(digest, 16);
             if (EXPECTED_DIGEST != null) {
@@ -389,6 +395,8 @@ public class TestPEAGetClassAndArrayTypes {
 
         private static void requestDeopt() {
             if (deoptTarget != null) {
+                // The selected mirror and the receiver are both live in deopt state.
+                jdk.test.whitebox.WhiteBox.getWhiteBox().fullGC();
                 PEATestUtils.deoptimizeActiveFrame(deoptTarget, 2);
             }
         }

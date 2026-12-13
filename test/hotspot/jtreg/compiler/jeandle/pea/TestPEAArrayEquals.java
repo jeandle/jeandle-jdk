@@ -19,7 +19,7 @@
 
 /*
  * @test
- * @summary Compare bounded virtual byte and char array payloads without allocating
+ * @summary Compare virtual primitive array payloads without allocating
  * @library /test/lib /
  * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
@@ -39,7 +39,14 @@ public class TestPEAArrayEquals {
     public static void main(String[] args) throws Exception {
         Method bytes = Workload.class.getMethod("bytes", byte.class, byte.class);
         Method chars = Workload.class.getMethod("chars", char.class, char.class);
+        Method bools = Workload.class.getMethod("bools", boolean.class, boolean.class);
+        Method shorts = Workload.class.getMethod("shorts", short.class, short[].class);
+        Method ints = Workload.class.getMethod("ints", int.class, int.class);
+        Method longs = Workload.class.getMethod("longs", long.class, long[].class);
+        Method floats = Workload.class.getMethod("floats", float.class, float.class);
+        Method doubles = Workload.class.getMethod("doubles", double.class, double[].class);
         Method mixed = Workload.class.getMethod("mixed", byte.class, byte[].class);
+        Method repeated = Workload.class.getMethod("repeated", byte.class, byte.class, byte[].class);
         Method window = Workload.class.getMethod("window", byte.class, byte[].class);
         Method empty = Workload.class.getMethod("empty", byte[].class);
         Method fromStatic = Workload.class.getMethod("fromStatic", byte.class, byte.class);
@@ -47,7 +54,8 @@ public class TestPEAArrayEquals {
                 byte.class, byte.class);
         Method fromMerge = Workload.class.getMethod("fromMerge", Workload.Holder.class,
                 boolean.class, byte.class, byte.class);
-        Method[] targets = {bytes, chars, mixed, window, empty, fromStatic, fromField, fromMerge};
+        Method[] targets = {bytes, chars, bools, shorts, ints, longs, floats, doubles,
+                            mixed, repeated, window, empty, fromStatic, fromField, fromMerge};
         // A child VM inherits neither this VM's heap size nor its compressed
         // reference layout; both decide whether the loaded operand is narrow.
         String[] layout = {
@@ -62,8 +70,11 @@ public class TestPEAArrayEquals {
             for (Method target : targets) {
                 var report = run.report(target);
                 var before = report.round0Before();
-                before.assertPresent("@jeandle.memcmp(");
-                int allocations = target == bytes || target == chars ? 2 : 1;
+                String op = target == floats ? "@jeandle.array_equals_float("
+                        : target == doubles ? "@jeandle.array_equals_double(" : "@jeandle.memcmp(";
+                before.assertPresent(op);
+                int allocations = target == bytes || target == chars || target == bools
+                        || target == ints || target == floats ? 2 : 1;
                 Asserts.assertEquals(before.peaAllocCount(), allocations, target.toString());
                 var after = report.finalAfter();
                 if (target == fromMerge) {
@@ -75,9 +86,13 @@ public class TestPEAArrayEquals {
                             target.toString());
                     continue;
                 }
-                after.assertAbsent("@jeandle.memcmp(");
+                after.assertAbsent(op);
+                if (target == repeated) {
+                    after.assertLineCount("load <16 x i8>, ptr addrspace(1)", 1);
+                    after.assertPresent("shufflevector");
+                }
                 if (target == window) {
-                    after.assertLineCount("load i64, ptr addrspace(1)", 3);
+                    after.assertLineCount("load i8, ptr addrspace(1)", 17);
                     Asserts.assertFalse(after.lines().stream().anyMatch(line ->
                             line.contains("select i1") && line.contains("ptr addrspace(1)")),
                             "checked loads must be independent of earlier comparisons");
@@ -103,8 +118,36 @@ public class TestPEAArrayEquals {
             return Arrays.equals(new char[] {x, 257}, new char[] {y, 257});
         }
 
+        public static boolean bools(boolean x, boolean y) {
+            return Arrays.equals(new boolean[] {true, x}, new boolean[] {true, y});
+        }
+
+        public static boolean shorts(short x, short[] other) {
+            return Arrays.equals(new short[] {x, -1, 257}, other);
+        }
+
+        public static boolean ints(int x, int y) {
+            return Arrays.equals(new int[] {1, x, -1}, new int[] {1, y, -1});
+        }
+
+        public static boolean longs(long x, long[] other) {
+            return Arrays.equals(new long[] {x, 1L << 40}, other);
+        }
+
+        public static boolean floats(float x, float y) {
+            return Arrays.equals(new float[] {x, -0.0f}, new float[] {y, -0.0f});
+        }
+
+        public static boolean doubles(double x, double[] other) {
+            return Arrays.equals(new double[] {Double.NaN, x}, other);
+        }
+
         public static boolean mixed(byte x, byte[] other) {
             return Arrays.equals(new byte[] {x, 0, 42}, other);
+        }
+
+        public static boolean repeated(byte x, byte y, byte[] other) {
+            return Arrays.equals(new byte[] {x, y, x, y, x, y, x, y, x, y, x, y, x, y, x, y}, other);
         }
 
         public static boolean window(byte x, byte[] other) {
@@ -146,11 +189,39 @@ public class TestPEAArrayEquals {
             bytes((byte) 0, (byte) 0);
             chars((char) 256, (char) 256);
             mixed((byte) 0, other);
+            byte[] key = new byte[16];
+            repeated((byte) 0, (byte) 0, key);
             empty(zeroLength);
             fromStatic((byte) 0, (byte) 0);
             fromField(holder, (byte) 0, (byte) 0);
             fromMerge(holder, true, (byte) 0, (byte) 0);
+            bools(true, true);
+            shorts((short) 0, new short[] {0, -1, 257});
+            ints(0, 0);
+            longs(0L, new long[] {0L, 1L << 40});
+            floats(0.0f, 0.0f);
+            doubles(0.0, new double[] {Double.NaN, 0.0});
             PEATestUtils.compileConfiguredTargetsAtLevel4();
+
+            Asserts.assertTrue(bools(false, false));
+            Asserts.assertFalse(bools(true, false));
+            Asserts.assertTrue(shorts(Short.MIN_VALUE, new short[] {Short.MIN_VALUE, -1, 257}));
+            Asserts.assertFalse(shorts((short) 0, new short[] {0, -1, 1}));
+            Asserts.assertTrue(ints(Integer.MIN_VALUE, Integer.MIN_VALUE));
+            Asserts.assertFalse(ints(Integer.MIN_VALUE, 0));
+            Asserts.assertTrue(longs(Long.MIN_VALUE, new long[] {Long.MIN_VALUE, 1L << 40}));
+            Asserts.assertFalse(longs(0L, new long[] {0L, 0L}));
+            Asserts.assertTrue(floats(Float.intBitsToFloat(0xff800001), Float.NaN));
+            Asserts.assertFalse(floats(-0.0f, +0.0f));
+            Asserts.assertTrue(floats(Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY));
+            Asserts.assertFalse(floats(Float.NaN, Float.POSITIVE_INFINITY));
+            double nan = Double.longBitsToDouble(0xfff0000000000001L);
+            Asserts.assertTrue(doubles(Double.NaN, new double[] {nan, nan}));
+            Asserts.assertTrue(doubles(1.0, new double[] {nan, 1.0}));
+            Asserts.assertFalse(doubles(0.0, new double[] {nan, -0.0}));
+            Asserts.assertFalse(doubles(1.0, new double[] {Double.POSITIVE_INFINITY, 1.0}));
+            Asserts.assertFalse(doubles(nan, new double[] {nan}));
+            Asserts.assertFalse(doubles(nan, null));
 
             for (int i = 0; i < 512; ++i) {
                 byte x = (byte) i;
@@ -160,6 +231,13 @@ public class TestPEAArrayEquals {
                 char d = same ? c : (char) (c ^ 0x8000);
                 Asserts.assertEquals(bytes(x, y), same);
                 Asserts.assertEquals(chars(c, d), same);
+                for (int j = 0; j < key.length; j += 2) {
+                    key[j] = x;
+                    key[j + 1] = y;
+                }
+                Asserts.assertTrue(repeated(x, y, key));
+                key[i % key.length] ^= 1;
+                Asserts.assertFalse(repeated(x, y, key));
                 other[0] = y;
                 other[2] = 42;
                 Asserts.assertEquals(mixed(x, other), same);

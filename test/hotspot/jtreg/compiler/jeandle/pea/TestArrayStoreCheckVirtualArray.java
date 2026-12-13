@@ -68,9 +68,10 @@ public class TestArrayStoreCheckVirtualArray {
         Method materialized = TestWrapper.class.getMethod("testMaterializedArray", Object.class);
         Method primitive = TestWrapper.class.getMethod("testPrimitiveArray");
         Method disjoint = TestWrapper.class.getMethod("testDisjointExactValue", boolean.class);
+        Method unrelated = TestWrapper.class.getMethod("testUnrelatedBound", TestWrapper.Box.class);
         Method objectComponent = TestWrapper.class.getMethod("testObjectComponentUnknownValue");
         Method[] targets = {stringAndNull, component, covariance, incompatible,
-                unknown, materialized, primitive, disjoint, objectComponent};
+                unknown, materialized, primitive, disjoint, unrelated, objectComponent};
         // A child VM inherits neither this VM's heap size nor its compressed
         // reference layout; the layout under test is passed to it explicitly.
         String[] layout = {
@@ -86,7 +87,8 @@ public class TestArrayStoreCheckVirtualArray {
             assertCompatibleVirtual(run, covariance, 1, 2, 2);
             assertVirtualArrayFailure(run, incompatible, 2, false);
             assertVirtualArrayFailure(run, unknown, 1, true);
-            assertNullTestPredicate(run, disjoint);
+            assertNullTestPredicate(run, disjoint, 1);
+            assertNullTestPredicate(run, unrelated, 0);
             assertObjectComponentUnknownValue(run, objectComponent);
             assertConservative(run, materialized, 1, 2, 1);
             assertPrimitiveControl(run, primitive);
@@ -150,25 +152,25 @@ public class TestArrayStoreCheckVirtualArray {
                 target + ": failed aastore resumes at its original BCI");
     }
 
-    // An exact value type disjoint from the component type leaves only the
+    // A value type disjoint from the component type leaves only the
     // null test: no Klass is needed to reject every non-null value.
-    private static void assertNullTestPredicate(PEATestUtils.RunResult run, Method target)
+    private static void assertNullTestPredicate(PEATestUtils.RunResult run, Method target,
+                                                int valueAllocations)
             throws Exception {
         PEATestUtils.PEAReport report = run.report(target);
         PEATestUtils.IRBody before = report.round0Before();
-        Asserts.assertEquals(before.peaAllocCount(), 2, target + ": source allocations");
+        Asserts.assertEquals(before.peaAllocCount(), valueAllocations + 1, target + ": source allocations");
         before.assertLineCount(ARRAY_STORE_CHECK, 2);
         PEATestUtils.IRBody after = report.finalAfter();
         after.assertAbsent(ARRAY_STORE_CHECK);
         after.assertAbsent("@jeandle.check_nullable_value");
         after.assertAbsent("@jeandle.check_array_component");
         assertNullTestDecidesStoreCheck(after, target);
-        // The array stays virtual. The value is a merge of null and an
-        // allocation that the failing state of the store keeps alive, so it
-        // stays allocated.
+        // The array stays virtual. A value allocation merged with null is
+        // kept alive by the failing state of the store.
         after.assertAbsent("@jeandle.new_array");
-        Asserts.assertEquals(after.peaAllocCount(), 1, target + ": the value is allocated");
-        Asserts.assertEquals(run.finalIR(target).loweredAllocCount(), 1,
+        Asserts.assertEquals(after.peaAllocCount(), valueAllocations, target + ": value allocations");
+        Asserts.assertEquals(run.finalIR(target).loweredAllocCount(), valueAllocations,
                 target + ": final dump allocation");
     }
 
@@ -429,6 +431,10 @@ public class TestArrayStoreCheckVirtualArray {
             int disjointTag = testDisjointExactValue(false);
             Asserts.assertEquals(disjointNull, 84);
             Asserts.assertEquals(disjointTag, 85);
+            int unrelatedNull = testUnrelatedBound(null);
+            int unrelatedBox = testUnrelatedBound(new Box());
+            Asserts.assertEquals(unrelatedNull, 86);
+            Asserts.assertEquals(unrelatedBox, 87);
             Object storedNull = testObjectComponentUnknownValue();
             Box box = new Box();
             pending = box;
@@ -454,7 +460,7 @@ public class TestArrayStoreCheckVirtualArray {
             for (int value : new int[] {stringAndNull, component, covariance, incompatible,
                     unknownCompatible, unknownNull, unknownIncompatible,
                     materializedCompatible, materializedNull, materializedIncompatible,
-                    primitive, disjointNull, disjointTag, objectComponent}) {
+                    primitive, disjointNull, disjointTag, unrelatedNull, unrelatedBox, objectComponent}) {
                 digest = mix(digest, value);
             }
             System.out.println("PEA-RESULT:" + Long.toUnsignedString(digest, 16));
@@ -538,6 +544,19 @@ public class TestArrayStoreCheckVirtualArray {
                 return array[0] == null ? 84 : -840;
             } catch (ArrayStoreException expected) {
                 return array[0] == sentinel ? 85 : -850;
+            }
+        }
+
+        // Box need not be exact. No subclass can also be a String.
+        public static int testUnrelatedBound(Box value) {
+            Object[] array = new String[1];
+            Object sentinel = "unrelated-sentinel";
+            array[0] = sentinel;
+            try {
+                array[0] = value;
+                return array[0] == null ? 86 : -86;
+            } catch (ArrayStoreException expected) {
+                return array[0] == sentinel ? 87 : -87;
             }
         }
 

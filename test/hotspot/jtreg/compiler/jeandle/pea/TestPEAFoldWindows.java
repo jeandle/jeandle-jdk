@@ -99,9 +99,11 @@ public class TestPEAFoldWindows {
             privateCopy.round0Before().assertPresent("@jeandle.copy(");
             privateCopy.finalAfter().assertAbsent("@jeandle.copy(");
             Asserts.assertEquals(privateCopy.finalAfter().peaAllocCount(), 1, "concrete destination");
-            privateCopy.finalAfter().assertLineCount("store i32 ", 8);
+            privateCopy.finalAfter().assertLineCount("store atomic i32 ", 8);
             assertFolded(run, copy, 1, "@jeandle.copy(");
             run.report(copy).finalAfter().assertLineCount("store atomic i32 ", 12);
+            // The copied payload cannot change the static reference to sink.
+            run.finalIR(copy).assertLineCount("load atomic ptr addrspace(", 1);
             assertFolded(run, unsafe, 2, "@jeandle.unsafe_copy_memory(");
         }
     }

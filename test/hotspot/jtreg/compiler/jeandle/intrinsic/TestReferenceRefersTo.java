@@ -55,6 +55,10 @@ public class TestReferenceRefersTo {
         return ref.refersTo(new Object());
     }
 
+    private static void testUnused(WeakReference<Object> ref, Object obj) {
+        ref.refersTo(obj);
+    }
+
     private static boolean testPhantomRefersTo(PhantomReference<Object> ref, Object obj) {
         // This call will be intrinsified to jeandle.reference_refers_to
         return ref.refersTo(obj);
@@ -72,6 +76,12 @@ public class TestReferenceRefersTo {
                 "WeakReference.refersTo(null) should return false when referent is non-null");
 
         Asserts.assertFalse(testFresh(weakRef));
+        testUnused(weakRef, obj);
+        try {
+            testUnused(null, obj);
+            throw new AssertionError("null Reference receiver with unused result");
+        } catch (NullPointerException expected) {
+        }
         try {
             testFresh(null);
             throw new AssertionError("null Reference receiver");
@@ -109,8 +119,13 @@ public class TestReferenceRefersTo {
 
         FileCheck fresh = optimizedRoot("testFresh", WeakReference.class);
         fresh.checkNotPattern("(?:call|invoke).*@(?:jeandle\\.)?new_instance\\b");
-        fresh.check("fence syncscope(\"singlethread\") seq_cst");
+        fresh.checkNot("fence syncscope(\"singlethread\") seq_cst");
         fresh.check("ret i32 0");
+
+        FileCheck unused = optimizedRoot("testUnused", WeakReference.class, Object.class);
+        unused.checkNotPattern("load atomic ptr addrspace\\([13]\\)");
+        unused.checkNot("fence syncscope(\"singlethread\") seq_cst");
+        unused.check("ret void");
     }
 
     private static FileCheck optimizedRoot(String name, Class<?>... parameters) throws Exception {

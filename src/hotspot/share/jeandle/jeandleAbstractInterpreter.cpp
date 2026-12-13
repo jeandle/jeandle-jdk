@@ -29,6 +29,7 @@
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/Deoptimization.h"
 #include "llvm/IR/Jeandle/GCStrategy.h"
+#include "llvm/IR/Jeandle/HeapAccess.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/Metadata.h"
@@ -2785,6 +2786,11 @@ void JeandleAbstractInterpreter::do_get_xxx(ciField* field, bool is_static) {
     bt = T_OBJECT; // The JavaOp performs compressed-oop decoding itself.
   } else {
     value = load_from_address(addr, bt, ordering);
+    if (is_reference_type(field->layout_type())) {
+      llvm::cast<llvm::LoadInst>(value)->setMetadata(
+          llvm::LLVMContext::MD_tbaa,
+          llvm::jeandle::getHeapAccessTag(*_context, llvm::jeandle::HeapAccess::ReferenceField));
+    }
   }
 
   // Attach java-klass metadata to the actual field load before decoding.
