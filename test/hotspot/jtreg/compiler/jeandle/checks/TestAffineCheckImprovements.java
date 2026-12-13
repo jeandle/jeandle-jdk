@@ -33,6 +33,11 @@
  *      -XX:CompileThreshold=100 -XX:+JeandleDumpIR -XX:-JeandleDoPEA
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestAffineCheckImprovements::test*
  *      compiler.jeandle.checks.TestAffineCheckImprovements
+ * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
+ *      -XX:+OmitStackTraceInFastThrow -XX:-StackTraceInThrowable -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler
+ *      -XX:CompileThreshold=100 -XX:+JeandleDumpIR
+ *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestAffineCheckImprovements::test*
+ *      compiler.jeandle.checks.TestAffineCheckImprovements fast
  */
 package compiler.jeandle.checks;
 
@@ -122,14 +127,19 @@ public class TestAffineCheckImprovements {
         Asserts.assertEquals(effects, expectedEffects, "effects before first dynamic failure");
     }
 
-    private static void hotCase(Method method, int[] a, int end, int first, int second, int scale) {
+    private static void hotCase(Method method, int[] a, int end, int first, int second, int scale,
+                                boolean fast) {
         effects = 0;
         handlers = 0;
         int expected = referenceHot(a, end, first, second, scale);
         int expectedEffects = effects;
         int expectedHandlers = handlers;
-        assertCompiled(method);
+        Object[] code = WB.getNMethod(method, false);
+        Asserts.assertEquals(code[5], "jeandle");
         int predicates = WB.getMethodTrapCount(method, "profile_predicate");
+        int widened = WB.getMethodTrapCount(method, "predicate");
+        int ranges = WB.getMethodTrapCount(method, "range_check");
+        int deopts = WB.getDeoptCount();
         effects = 0;
         handlers = 0;
         Asserts.assertEquals(testHotHandler(a, end, first, second, scale), expected, "partial sum in handler");
@@ -137,10 +147,16 @@ public class TestAffineCheckImprovements {
         Asserts.assertEquals(handlers, expectedHandlers, "ordinary handler executed");
         Asserts.assertEquals(WB.getMethodTrapCount(method, "profile_predicate"), predicates,
                 "hot range fallback must not be strengthened by a cold null guard");
-        Asserts.assertTrue(WB.isMethodCompiled(method), "hot handler target remains compiled after fallback");
+        Asserts.assertEquals(WB.getMethodTrapCount(method, "predicate"), widened);
+        int expectedTraps = fast ? 0 : expectedHandlers;
+        Asserts.assertEquals(WB.getMethodTrapCount(method, "range_check") - ranges, expectedTraps,
+                "range trap count");
+        Asserts.assertEquals(WB.getDeoptCount() - deopts, expectedTraps, "actual deoptimizations");
+        Asserts.assertEquals(WB.getNMethod(method, false)[3], code[3], "same ordinary entry");
     }
 
     public static void main(String[] args) throws Exception {
+        boolean fast = args.length != 0;
         int[] a = new int[64];
         for (int i = 0; i < a.length; i++) {
             a[i] = i * 7 + 3;
@@ -160,27 +176,35 @@ public class TestAffineCheckImprovements {
             int scale = iteration % 3 == 0 ? -3 : iteration % 3 == 1 ? 0 : 3;
             int offset = scale < 0 ? 63 : first;
             testDynamic(a, 10, offset, scale);
-            testHotHandler(a, iteration % 16 == 0 ? 15 : 10, first, second, 3);
+            // Train failures at both array accesses.
+            testHotHandler(a, iteration % 16 == 0 ? 15 : 10, iteration % 16 == 1 ? 64 : first, second, 3);
         }
         assertCompiled(combined);
         assertCompiled(dynamic);
-        // Compile with the recorded throwing profile so the ordinary handler is present.
+        // Recompile with the throwing profile before testing both exception paths.
         WB.deoptimizeMethod(hot);
         assertCompiled(hot);
         CheckLoopShape.assertVersioned(combined, false);
         CheckLoopShape.assertVersioned(dynamic, false);
-        CheckLoopShape.assertVersioned(hot, false);
+        if (fast) {
+            // Both range checks must branch to the local catch at BCI 65.
+            CheckLoopShape.assertVersioned(hot, false, "bci_65", 2);
+        } else {
+            CheckLoopShape.assertVersioned(hot, false);
+        }
         Asserts.assertEquals(testCombined(a, 1, 0, 0), a[0] + a[0]);
         Asserts.assertEquals(testCombined(null, 0, 0, 0), 0);
         for (int scale : new int[] {Integer.MIN_VALUE, Integer.MIN_VALUE + 1, -3, -1, 0,
                                    1, 3, Integer.MAX_VALUE - 1, Integer.MAX_VALUE}) {
-            dynamicCase(dynamic, a, 25, scale < 0 ? 63 : 0, scale);
-            dynamicCase(dynamic, a, 1, 0, scale);
-            hotCase(hot, a, 25, 0, 0, scale);
-            hotCase(hot, a, 25, 63, 64, scale);
+            if (!fast) {
+                dynamicCase(dynamic, a, 25, scale < 0 ? 63 : 0, scale);
+                dynamicCase(dynamic, a, 1, 0, scale);
+            }
+            hotCase(hot, a, 25, 0, 0, scale, fast);
+            hotCase(hot, a, 25, 63, 64, scale, fast);
         }
         dynamicCase(dynamic, null, 0, 0, Integer.MIN_VALUE);
-        hotCase(hot, null, 0, 0, 0, Integer.MAX_VALUE);
+        hotCase(hot, null, 0, 0, 0, Integer.MAX_VALUE, fast);
         System.out.println("AFFINE_CHECK_IMPROVEMENTS_EXECUTED");
     }
 }

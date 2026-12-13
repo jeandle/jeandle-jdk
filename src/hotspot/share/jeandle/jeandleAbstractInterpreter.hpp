@@ -523,10 +523,13 @@ class JeandleAbstractInterpreter : public StackObj {
   void uncommon_trap_if_should_post_on_exceptions(Deoptimization::DeoptReason reason);
   bool has_exception_handler();
   bool builtin_throw_is_hot(Deoptimization::DeoptReason reason);
-  llvm::Value* create_check_branch(llvm::Value* ok, llvm::BasicBlock* pass,
-                                   llvm::BasicBlock* fail, Deoptimization::DeoptReason reason);
+  void create_check_branch(llvm::Value* ok, llvm::BasicBlock* pass, llvm::BasicBlock* fail,
+                           Deoptimization::DeoptReason reason, bool hot, bool allow_widen = true);
+  void builtin_throw(Deoptimization::DeoptReason reason, llvm::BasicBlock* insert_block) {
+    builtin_throw(reason, insert_block, builtin_throw_is_hot(reason), nullptr);
+  }
   void builtin_throw(Deoptimization::DeoptReason reason, llvm::BasicBlock* insert_block,
-                     llvm::Value* original_check = nullptr);
+                     bool treat_throw_as_hot, llvm::Value* original_check);
 
   void newarray(int element_type);
   void anewarray(int klass_index);
@@ -575,14 +578,14 @@ class JeandleAbstractInterpreter : public StackObj {
 
   // Assert that an object is non-null: continue on the non-null path and
   // route the null path to the null-check failure handler.
-  void null_check(llvm::Value* obj);
+  void null_check(llvm::Value* obj, bool allow_widen = true);
   // Assert that an object is null: keep the null path and deoptimize the
   // unexpected non-null path.
   void null_assert(llvm::Value* obj);
 
   void zero_check(llvm::Value* divisor);
 
-  void boundary_check(llvm::Value* array_oop, llvm::Value* index);
+  void array_access_check(llvm::Value* array_oop, llvm::Value* index);
 
   void uncommon_trap(Deoptimization::DeoptReason, Deoptimization::DeoptAction,
                      llvm::BasicBlock* insert_block = nullptr, llvm::Value* original_check = nullptr);

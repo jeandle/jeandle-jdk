@@ -61,6 +61,7 @@ public class TestStringSearchRefinement {
                     "-XX:CompileCommand=compileonly," + CALLER + "::indexOfI*"));
             if (!width.equals("default")) {
                 command.add("-XX:MaxVectorSize=" + width);
+                command.add("-XX:JeandleLoopStripMiningIter=32");
             }
             command.add(TestStringSearchRefinement.class.getName());
             command.add("child");
@@ -82,6 +83,9 @@ public class TestStringSearchRefinement {
                     String ir = Files.readString(irFile);
                     if (!hasLinearFallback(ir, method)) {
                         throw new AssertionError("Missing bounded search fallback: " + method);
+                    }
+                    if (!method.equals("indexOfIUL") && !ir.contains("%tail.starts")) {
+                        throw new AssertionError("Missing short-tail check: " + method);
                     }
                     // The delayed learning budget survives across vector
                     // windows; a fixed third-character probe has no budget.
@@ -163,6 +167,23 @@ public class TestStringSearchRefinement {
                 if (size == 257) {
                     System.arraycopy(reverseNeedle, 0, reverseSource, 1024, size);
                     check(method, reverseSource, reverseNeedle, 1, sourceWide, targetWide);
+                }
+            }
+            if (sourceWide == targetWide) {
+                // One late failure can exhaust the comparison budget. Cover
+                // both sides of the byte threshold and the short tail cutoff.
+                int threshold = (targetWide ? 32768 : 65536);
+                for (int size : new int[] {threshold - 1, threshold, threshold + 1}) {
+                    char[] pattern = new char[size];
+                    Arrays.fill(pattern, base);
+                    for (int candidates : new int[] {1, 2, 5, 6, 17}) {
+                        char[] text = new char[size + candidates - 1];
+                        Arrays.fill(text, base);
+                        pattern[size - 2] = (char) (base + 1);
+                        check(method, text, pattern, 0, sourceWide, targetWide);
+                        System.arraycopy(pattern, 0, text, candidates - 1, size);
+                        check(method, text, pattern, 0, sourceWide, targetWide);
+                    }
                 }
             }
             // Few candidate starts can still require a long preprocessing

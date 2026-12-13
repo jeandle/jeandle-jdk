@@ -30,6 +30,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
@@ -98,6 +99,11 @@ final class CheckLoopShape {
     }
 
     static void assertVersioned(Method method, boolean osr) throws Exception {
+        assertVersioned(method, osr, null, 0);
+    }
+
+    static void assertVersioned(Method method, boolean osr, String rangeHandler,
+                                int expectedHandlerEdges) throws Exception {
         String prefix = method.getDeclaringClass().getName().replace('.', '_') + "_" + method.getName() + "_";
         List<Path> candidates;
         try (var paths = Files.list(Path.of(System.getProperty("user.dir")))) {
@@ -143,14 +149,20 @@ final class CheckLoopShape {
             slowOnly.removeAll(fast);
             Asserts.assertTrue(fastOnly.stream().flatMap(b -> blocks.get(b).stream())
                     .anyMatch(line -> line.contains("!llvm.loop")), "fast region contains a loop");
-            Asserts.assertFalse(fastOnly.stream().flatMap(b -> blocks.get(b).stream())
-                    .anyMatch(line -> line.startsWith("br i1 ")
-                            && (line.contains("boundary_check_fail") || line.contains("null_check_fail"))),
+            Predicate<String> entersHandler = line -> rangeHandler != null && line.startsWith("br i1 ")
+                    && line.contains("!jeandle.range.check") && line.contains("label %" + rangeHandler + ",");
+            Predicate<String> failure = line -> entersHandler.test(line) || (line.startsWith("br i1 ")
+                    && (line.contains("boundary_check_fail") || line.contains("null_check_fail")));
+            Asserts.assertFalse(fastOnly.stream().flatMap(b -> blocks.get(b).stream()).anyMatch(failure),
                     "fast loop has no array-check failure branch");
-            Asserts.assertTrue(slowOnly.stream().flatMap(b -> blocks.get(b).stream())
-                    .anyMatch(line -> line.startsWith("br i1 ")
-                            && (line.contains("boundary_check_fail") || line.contains("null_check_fail"))),
-                    "slow loop retains array-check failure branch");
+            if (rangeHandler != null) {
+                Asserts.assertEquals(slowOnly.stream().flatMap(b -> blocks.get(b).stream())
+                        .filter(entersHandler).count(), (long) expectedHandlerEdges,
+                        "slow range failures enter the local handler");
+            } else {
+                Asserts.assertTrue(slowOnly.stream().flatMap(b -> blocks.get(b).stream()).anyMatch(failure),
+                        "slow loop retains array-check failure branch");
+            }
             return;
         }
         throw new AssertionError("missing guarded fast/slow loops for " + method.getName());

@@ -1667,7 +1667,8 @@ void JeandleAbstractInterpreter::uncommon_trap(int trap_request, llvm::BasicBloc
       deopt_decl, {request}, {create_current_deopt_bundle()});
   call->setCallingConv(llvm::CallingConv::Hotspot_JIT);
   // The reason also classifies VM metadata guards. Only carry permission
-  // from a Java null check, either widened or explicitly marked implicit.
+  // from a Java null check. Only cold checks can be widened or marked
+  // implicit by create_check_branch.
   bool implicit_null_check = original_check != nullptr;
   if (!implicit_null_check && insert_block != nullptr) {
     if (llvm::BasicBlock* pred = insert_block->getSinglePredecessor()) {
@@ -1676,7 +1677,7 @@ void JeandleAbstractInterpreter::uncommon_trap(int trap_request, llvm::BasicBloc
   }
   Deoptimization::DeoptReason reason = Deoptimization::trap_request_reason(trap_request);
   if (ImplicitNullChecks && implicit_null_check && reason == Deoptimization::Reason_null_check && ProfileTraps && UseInterpreter &&
-      Deoptimization::trap_request_action(trap_request) != Deoptimization::Action_none && !builtin_throw_is_hot(reason)) {
+      Deoptimization::trap_request_action(trap_request) != Deoptimization::Action_none) {
     call->addFnAttr(llvm::Attribute::get(*_context, llvm::jeandle::Metadata::ImplicitNullCheck));
   }
 
@@ -3152,8 +3153,7 @@ void JeandleAbstractInterpreter::do_array_load(BasicType basic_type) {
   // TODO: C2 checks if the array klass and element klass are loaded; if not,
   // it inserts an uncommon_trap, which seems to be for some special corner case.
   // We can't get array klass because of the lack of a mechanism like GVN.
-  null_check(array_ref);
-  boundary_check(array_ref, index);
+  array_access_check(array_ref, index);
 
   switch (basic_type) {
     case T_INT: {
@@ -3232,8 +3232,7 @@ void JeandleAbstractInterpreter::do_array_store(BasicType basic_type) {
   // TODO: C2 checks if the array klass and element klass are loaded; if not,
   // it inserts an uncommon_trap, which seems to be for some special corner case.
   // We can't get array klass because of the lack of a mechanism like GVN.
-  null_check(array_ref);
-  boundary_check(array_ref, index);
+  array_access_check(array_ref, index);
 
   if (basic_type == T_OBJECT) {
     array_store_check(_jvm->raw_peek().value(), array_ref);
@@ -3634,24 +3633,16 @@ bool JeandleAbstractInterpreter::builtin_throw_is_hot(Deoptimization::DeoptReaso
   return treat_throw_as_hot;
 }
 
-llvm::Value* JeandleAbstractInterpreter::create_check_branch(
+void JeandleAbstractInterpreter::create_check_branch(
     llvm::Value* ok, llvm::BasicBlock* pass, llvm::BasicBlock* fail,
-    Deoptimization::DeoptReason reason) {
+    Deoptimization::DeoptReason reason, bool hot, bool allow_widen) {
   assert(reason == Deoptimization::Reason_null_check || reason == Deoptimization::Reason_range_check,
          "only null and bounds checks can be widened");
   // After a predicate trap in the compilation or the current method,
   // widening requires explicit permission at a recoverable loop entry.
-  bool hot = builtin_throw_is_hot(reason);
-  Bytecodes::Code code = _bytecodes.cur_bc();
-  bool array_access = (code >= Bytecodes::_iaload && code <= Bytecodes::_saload) ||
-                      (code >= Bytecodes::_iastore && code <= Bytecodes::_sastore);
-  // A widenable null branch can absorb the following bounds failure. Preserve
-  // hot bounds handling by withholding that permission at the same access.
-  bool hot_range = reason == Deoptimization::Reason_null_check && array_access &&
-                   builtin_throw_is_hot(Deoptimization::Reason_range_check);
   bool legacy = trap_count(Deoptimization::Reason_predicate) == 0 &&
                 _method->method_data()->trap_count(Deoptimization::Reason_predicate) == 0;
-  bool widen = ProfileTraps && UseInterpreter && !hot && !hot_range &&
+  bool widen = ProfileTraps && UseInterpreter && !hot && allow_widen &&
                (legacy || has_loop_check_permission(_bytecodes.cur_bci()));
   llvm::Value* condition = ok;
   if (widen) {
@@ -3674,12 +3665,11 @@ llvm::Value* JeandleAbstractInterpreter::create_check_branch(
   if (ImplicitNullChecks && !widen && reason == Deoptimization::Reason_null_check && ProfileTraps && UseInterpreter && !hot) {
     branch->setMetadata(llvm::LLVMContext::MD_make_implicit, llvm::MDNode::get(*_context, {}));
   }
-  return widen ? ok : nullptr;
+  builtin_throw(reason, fail, hot, widen ? ok : nullptr);
 }
 
 void JeandleAbstractInterpreter::builtin_throw(Deoptimization::DeoptReason reason, llvm::BasicBlock* insert_block,
-                                               llvm::Value* original_check) {
-  bool treat_throw_as_hot = builtin_throw_is_hot(reason);
+                                               bool treat_throw_as_hot, llvm::Value* original_check) {
   int cur_bci = _bytecodes.cur_bci();
   // If this throw happens frequently, an uncommon trap might cause
   // a performance pothole.  If there is a local exception handler,
@@ -4196,7 +4186,7 @@ void JeandleAbstractInterpreter::monitorexit() {
   shared_unlock(lock);
 }
 
-void JeandleAbstractInterpreter::null_check(llvm::Value* obj) {
+void JeandleAbstractInterpreter::null_check(llvm::Value* obj, bool allow_widen) {
   assert(obj->getType()->isPointerTy() &&
          obj->getType()->getPointerAddressSpace() == llvm::jeandle::AddrSpace::JavaHeapAddrSpace,
          "only Java objects may receive implicit null check permission");
@@ -4209,9 +4199,8 @@ void JeandleAbstractInterpreter::null_check(llvm::Value* obj) {
                                                                "bci_" + std::to_string(cur_bci) + "_null_check_fail",
                                                                _llvm_func);
   llvm::Value* ok = _ir_builder.CreateIsNotNull(obj);
-  llvm::Value* original_check = create_check_branch(ok, null_check_pass, null_check_fail,
-                                                   Deoptimization::Reason_null_check);
-  builtin_throw(Deoptimization::Reason_null_check, null_check_fail, original_check);
+  create_check_branch(ok, null_check_pass, null_check_fail, Deoptimization::Reason_null_check,
+                      builtin_throw_is_hot(Deoptimization::Reason_null_check), allow_widen);
 
   _ir_builder.SetInsertPoint(null_check_pass);
   _block->set_tail_llvm_block(null_check_pass);
@@ -4263,7 +4252,12 @@ void JeandleAbstractInterpreter::zero_check(llvm::Value* divisor) {
   _block->set_tail_llvm_block(zero_check_pass);
 }
 
-void JeandleAbstractInterpreter::boundary_check(llvm::Value* array_oop, llvm::Value* index) {
+void JeandleAbstractInterpreter::array_access_check(llvm::Value* array_oop, llvm::Value* index) {
+  // A widened null guard can absorb the following bounds failure. Preserve
+  // hot bounds handling and use the same profile for the branch and throw.
+  bool hot_range = builtin_throw_is_hot(Deoptimization::Reason_range_check);
+  null_check(array_oop, !hot_range);
+
   assert(array_oop->getType() == llvm::PointerType::get(*_context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace), "must be a java object");
 
   int cur_bci = _bytecodes.cur_bci();
@@ -4275,9 +4269,8 @@ void JeandleAbstractInterpreter::boundary_check(llvm::Value* array_oop, llvm::Va
                                                                    _llvm_func);
   llvm::CallInst* call = call_java_op("jeandle.arraylength", {array_oop});
   llvm::Value* ok = _ir_builder.CreateICmpULT(index, call);
-  llvm::Value* original_check = create_check_branch(ok, boundary_check_pass, boundary_check_fail,
-                                                   Deoptimization::Reason_range_check);
-  builtin_throw(Deoptimization::Reason_range_check, boundary_check_fail, original_check);
+  create_check_branch(ok, boundary_check_pass, boundary_check_fail,
+                      Deoptimization::Reason_range_check, hot_range);
 
   _ir_builder.SetInsertPoint(boundary_check_pass);
   _block->set_tail_llvm_block(boundary_check_pass);

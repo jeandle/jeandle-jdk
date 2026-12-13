@@ -121,23 +121,37 @@ public class TestSafepointBudgetLoops {
                                  Math.max(0, n) * Math.max(0, n - 1) / 2,
                                  "widened test");
             int[] steps = {1, 3, 1, 3};
-            for (int stop : new int[] {-1, 7, 31}) {
+            // The sequence visits 4k and 4k+1. Exercise both sides of
+            // the 4- and 32-iteration batch boundaries and a missed stop.
+            for (int stop : new int[] {-1, 0, 5, 7, 8, 9, 61, 64, 65}) {
                 int sum = 0;
-                for (int j = 0; j < n && j != stop; j += steps[j & 3]) sum += j;
-                Asserts.assertEquals(irregular(steps, n, stop), sum, "side exit");
                 int splitSum = 0;
+                int last = -1;
                 int j = 0;
                 for (; j < n && j != stop; j += steps[j & 3]) {
+                    last = j;
+                    sum += j;
                     splitSum += (j & 1) == 0 ? j : -j;
                 }
-                Asserts.assertEquals(split(steps, n, stop), splitSum ^ j,
-                                     "split backedge state");
+                sink = -1;
+                Asserts.assertEquals(irregular(steps, n, stop), sum, "side exit");
+                Asserts.assertEquals(sink, last, "last index before exit");
+                sink = 0;
+                Asserts.assertEquals(split(steps, n, stop), splitSum ^ j, "split backedge state");
+                Asserts.assertEquals(sink, splitSum, "sum before exit");
             }
             int sum = 0;
-            for (int j = 0; j < n; j += steps[j & 3]) sum += j;
+            int swaps = 0;
+            for (int j = 0; j < n; j += steps[j & 3]) {
+                sum += j;
+                swaps++;
+            }
             Object a = new Object();
             Object b = new Object();
+            live = null;
             Asserts.assertEquals(swapping(steps, n, a, b), sum, "cyclic oops");
+            Object expectedLive = swaps == 0 ? null : (swaps % 2 == 0 ? a : b);
+            Asserts.assertTrue(live == expectedLive, "last swapped reference");
             int expectedCalls = 0;
             int state = 0;
             for (int j = 0; j < n; j++) {

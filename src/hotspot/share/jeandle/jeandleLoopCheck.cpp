@@ -360,7 +360,8 @@ llvm::BasicBlock* JeandleAbstractInterpreter::create_loop_check_entry(
     MethodLivenessResult live = _method->liveness_at_bci(candidate.resume_bci);
     for (unsigned i = 0; available && live.is_valid() && i < snapshot->locals_size(); i++) {
       if (live.at(i) && snapshot->locals_at(i) == nullptr &&
-          (i == 0 || !is_double_word_type(snapshot->locals_computational_type_at(i - 1)))) {
+          (i == 0 || snapshot->locals_at(i - 1) == nullptr ||
+           !is_double_word_type(snapshot->locals_computational_type_at(i - 1)))) {
         available = false;
       }
     }

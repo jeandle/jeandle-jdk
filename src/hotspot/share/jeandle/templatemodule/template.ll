@@ -2708,7 +2708,13 @@ candidate.result:
 candidate.failed:
   %failures.next = add nuw i64 %failures.candidate, %work
   %failures.limit = icmp uge i64 %failures.next, %failures.max
-  br i1 %failures.limit, label %candidate.linear, label %candidate.learning
+  ; With at most four starts left, finish with the same polled comparisons.
+  ; This adds at most four needle lengths of work and avoids preprocessing
+  ; a long needle for a short tail. The limit is the last legal start.
+  %tail.starts = sub i32 %limit, %index
+  %long.tail = icmp ugt i32 %tail.starts, 4
+  %use.linear = and i1 %failures.limit, %long.tail
+  br i1 %use.linear, label %candidate.linear, label %candidate.learning
 candidate.linear:
   ; Allow a learned filter to reach the next vector window, but cap total
   ; full confirmations independently of the refreshable learning budget.
