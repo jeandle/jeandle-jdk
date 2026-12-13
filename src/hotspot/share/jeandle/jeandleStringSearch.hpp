@@ -118,19 +118,26 @@ class JeandleStringSearch {
     if (_pos > limit) return -1;
     if (_phase <= check_period && !prepare(target, target_count, budget)) return more;
 
-    // Keep the optional bad-character table local to this leaf. Rebuilding
-    // it costs at most a quarter of a batch, preserving the linear bound.
+    // The last full period contains every character's rightmost occurrence.
+    // Without a proven period, _remembered is zero and we need the whole
+    // needle. If only part fits, an absent byte rules out just that suffix.
+    // Charge at most a quarter of the remaining budget to rebuilding the
+    // leaf-local table, leaving the rest for linear search progress.
     int shifts[256];
-    bool use_shifts = target_count <= budget / 4;
-    if (use_shifts) {
-      budget -= target_count;
-      for (int i = 0; i < 256; i++) shifts[i] = target_count;
-      for (int i = 0; i < target_count; i++) shifts[uint16_t(target[i]) & 255] = target_count - 1 - i;
+    int period = target_count - _remembered;
+    int window = period < budget / 4 ? period : budget / 4;
+    if (window > 0) {
+      budget -= window;
+      int absent = window == period ? target_count : window;
+      for (int i = 0; i < 256; i++) shifts[i] = absent;
+      for (int i = target_count - window; i < target_count; i++) {
+        shifts[uint16_t(target[i]) & 255] = target_count - 1 - i;
+      }
     }
 
     while (_pos <= limit) {
       if (_phase == right_half) {
-        if (use_shifts && _offset == _split) {
+        if (window > 0 && _offset == _split) {
           if (budget == 0) return more;
           budget--;
           int skip = shifts[uint16_t(source[_pos + target_count - 1]) & 255];

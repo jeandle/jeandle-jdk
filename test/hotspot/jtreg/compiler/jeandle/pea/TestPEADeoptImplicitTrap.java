@@ -48,10 +48,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import jdk.internal.misc.Unsafe;
 import jdk.test.lib.Asserts;
-import jdk.test.whitebox.WhiteBox;
+import jdk.test.whitebox.code.NMethod;
 
 public class TestPEADeoptImplicitTrap {
     private static final String WRAPPER =
@@ -105,7 +107,31 @@ public class TestPEADeoptImplicitTrap {
                 assertTrapShape(run, target, scenario);
             }
         } else {
-            builder(false, target, scenario).runPEAOnOffEquivalent();
+            try (var on = builder(false, target, scenario).dumpIR()
+                         .extraFlags("-Xlog:deoptimization=debug").run();
+                 var off = builder(false, target, scenario).peaOff().run()) {
+                String stdout = on.output().getStdout();
+                Asserts.assertEquals(PEATestUtils.exactResultPayload(stdout),
+                        PEATestUtils.exactResultPayload(off.output().getStdout()), "PEA-on/off result");
+                PEATestUtils.MethodId method = PEATestUtils.MethodId.rootOf(target);
+                String id = stdout.lines().filter(line -> line.startsWith("TRIGGER "))
+                        .findFirst().orElseThrow().substring("TRIGGER ".length());
+                on.output().shouldContain("Optimizing " + method.dumpStem()
+                        + " compile_id=" + id + " entry_bci=-1");
+                String signature = WRAPPER + "." + target.getName() + method.jvmDescriptor();
+                Matcher trap = Pattern.compile("cid=\\s*" + id + "\\s+level=4 "
+                        + Pattern.quote(signature) + " trap_bci=(\\d+) ").matcher(stdout);
+                Asserts.assertTrue(trap.find(), "missing deoptimization for " + signature);
+                int bci = Integer.parseInt(trap.group(1));
+                // Predicate motion may move the trap to an earlier bytecode.
+                // Every final deopt site with that BCI must reconstruct the graph.
+                var bundles = on.finalIR(target).deoptimizationsAt(bci);
+                Asserts.assertFalse(bundles.isEmpty(), "missing deopt state at " + bci);
+                for (var bundle : bundles) {
+                    assertGraph(bundle, target, scenario.hasMonitor);
+                }
+                System.out.println("VERIFIED " + signature + " compile_id=" + id + " trap_bci=" + bci);
+            }
         }
     }
 
@@ -303,7 +329,6 @@ public class TestPEADeoptImplicitTrap {
 
     public static class TestWrapper {
         private static final int WARMUP_ITERATIONS = 10_000;
-        private static final WhiteBox WB = WhiteBox.getWhiteBox();
         private static int normalPaths;
         private static int nullCatches;
         private static int checkcastCatches;
@@ -341,7 +366,11 @@ public class TestPEADeoptImplicitTrap {
             PEATestUtils.compileConfiguredTargetsAtLevel4();
 
             Method target = targetFor(scenario);
-            assertCompiledBeforeColdTrap(target);
+            NMethod code = NMethod.get(target, false);
+            Asserts.assertNotNull(code, "ordinary entry for " + target);
+            Asserts.assertEquals(code.comp_level, 4);
+            Asserts.assertEquals(code.compiler, "jeandle");
+            System.out.println("TRIGGER " + code.compile_id);
             digest = mix(digest, triggerColdPath(scenario));
             assertColdOutcome(scenario);
             digest = mix(digest, normalPaths);
@@ -561,13 +590,6 @@ public class TestPEADeoptImplicitTrap {
                     scenario + ": natural uncommon branches");
             Asserts.assertEquals(monitorReacquires, scenario == Scenario.NULL ? 1 : 0,
                     scenario + ": null monitor reacquires");
-        }
-
-        private static void assertCompiledBeforeColdTrap(Method target) {
-            boolean compiled = WB.isMethodCompiled(target);
-            int level = WB.getMethodCompilationLevel(target);
-            Asserts.assertTrue(compiled && level == 4,
-                    target + ": level-4 nmethod before natural trap");
         }
     }
 }

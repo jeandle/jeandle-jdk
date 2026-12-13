@@ -120,6 +120,37 @@ TEST(JeandleStringSearch, linear_work) {
   }
 }
 
+TEST(JeandleStringSearch, long_needle_shifts) {
+  constexpr int n = 32768;
+  CountedUnit source[n];
+  CountedUnit target[1024];
+  for (int m : {256, 257, 1024}) {
+    for (int period : {1, 7, 257}) {
+      for (int i = 0; i < m; i++) target[i].value = i % period == 0 ? 'a' : 'b';
+      for (int i = 0; i < n; i++) source[i].value = '_';
+      CountedUnit::reads = 0;
+      ASSERT_EQ(-1, search(source, n, target, m, 0));
+      // An absent low byte should reject whole windows even when building
+      // a complete bad-character table would exceed the leaf's budget.
+      EXPECT_LT(CountedUnit::reads, size_t(n / 2));
+    }
+  }
+}
+
+TEST(JeandleStringSearch, partial_suffix) {
+  uint8_t target[1024];
+  uint16_t source[2048];
+  for (int i = 0; i < 1024; i++) target[i] = 'a';
+  target[700] = 'b';
+  for (int i = 0; i < 2048; i++) source[i] = 0x1261;
+  // At the first start the last source character is 'b'. It occurs in
+  // the needle, but outside the suffix that fits into one batch.
+  for (int i = 0; i < 1024; i++) source[323 + i] = target[i];
+  for (int budget : {1, 8, 37, 1024}) {
+    ASSERT_EQ(323, search(source, 2048, target, 1024, 0, budget));
+  }
+}
+
 TEST(JeandleStringSearch, resume_after_move) {
   CountedUnit source[2][4096];
   CountedUnit target[2][2048];

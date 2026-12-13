@@ -21,25 +21,37 @@
  * @test
  * @summary Compiled public String APIs preserve UTF16 code units and supplementary code points
  * @library /test/lib
+ * @build jdk.test.whitebox.WhiteBox
+ * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
  * @run main/othervm/timeout=180 compiler.jeandle.intrinsic.TestStringPublicAPI
  */
 package compiler.jeandle.intrinsic;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Arrays;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Pattern;
 
 import jdk.test.lib.process.ProcessTools;
+import jdk.test.whitebox.code.NMethod;
 
 public class TestStringPublicAPI {
     private static final String[] ROOTS = {"compare", "equal", "search", "codePoint", "copy"};
+    private static final String SEARCH = "(Ljava/lang/String;Ljava/lang/String;)I";
+    private static final String SEARCH_FROM = "(Ljava/lang/String;Ljava/lang/String;I)I";
 
     public static void main(String[] args) throws Exception {
         if (args.length != 0) {
             warmup();
+            int search = searchId(String.class, String.class);
+            int searchFrom = searchId(String.class, String.class, int.class);
             exercise();
+            require(searchId(String.class, String.class) == search
+                    && searchId(String.class, String.class, int.class) == searchFrom,
+                    "Search compilation changed during checks");
+            System.out.println("SEARCH_IDS " + search + " " + searchFrom);
             System.out.println("Public String API PASSED");
             return;
         }
@@ -48,11 +60,20 @@ public class TestStringPublicAPI {
         run("fatal", 0);
     }
 
+    private static int searchId(Class<?>... parameters) throws Exception {
+        var method = TestStringPublicAPI.class.getMethod("search", parameters);
+        NMethod code = NMethod.get(method, false);
+        require(code != null && "jeandle".equalsIgnoreCase(code.compiler),
+                "No installed Jeandle nmethod for " + method);
+        return code.compile_id;
+    }
+
     private static void run(String verifier, int interval) throws Exception {
         Path log = Files.createTempFile("string-public-api", ".xml");
         Path dump = Files.createTempDirectory("string-public-ir");
         var command = new ArrayList<>(List.of("-Xmixed", "-Xbatch", "-XX:CompileThreshold=100", "-XX:-TieredCompilation",
                 "-XX:+UseJeandleCompiler", "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation",
+                "-Xbootclasspath/a:.", "-XX:+WhiteBoxAPI",
                 "-XX:JeandleLoopStripMiningIter=" + interval,
                 "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=" + verifier,
                 "-XX:LogFile=" + log, "-Xlog:jeandle=debug",
@@ -75,11 +96,20 @@ public class TestStringPublicAPI {
                 .shouldContain("StringUTF16.getChars")
                 .shouldContain("is parsed as intrinsic");
         System.out.println("PUBLIC-STRING-IR:" + dump);
-        String xml = Files.readString(log);
-        for (String root : ROOTS) {
-            if (xml.lines().noneMatch(line -> line.contains("<nmethod")
+        // Most log lines describe methods excluded by compileonly.
+        List<String> compiled;
+        try (var lines = Files.lines(log)) {
+            compiled = lines.filter(line -> line.startsWith("<nmethod ")
                     && line.contains("compiler='jeandle'")
-                    && line.contains(TestStringPublicAPI.class.getName() + " " + root + " "))) {
+                    && line.contains("method='" + TestStringPublicAPI.class.getName() + " ")).toList();
+        }
+        var ids = Pattern.compile("SEARCH_IDS (\\d+) (\\d+)").matcher(output.getStdout());
+        require(ids.find(), "No active search compilations");
+        checkSearch(compiled, dump, ids.group(1), SEARCH, 2);
+        checkSearch(compiled, dump, ids.group(2), SEARCH_FROM, 3);
+        for (String root : ROOTS) {
+            if (root.equals("search")) continue;
+            if (compiled.stream().noneMatch(line -> line.contains(TestStringPublicAPI.class.getName() + " " + root + " "))) {
                 throw new AssertionError("Missing compiled public API root: " + root);
             }
             String stem = TestStringPublicAPI.class.getName().replace('.', '_') + "_" + root + "_";
@@ -92,27 +122,71 @@ public class TestStringPublicAPI {
                     int end = ir.indexOf("\n}", begin);
                     if (begin < 0 || end < 0) throw new AssertionError("Missing root body: " + file);
                     String body = ir.substring(begin, end);
-                    boolean searchPoll = body.lines().anyMatch(line -> line.contains("@safepoint_handler,")
-                            && line.contains("\"deopt\"(") && line.contains("\"gc-live\"(ptr addrspace(1)"));
-                    realBody |= body.contains("load ") && body.contains("ret ")
-                            && (!root.equals("search") || searchPoll);
+                    realBody |= body.contains("load ") && body.contains("ret ");
                 }
             }
             if (!realBody) throw new AssertionError("No executable public API body: " + root);
         }
     }
 
+    private static void checkSearch(List<String> compiled, Path dump, String id, String signature, int bci) throws Exception {
+        String name = TestStringPublicAPI.class.getName();
+        var versions = compiled.stream()
+                .filter(line -> line.contains("method='" + name + " search " + signature + "'")).toList();
+        require(versions.stream().anyMatch(line -> line.contains("compile_id='" + id + "'")),
+                "Missing nmethod for search" + signature + " id=" + id);
+        String stem = name.replace('.', '_') + "_search";
+        String symbol = "@\"" + stem + signature + ".";
+        // A profile trap may recompile an overload during warmup. Check each
+        // emitted version independently so stale IR cannot satisfy the test.
+        int bodies = 0;
+        try (var files = Files.list(dump)) {
+            for (Path file : files.filter(path -> path.getFileName().toString().startsWith(stem + "_")
+                    && path.toString().endsWith("_optimized.ll")).toList()) {
+                String ir = Files.readString(file);
+                int begin = ir.indexOf("define hotspotcc");
+                if (begin < 0 || !ir.substring(begin, ir.indexOf('\n', begin)).contains(symbol)) continue;
+                String body = ir.substring(begin, ir.indexOf("\n}", begin));
+                require(hasSearchPoll(body, bci), "Missing poll in resumed search at BCI " + bci + " in " + file);
+                bodies++;
+            }
+        }
+        require(bodies == versions.size(), "Missing optimized body for search" + signature);
+    }
+
+    private static boolean hasSearchPoll(String body, int bci) {
+        // Match the backedge to the same header. An entry poll in a peeled
+        // iteration, or a poll at the Java return, cannot satisfy this check.
+        var header = Pattern.compile("(?m)^(linear\\.chunk[\\w.]*):").matcher(body);
+        while (header.find()) {
+            int backedge = body.indexOf("label %" + header.group(1) + ",", header.end());
+            if (backedge < 0) continue;
+            String loop = body.substring(header.end(), backedge);
+            if (loop.contains("%linear.result") && loop.contains("%linear.continue")
+                    && loop.lines().anyMatch(line -> line.contains("@safepoint_handler,")
+                    && line.contains("\"deopt\"(i64 0, i32 " + bci + ", i32 " + bci + ",")
+                    && line.contains("\"gc-live\"(ptr addrspace(1)"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static volatile int warmupSink;
 
     private static void warmup() {
-        String[] inputs = {"ababa", "a\u0100b\uffff", "a\ud83d\ude00b\ud83d\ude00", "\ud800x\udc00"};
+        String[] inputs = {"", "ababa", "a\u0100b\uffff", "a\ud83d\ude00b\ud83d\ude00", "\ud800x\udc00"};
+        // Include both clamps on fromIndex before checking that compiled
+        // search stays installed throughout the boundary cases.
+        int[] offsets = {-1, 0, 1, Integer.MAX_VALUE};
         char[] destination = new char[32];
         for (int i = 0; i < 2000; i++) {
-            String left = inputs[i & 3];
-            String right = inputs[(i >>> 2) & 3];
+            String left = inputs[i % inputs.length];
+            String right = inputs[(i / inputs.length) % inputs.length];
+            int from = offsets[i % offsets.length];
             warmupSink = compare(left, right) + (equal(left, right) ? 1 : 0)
-                    + search(left, right) + search(left, right, 0)
-                    + codePoint(left, (i & 4) == 0 ? 'a' : 0x1f600, 0);
+                    + search(left, right) + search(left, right, from)
+                    + codePoint(left, (i & 4) == 0 ? 'a' : 0x1f600, from);
             copy(left, 0, left.length(), destination, 1);
         }
     }

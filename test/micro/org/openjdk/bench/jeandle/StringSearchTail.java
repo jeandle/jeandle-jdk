@@ -45,9 +45,9 @@ public class StringSearchTail {
     public String encoding;
     @Param({"-1", "0", "1"})
     public int lengthDelta;
-    @Param({"1", "2", "5", "6", "17"})
+    @Param({"1", "2", "5", "6", "7", "17", "33", "34", "65", "66", "513"})
     public int starts;
-    @Param({"EARLY_MISS", "LATE_MISS", "LAST"})
+    @Param({"EARLY_MISS", "LATE_MISS", "SOURCE_MISS", "LAST"})
     public String outcome;
 
     private String text;
@@ -55,6 +55,7 @@ public class StringSearchTail {
 
     @Setup
     public void setup() {
+        JeandleBenchmarkSupport.requireJavaBlackhole();
         boolean utf16 = encoding.equals("UU");
         int length = (utf16 ? 32768 : 65536) + lengthDelta;
         char base = utf16 ? '\u1261' : 'a';
@@ -73,7 +74,11 @@ public class StringSearchTail {
         char[] target = new char[length];
         Arrays.fill(source, base);
         Arrays.fill(target, base);
-        target[outcome.equals("EARLY_MISS") ? 2 : length - 2] = 'b';
+        if (outcome.equals("SOURCE_MISS")) {
+            source[length - 1] = 'b';
+        } else {
+            target[outcome.equals("EARLY_MISS") ? 2 : length - 2] = 'b';
+        }
         int expected = -1;
         if (outcome.equals("LAST")) {
             expected = starts - 1;

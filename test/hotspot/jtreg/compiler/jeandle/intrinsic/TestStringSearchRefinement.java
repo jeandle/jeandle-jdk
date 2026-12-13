@@ -170,19 +170,41 @@ public class TestStringSearchRefinement {
                 }
             }
             if (sourceWide == targetWide) {
-                // One late failure can exhaust the comparison budget. Cover
-                // both sides of the byte threshold and the short tail cutoff.
-                int threshold = (targetWide ? 32768 : 65536);
+                // A late mismatch can teach a filter after just one failed
+                // candidate. Exercise either side of the default batch boundary.
+                int batch = targetWide ? 512 : 1024;
+                for (int at : new int[] {batch - 1, batch, batch + 1, 2 * batch}) {
+                    char[] pattern = new char[2 * batch + 3];
+                    char[] text = new char[pattern.length + 63];
+                    Arrays.fill(text, base);
+                    Arrays.fill(pattern, base);
+                    pattern[at] = (char) (base + 1);
+                    check(method, text, pattern, 0, sourceWide, targetWide, -1);
+                    System.arraycopy(pattern, 0, text, 1, pattern.length);
+                    check(method, text, pattern, 0, sourceWide, targetWide, 1);
+                }
+                // Two full comparisons exhaust the long-needle work budget.
+                // The number of starts left then decides whether to preprocess.
+                int threshold = targetWide ? 32768 : 65536;
+                int tail = targetWide ? 32 : 64;
                 for (int size : new int[] {threshold - 1, threshold, threshold + 1}) {
                     char[] pattern = new char[size];
                     Arrays.fill(pattern, base);
-                    for (int candidates : new int[] {1, 2, 5, 6, 17}) {
+                    for (int candidates : new int[] {1, 2, 5, 6, 7, 17, 20, tail + 2, tail + 3}) {
                         char[] text = new char[size + candidates - 1];
                         Arrays.fill(text, base);
                         pattern[size - 2] = (char) (base + 1);
-                        check(method, text, pattern, 0, sourceWide, targetWide);
-                        System.arraycopy(pattern, 0, text, candidates - 1, size);
-                        check(method, text, pattern, 0, sourceWide, targetWide);
+                        check(method, text, pattern, 0, sourceWide, targetWide, -1);
+                        // The unique marker fixes the only possible match.
+                        int hit = candidates == 20 ? 1 : candidates - 1;
+                        System.arraycopy(pattern, 0, text, hit, size);
+                        check(method, text, pattern, 0, sourceWide, targetWide, hit);
+                        // A marker in the text moves relative to each start.
+                        // A learned filter cannot reject all these candidates.
+                        Arrays.fill(text, base);
+                        Arrays.fill(pattern, base);
+                        text[size - 1] = (char) (base + 1);
+                        check(method, text, pattern, 0, sourceWide, targetWide, -1);
                     }
                 }
             }
@@ -265,6 +287,11 @@ public class TestStringSearchRefinement {
                 break;
             }
         }
+        check(method, source, needle, from, sourceWide, targetWide, expected);
+    }
+
+    private static void check(Method method, char[] source, char[] needle, int from,
+                              boolean sourceWide, boolean targetWide, int expected) throws Exception {
         int actual = (int) method.invoke(null, encode(source, sourceWide), source.length,
                 encode(needle, targetWide), needle.length, from);
         if (actual != expected) {

@@ -388,18 +388,19 @@ public class TestStripMiningDisabled {
         IRDumpParser.assertContains(longIR, "2147483645", variant + ": wrong long batch span");
         IRDumpParser.assertContains(longIR, IRDumpParser.POLL_CALL + " #",
             variant + ": missing marked outer poll");
-        Asserts.assertEquals(pollsInEarlyAfter(out, longSuffix), 2,
-            variant + ": " + longSuffix + ": expected one outer poll and the return poll");
+        IRDumpParser.assertOuterPolls(IRDumpParser.extractNthSection(
+            out, "After", "SafepointPollElimination", longSuffix, 0), longSuffix, false);
 
         String inclusive = CLASS + "_runtimeInclusive";
         String limitIR = IRDumpParser.extractNthSection(
             out, "After", "SafepointLoopLimitVersioning", inclusive, 0);
         IRDumpParser.assertContains(limitIR, "loop_limit.no_wrap",
             variant + ": missing runtime inclusive limit guard");
-        Asserts.assertEquals(pollsInEarlyAfter(out, inclusive), 2,
-            variant + ": expected one wrapping-path poll and the return poll");
-        Asserts.assertEquals(pollsInEarlyAfter(out, CLASS + "_wrappingStride"), 2,
-            variant + ": possible stride-two wrap requires a backedge poll");
+        IRDumpParser.assertWrappingPolls(IRDumpParser.extractNthSection(
+            out, "After", "SafepointPollElimination", inclusive, 0), inclusive, true);
+        String stride = CLASS + "_wrappingStride";
+        IRDumpParser.assertWrappingPolls(IRDumpParser.extractNthSection(
+            out, "After", "SafepointPollElimination", stride, 0), stride, false);
     }
 
     private static void checkDisabledTrace(String out, String variant) {
@@ -436,6 +437,8 @@ public class TestStripMiningDisabled {
         }
         Asserts.assertTrue(wrapped,
             variant + ": runtime-bound int loop must be strip-mined despite the C2 flag");
+        IRDumpParser.assertOuterPolls(IRDumpParser.extractNthSection(
+            out, "After", "SafepointPollElimination", suffix, 1), suffix, false);
     }
 
     private static void checkEnabledTrace(String out, String variant) {

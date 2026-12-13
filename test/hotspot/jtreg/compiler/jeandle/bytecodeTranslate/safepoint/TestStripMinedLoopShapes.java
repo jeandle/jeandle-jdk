@@ -371,14 +371,13 @@ public class TestStripMinedLoopShapes {
             output, "After", "SafepointBudgetStripMining", suffix(method), 0);
         Asserts.assertTrue(batch.contains(".batch.poll"),
             method + ": missing bounded-counter outer poll");
-        assertOuterAndReturnPolls(output, method);
+        assertOuterAndReturnPolls(output, method, true);
     }
 
-    private static void assertOuterAndReturnPolls(String output, String method) {
+    private static void assertOuterAndReturnPolls(String output, String method, boolean budget) {
         String afterElimination = IRDumpParser.extractNthSection(
             output, "After", "SafepointPollElimination", suffix(method), 1);
-        Asserts.assertEquals(IRDumpParser.countPolls(afterElimination), 2,
-            method + ": the outer poll and return poll must survive");
+        IRDumpParser.assertOuterPolls(afterElimination, method, budget);
     }
 
     private static void runStructural() throws Exception {
@@ -395,7 +394,7 @@ public class TestStripMinedLoopShapes {
         assertBudgetMined(output, "decreasingArray");
         assertMined(output, "arrayLength");
         assertMined(output, "withBreak");
-        assertOuterAndReturnPolls(output, "withBreak");
+        assertOuterAndReturnPolls(output, "withBreak", false);
 
         Asserts.assertTrue(minedSection(output, "exactBudget").isEmpty(),
             "exactBudget: a loop of exactly N iterations is within budget");

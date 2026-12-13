@@ -22,7 +22,7 @@
  * @summary Loop-entry snapshots distinguish wide high slots from uninitialized locals
  * @requires vm.jvmti
  * @library /test/lib /
- * @build compiler.jeandle.fileCheck.FileCheck jdk.test.whitebox.WhiteBox
+ * @build jdk.test.whitebox.WhiteBox
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
  * @run main/othervm/native -agentlib:GetLocalVars -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions
  *      -XX:+WhiteBoxAPI -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:CompileThreshold=100
@@ -35,7 +35,7 @@
  * @summary Retain wide locals and empty slots with frequent deoptimization
  * @requires vm.debug
  * @library /test/lib /
- * @build compiler.jeandle.fileCheck.FileCheck jdk.test.whitebox.WhiteBox
+ * @build jdk.test.whitebox.WhiteBox
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
  * @run main/othervm -XX:+DeoptimizeALot -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions
  *      -XX:+WhiteBoxAPI -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:CompileThreshold=100
@@ -44,9 +44,13 @@
  */
 package compiler.jeandle.checks;
 
-import compiler.jeandle.fileCheck.FileCheck;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
 import jdk.test.whitebox.WhiteBox;
 
@@ -97,13 +101,39 @@ public class TestLoopAnchorWideLocals {
                     int.class, int.class, name.equals("testDouble") ? double.class : long.class);
             Asserts.assertTrue(wb.isMethodCompiled(m, true), "OSR " + name);
             Asserts.assertTrue(wb.isMethodCompiled(m), "ordinary " + name);
-            FileCheck input = new FileCheck(System.getProperty("user.dir"), m, false);
-            if (name.equals("testHighOnly")) {
-                input.checkPattern("!jeandle.loop.anchor ");
-            } else {
-                input.checkPattern("jeandle-anchor-absorption-disabled");
-            }
+            checkInputs(m, name.equals("testHighOnly"));
         }
         exercise(small);
+    }
+
+    private static void checkInputs(Method method, boolean expectAnchor) throws Exception {
+        String stem = method.getDeclaringClass().getName().replace('.', '_') + "_" + method.getName();
+        String descriptor = MethodType.methodType(method.getReturnType(), method.getParameterTypes()).descriptorString();
+        Pattern root = Pattern.compile("(?m)^define [^\\n]*@\"(__jeandle_osr\\.)?"
+                + Pattern.quote(stem + descriptor) + "\\.[0-9]+\\.root\"\\([^\\n]* (#\\d+) gc ");
+        int ordinary = 0;
+        int osr = 0;
+        try (var files = Files.newDirectoryStream(Path.of("."), stem + "_[0-9]*.ll")) {
+            for (Path file : files) {
+                if (!file.getFileName().toString().matches(Pattern.quote(stem) + "_\\d+\\.ll")) {
+                    continue;
+                }
+                String ir = Files.readString(file);
+                Matcher definition = root.matcher(ir);
+                Asserts.assertTrue(definition.find(), "missing root in " + file);
+                if (definition.group(1) == null) {
+                    ordinary++;
+                } else {
+                    osr++;
+                }
+                String body = ir.substring(definition.start(), ir.indexOf("\n}", definition.end()));
+                String group = "attributes " + definition.group(2) + " = ";
+                String attributes = ir.lines().filter(line -> line.startsWith(group)).findFirst().orElseThrow();
+                Asserts.assertEquals(body.contains("!jeandle.loop.anchor "), expectAnchor, "anchor in " + file);
+                Asserts.assertEquals(attributes.contains("jeandle-anchor-absorption-disabled"),
+                        !expectAnchor, "disabled flag in " + file);
+            }
+        }
+        Asserts.assertTrue(ordinary > 0 && osr > 0, "both entry kinds for " + method);
     }
 }

@@ -18,6 +18,8 @@
  */
 package org.openjdk.bench.jeandle;
 
+import com.sun.management.HotSpotDiagnosticMXBean;
+import java.lang.management.ManagementFactory;
 import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.*;
 import org.openjdk.jmh.infra.IterationParams;
@@ -207,6 +209,12 @@ public class JeandleCheckImprovements {
         @Setup
         public void setup() {
             trial(arguments.length);
+            var vm = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
+            int level = Integer.parseInt(vm.getVMOption("TypeProfileLevel").getValue());
+            int limit = Integer.parseInt(vm.getVMOption("TypeProfileArgsLimit").getValue());
+            if (level % 10 != 2 || limit < 1) {
+                throw new IllegalStateException("callNullProfile requires argument profiling at static calls");
+            }
             Object value = new Object();
             // Keep the callee's branch profile mixed in every fork. Only
             // the argument profile at the kernel's call site varies.
@@ -234,7 +242,7 @@ public class JeandleCheckImprovements {
         return nullHelper(value);
     }
 
-    // Run with -XX:TypeProfileLevel=2 to sample all reference arguments.
+    @Fork(value = 3, jvmArgsAppend = "-XX:TypeProfileLevel=2")
     @Benchmark
     public int callNullProfile(CallInput input) {
         return callNullKernel(input.arguments[input.sequence++ & 1]);

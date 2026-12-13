@@ -63,6 +63,9 @@ ifeq ($(INCLUDE_JVMCI), true)
       TARGET_RELEASE := $(TARGET_RELEASE_NEWJDK_UPGRADED), \
       SRC := $(TOPDIR)/test/lib, \
       INCLUDE_FILES := jdk/test/whitebox/WhiteBox.java \
+          jdk/test/whitebox/code/BlobType.java \
+          jdk/test/whitebox/code/CodeBlob.java \
+          jdk/test/whitebox/code/NMethod.java \
           jdk/test/whitebox/parser/DiagnosticCommand.java, \
       BIN := $(MICROBENCHMARK_OUTPUT)/whitebox, \
       JAR := $(MICRO_WHITEBOX_JAR), \

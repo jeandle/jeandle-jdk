@@ -31,6 +31,17 @@ import jdk.test.whitebox.WhiteBox;
 
 public class TestBase64Intrinsics {
     public static void main(String[] args) throws Exception {
+        String log = """
+                ENQUEUE Encoder_encode0()I
+                Method encodeBlock is parsed as intrinsic
+                Optimizing Encoder_encode0 compile_id=1 entry_bci=-1
+                COMPILED Encoder_encode0()I 1
+                ENQUEUE Encoder_encode0()I
+                Optimizing Encoder_encode0 compile_id=2 entry_bci=-1
+                COMPILED Encoder_encode0()I 2
+                """;
+        Asserts.assertFalse(ChecksumBase64TestSupport.compilationLog(log, "Encoder_encode0()I", "2")
+                .contains("encodeBlock"), "discarded compilation cannot supply the intrinsic");
         ChecksumBase64TestSupport.run(Worker.class, List.of(
                 new ChecksumBase64TestSupport.Entry("_base64_encodeBlock", "UseBASE64Intrinsics",
                         "java.util.Base64$Encoder", "encodeBlock", "java_util_Base64$Encoder_encode0([BII[B)I",

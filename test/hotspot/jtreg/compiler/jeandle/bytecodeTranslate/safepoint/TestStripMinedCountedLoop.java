@@ -338,9 +338,19 @@ public class TestStripMinedCountedLoop {
             suffix + ": outer batch limit must be clamped with an SCEV-friendly min");
         IRDumpParser.assertContains(wrapped, MARKED_POLL,
             suffix + ": poll relocated to the outer latch must carry the strip-mined-poll marker");
-        // after-strip-mining keeps the relocated outer-latch poll plus the return poll.
-        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 2,
-            suffix + ": after-strip-mining must keep exactly the outer-latch and return polls");
+        String after = pollElimAfter(out, suffix, 1);
+        IRDumpParser.assertOuterPolls(after, suffix, false);
+        // Move the marked poll to the inner header without changing the count.
+        String poll = after.lines().filter(line -> line.contains(MARKED_POLL)).findFirst().orElseThrow();
+        String misplaced = after.replace(poll, "").replaceFirst(
+                "(?m)^(bci_\\d+:.*\\n)", "$1" + java.util.regex.Matcher.quoteReplacement(poll + "\n"));
+        Asserts.assertEquals(IRDumpParser.countPolls(misplaced), 2);
+        try {
+            IRDumpParser.assertOuterPolls(misplaced, suffix, false);
+            throw new AssertionError("poll outside the outer latch accepted");
+        } catch (RuntimeException expected) {
+            Asserts.assertTrue(expected.getMessage().contains("missing poll on loop backedge"));
+        }
     }
 
     private static void checkCountedIntRuntimeBoundTrace(String out) {
@@ -392,8 +402,7 @@ public class TestStripMinedCountedLoop {
             suffix + ": 1001 iterations must exceed the 1000-iteration budget");
         IRDumpParser.assertContains(wrapped, MARKED_POLL,
             suffix + ": the over-budget loop must retain outer-latch coverage");
-        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 2,
-            suffix + ": outer-latch and return polls must survive");
+        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
     }
 
     private static void checkCountedOverBudgetConstantTrace(String out) {
@@ -415,8 +424,7 @@ public class TestStripMinedCountedLoop {
         Asserts.assertNotNull(wrapped, suffix + ": expected a strip-mined (.outer.latch) loop nest");
         IRDumpParser.assertContains(wrapped, "llvm.smin",
             suffix + ": outer batch limit must be clamped with an SCEV-friendly min");
-        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 2,
-            suffix + ": after-strip-mining must keep exactly the outer-latch and return polls");
+        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
     }
 
     private static void checkCountedLongRuntimeBoundTrace(String out) {
@@ -438,8 +446,7 @@ public class TestStripMinedCountedLoop {
         Asserts.assertNotNull(wrapped, suffix + ": expected the decreasing loop to be strip-mined");
         IRDumpParser.assertContains(wrapped, "llvm.smin",
             suffix + ": decreasing IV must be clamped with an SCEV-friendly min");
-        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 2,
-            suffix + ": outer-latch poll and return poll must survive");
+        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
     }
 
     private static void checkCountedDecreasingTrace(String out) {
@@ -463,6 +470,7 @@ public class TestStripMinedCountedLoop {
         Asserts.assertNotNull(wrapped, suffix + ": expected a strip-mined (.outer.latch) loop nest");
         IRDumpParser.assertContains(wrapped, MARKED_POLL,
             suffix + ": poll relocated to the outer latch must carry the strip-mined-poll marker");
+        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
     }
 
     private static void checkCountedStride3ConstBoundTrace(String out) {
@@ -477,7 +485,7 @@ public class TestStripMinedCountedLoop {
     // countedStride3RuntimeBound: Java int addition has no nsw guarantee, so
     // with a runtime bound SCEV cannot prove the strided IV does not wrap and
     // both strip-mining runs reject the loop. Poll elimination falls back to
-    // a retained poll cut: the original back-edge poll survives (plus the return poll).
+    // a bounded-counter loop with its own outer poll and a separate return poll.
     // =========================================================================
 
     private static void checkCountedStride3RuntimeBoundStructural(String out) {
@@ -485,8 +493,7 @@ public class TestStripMinedCountedLoop {
         checkPipelineShape(out, suffix);
         Asserts.assertNull(findStripMiningAfter(out, suffix, ".outer"),
             suffix + ": unprovable no-wrap must leave the loop unwrapped");
-        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 2,
-            suffix + ": coverage must leave the back-edge poll plus the return poll");
+        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, true);
     }
 
     private static void checkCountedStride3RuntimeBoundTrace(String out) {

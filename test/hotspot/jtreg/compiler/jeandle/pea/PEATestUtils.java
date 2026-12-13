@@ -504,6 +504,7 @@ public final class PEATestUtils {
         private boolean tieredCompilation;
         private boolean xcomp;
         private boolean keepDumps;
+        private boolean dumpIR;
 
         private RunBuilder(String wrapperFQN, boolean shape, MethodId... methodIds) {
             this.wrapperFQN = Objects.requireNonNull(wrapperFQN);
@@ -547,6 +548,7 @@ public final class PEATestUtils {
             this.tieredCompilation = other.tieredCompilation;
             this.xcomp = other.xcomp;
             this.keepDumps = other.keepDumps;
+            this.dumpIR = other.dumpIR;
         }
 
         public RunBuilder compileOnly(Method method) {
@@ -678,6 +680,11 @@ public final class PEATestUtils {
             return this;
         }
 
+        public RunBuilder dumpIR() {
+            dumpIR = true;
+            return this;
+        }
+
         public RunBuilder keepDumps() {
             keepDumps = true;
             return this;
@@ -758,7 +765,7 @@ public final class PEATestUtils {
             command.add("-XX:+UseJeandleCompiler");
             command.add(peaOn ? "-XX:+JeandleDoPEA" : "-XX:-JeandleDoPEA");
             command.add("-Xlog:jeandle=debug");
-            command.add(shape ? "-XX:+JeandleDumpIR" : "-XX:-JeandleDumpIR");
+            command.add(shape || dumpIR ? "-XX:+JeandleDumpIR" : "-XX:-JeandleDumpIR");
             command.add("-XX:JeandleDumpDirectory=" + dumpDir);
             command.add("-D" + CONFIGURED_TARGETS_PROPERTY + "="
                     + targets.stream().map(PEATestUtils::configuredTarget)
@@ -2603,6 +2610,19 @@ public final class PEATestUtils {
             return parseDeoptBundle(method, matches.get(occurrence));
         }
 
+        /** All lowered deoptimization sites sharing the observed Java BCI. */
+        public List<DeoptBundle> deoptimizationsAt(int bci) {
+            return callInstructions().stream()
+                    .map(CompleteCallInstruction::text)
+                    .filter(line -> {
+                        String target = statepointTarget(line, calledFunctionName(line));
+                        return target != null && target.endsWith(" @__llvm_deoptimize");
+                    })
+                    .map(line -> parseDeoptBundle(method, line))
+                    .filter(bundle -> bundle.rootScope().bci() == bci)
+                    .toList();
+        }
+
         /** Parse the unique statepoint calling the named Java method. */
         public DeoptBundle deoptBundleAtJavaStatepoint(String exactCallee) {
             String symbol = " @\"" + exactCallee + "\"";
@@ -3958,13 +3978,13 @@ public final class PEATestUtils {
     public static void assertMergedIntArrayBounds(IRBody body, String consumer) {
         IRBlock guard = body.blockContaining(" = or i32", 0);
         Matcher combined = Pattern.compile(
-                "(%[-A-Za-z$._0-9]+) = or i32 (%[01]), (%[01])")
+                "(%[-A-Za-z$._0-9]+) = or i32 (%[01]), (%[01])(?=,|\\s|$)")
                 .matcher(String.join("\n", guard.lines()));
         Asserts.assertTrue(combined.find(), body.methodId() + ": combined index guard");
         Asserts.assertNotEquals(combined.group(2), combined.group(3),
                 body.methodId() + ": both distinct index parameters contribute");
         Matcher comparison = Pattern.compile("(%[-A-Za-z$._0-9]+) = icmp ult i32 "
-                + Pattern.quote(combined.group(1)) + ", 4")
+                + Pattern.quote(combined.group(1)) + ", 4(?=,|\\s|$)")
                 .matcher(String.join("\n", guard.lines()));
         Asserts.assertTrue(comparison.find(), body.methodId() + ": combined unsigned bound");
         guard.assertPresent("br i1 " + comparison.group(1) + ",");
@@ -4328,7 +4348,7 @@ public final class PEATestUtils {
         return result;
     }
 
-    private static String exactResultPayload(String stdout) {
+    static String exactResultPayload(String stdout) {
         List<String> results = splitLines(stdout).stream()
                 .filter(line -> line.startsWith(RESULT_SENTINEL)).collect(Collectors.toList());
         if (results.size() != 1) {

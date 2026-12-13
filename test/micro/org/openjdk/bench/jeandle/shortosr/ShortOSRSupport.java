@@ -18,6 +18,7 @@ import java.security.MessageDigest;
 import java.util.*;
 import java.util.jar.JarFile;
 import jdk.test.whitebox.WhiteBox;
+import jdk.test.whitebox.code.NMethod;
 import jdk.vm.ci.meta.ProfilingInfo;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 import jdk.vm.ci.runtime.JVMCI;
@@ -51,6 +52,8 @@ public final class ShortOSRSupport {
     private int warmupOrdinal, measurementOrdinal, ordinal;
     private String phase;
     private long expectedRead;
+    private int[] intSource;
+    private long[] longSource;
 
     public ShortOSRSupport(String benchmark, int totalN) throws Exception {
         this.benchmark = benchmark; this.totalN = totalN;
@@ -76,12 +79,14 @@ public final class ShortOSRSupport {
         resolved = JVMCI.getRuntime().getHostJVMCIBackend().getMetaAccess().lookupJavaMethod(method);
         verifyBytecodes();
         String directory = System.getProperty("shortosr.evidence");
-        Path evidenceDir = directory == null ? Files.createTempDirectory("short-osr-")
-                : Files.createDirectories(Path.of(directory));
-        evidence = evidenceDir.resolve("fork-" + pid + ".jsonl");
+        evidence = directory == null ? null
+                : Files.createDirectories(Path.of(directory)).resolve("fork-" + pid + ".jsonl");
+        if (evidence != null) {
+            System.out.println("SHORT_OSR_EVIDENCE " + evidence.toAbsolutePath());
+            require(!Files.exists(evidence), "fresh evidence path");
+        }
         initialArtifacts = artifacts();
         artifactSnapshot = hex(MessageDigest.getInstance("SHA-256").digest(json(initialArtifacts).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        require(!Files.exists(evidence), "fresh evidence path");
         Map<String,Object> event = event("trial-start");
         event.put("artifacts", initialArtifacts);
         event.put("jvm_arguments", ManagementFactory.getRuntimeMXBean().getInputArguments());
@@ -173,9 +178,10 @@ public final class ShortOSRSupport {
                 && afterEntry[1] - beforeEntry[1] == 1 && initialTraps == WB.getMethodTrapCount(method),
                 "first transfer entered the installed OSR nmethod");
         installed = entered;
-        Object[] nm = WB.getNMethod(method,true);
-        initialCode=(byte[])nm[2];
-        Files.write(evidence.resolveSibling("code-" + pid + ".bin"),initialCode);
+        initialCode = NMethod.get(method, true).insts;
+        if (evidence != null) {
+            Files.write(evidence.resolveSibling("code-" + pid + ".bin"), initialCode);
+        }
         traps = WB.getMethodTrapCount(method);
         Map<String,Object> event = event("installed");
         event.put("training_calls",20000); event.put("training_n",2);
@@ -205,16 +211,41 @@ public final class ShortOSRSupport {
         }
     }
 
+    private void prepare(JeandleShortOSRChecks state, int salt) {
+        initialize(state.a, state.b, state.c, state.d);
+        for (int i = 0; i < state.a.length; i++) {
+            state.a[i] ^= salt;
+            state.b[i] ^= salt;
+            state.c[i] += salt;
+            state.d[i] += salt;
+        }
+        if (k == 2) Arrays.fill(state.a, 0x5a5a5a5a);
+        if (k == 3) Arrays.fill(state.b, 0x5a5a5a5a5a5a5a5aL);
+        if (k == 6) {
+            Arrays.fill(state.c, 0x5a5a5a5a);
+            intSource = state.a.clone();
+        }
+        if (k == 7) {
+            Arrays.fill(state.d, 0x5a5a5a5a5a5a5a5aL);
+            longSource = state.b.clone();
+        }
+        expectedRead = expected(state);
+    }
+
     public void begin(JeandleShortOSRChecks state,String phase) throws Exception {
         this.phase = phase;
         require(phase.equals("WARMUP") || phase.equals("MEASUREMENT"), "actual JMH iteration type");
         ordinal = phase.equals("WARMUP") ? ++warmupOrdinal : ++measurementOrdinal;
-        initialize(state.a,state.b,state.c,state.d);
-        if (k==2) Arrays.fill(state.a,0x5a5a5a5a);
-        if (k==3) Arrays.fill(state.b,0x5a5a5a5a5a5a5a5aL);
-        if (k==6) Arrays.fill(state.c,0x5a5a5a5a);
-        if (k==7) Arrays.fill(state.d,0x5a5a5a5a5a5a5a5aL);
-        expectedRead = expected(state);
+        // Test individual transfers with fresh destinations outside the timer.
+        int[] start = counts();
+        for (int salt : new int[]{17, -37}) {
+            prepare(state, salt);
+            long value = call(state.a, state.b, state.c, state.d, totalN);
+            require(value == expectedRead && verifyStores(state), "single-call OSR result");
+        }
+        int[] end = counts();
+        require(end[0] - start[0] == 2 && end[1] - start[1] == 2, "OSR during both probes");
+        prepare(state, 0);
         state.calls = 0; state.checksum = 0;
         beforeIdentity = identity(); beforeCounts = counts();
         // Each first-backedge transfer adds one to both counters. Even if every
@@ -227,6 +258,7 @@ public final class ShortOSRSupport {
                 "stable before iteration");
         Map<String,Object> event = event("iteration-start");
         event.put("phase",phase); event.put("ordinal",ordinal);
+        event.put("verified_probes", 2);
         event.put("identity",beforeIdentity); event.put("header",beforeCounts[0]); event.put("goto",beforeCounts[1]);
         event.put("callers",beforeCallers);
         event.put("call_limit",state.callLimit);
@@ -237,7 +269,8 @@ public final class ShortOSRSupport {
         int[] after = counts(); Map<String,Object> afterIdentity = identity();
         int afterTraps = WB.getMethodTrapCount(method);
         Map<String,Object> afterCallers = callers(phase.equals("MEASUREMENT"));
-        boolean semantics = state.checksum == expectedRead*state.calls && verifyStores(state);
+        boolean checksum = state.checksum == expectedRead * state.calls;
+        boolean finalState = verifyStores(state);
         Map<String,Object> event = event("iteration-end");
         event.put("phase",phase); event.put("ordinal",ordinal); event.put("calls",state.calls);
         event.put("call_limit",state.callLimit);
@@ -246,14 +279,19 @@ public final class ShortOSRSupport {
         event.put("ordinary",WB.isMethodCompiled(method)); event.put("queued",WB.isMethodQueuedForCompilation(method));
         event.put("traps_before",traps); event.put("traps_after",afterTraps);
         event.put("identity_before",beforeIdentity); event.put("identity_after",afterIdentity);
-        event.put("bytecode_verified",true); event.put("semantics_verified",semantics);
+        event.put("bytecode_verified",true); event.put("checksum_verified", checksum);
+        event.put("final_stores_verified", finalState);
         event.put("checksum",state.checksum); event.put("expected_per_call",expectedRead);
         event.put("callers_before",beforeCallers); event.put("callers_after",afterCallers);
         if (!beforeIdentity.equals(afterIdentity)) {
-            Files.write(evidence.resolveSibling("code-"+pid+"-"+phase+"-"+ordinal+".bin"),
-                    (byte[])WB.getNMethod(method,true)[2]);
+            byte[] code = NMethod.get(method, true).insts;
+            event.put("first_changed_byte", Arrays.mismatch(initialCode, code));
+            if (evidence != null) {
+                Files.write(evidence.resolveSibling("code-"+pid+"-"+phase+"-"+ordinal+".bin"), code);
+            }
             if (phase.equals("WARMUP") && ordinal==1 && sameNMethod(beforeIdentity,afterIdentity)) {
-                int guard=entryGuardPatch(initialCode,(byte[])WB.getNMethod(method,true)[2],compiler);
+                int guard = "aarch64".equals(System.getProperty("os.arch"))
+                        ? AArch64EntryBarrier.guardPatch(initialCode, code, compiler) : -1;
                 if (guard>=0) {
                     event.put("entry_guard_patch",guard);
                     installed=afterIdentity;
@@ -261,9 +299,11 @@ public final class ShortOSRSupport {
             }
         }
         write(event);
+        require(installed.equals(afterIdentity), "unexpected " + System.getProperty("os.arch")
+                + " code change at byte " + event.get("first_changed_byte"));
         require(state.calls>0 && state.calls<LIMIT && (long)after[0]-beforeCounts[0]==state.calls
                 && (long)after[1]-beforeCounts[1]==state.calls,"every call transfers at first backedge");
-        require(installed.equals(afterIdentity) && afterTraps==traps && semantics,"stable path and exact semantics");
+        require(afterTraps==traps && checksum && finalState, "stable path and aggregate results");
         if (phase.equals("MEASUREMENT")) require(beforeCallers.equals(afterCallers), "quiet stable ordinary caller chain");
         // A real warmup supplies the caller profiles before explicit ordinary installation.
         // The same preparation runs in diagnostic and formal forks.
@@ -281,11 +321,11 @@ public final class ShortOSRSupport {
     // code to this fork's compilation log before accepting a legacy trial.
     private final Map<Integer, Method> legacyMethods = new HashMap<>();
 
-    private String compilerName(Object[] nm, Method target) {
-        if (nm.length == 6) return (String) nm[5];
-        require(nm.length == 5 && Boolean.TRUE.equals(WB.getBooleanVMFlag("LogCompilation")),
+    private String compilerName(NMethod nm, Method target) {
+        if (nm.compiler != null) return nm.compiler;
+        require(Boolean.TRUE.equals(WB.getBooleanVMFlag("LogCompilation")),
                 "Compiler unverified. Legacy WhiteBox requires -XX:+LogCompilation");
-        legacyMethods.put((Integer) nm[3], target);
+        legacyMethods.put(nm.compile_id, target);
         return null;
     }
 
@@ -317,15 +357,15 @@ public final class ShortOSRSupport {
     private Map<String,Object> callers(boolean required) throws Exception {
         Map<String,Object> result=new TreeMap<>();
         for (Method caller:List.of(benchmarkMethod,harnessMethod)) {
-            Object[] nm=WB.getNMethod(caller,false);
+            NMethod nm=NMethod.get(caller,false);
             if (nm==null) { require(!required,"ordinary caller installed before measurement"); result.put(caller.getName(),null); continue; }
             String actual = compilerName(nm, caller);
-            require(!required || ((Integer)nm[1]==4 && (nm.length == 5 || compiler.equals(actual)) && WB.isMethodCompiled(caller)
+            require(!required || (nm.comp_level==4 && (nm.compiler == null || compiler.equals(actual)) && WB.isMethodCompiled(caller)
                     && !WB.isMethodCompiled(caller,true) && !WB.isMethodQueuedForCompilation(caller)),
                     "quiet ordinary " + compiler + " caller " + caller.getName());
-            result.put(caller.getName(),map("id",nm[3],"level",nm[1],"compiler",actual,
+            result.put(caller.getName(),map("id",nm.compile_id,"level",nm.comp_level,"compiler",actual,
                     "traps",WB.getMethodTrapCount(caller),"class",caller.getDeclaringClass().getName(),
-                    "method",caller.getName(),"code_sha256",hex(MessageDigest.getInstance("SHA-256").digest((byte[])nm[2]))));
+                    "method",caller.getName(),"code_sha256",hex(MessageDigest.getInstance("SHA-256").digest(nm.insts))));
         }
         return result;
     }
@@ -340,11 +380,13 @@ public final class ShortOSRSupport {
     }
 
     private boolean verifyStores(JeandleShortOSRChecks state) {
+        if (k == 6 && !Arrays.equals(state.a, intSource)) return false;
+        if (k == 7 && !Arrays.equals(state.b, longSource)) return false;
         for(int i=0;i<state.a.length;i++) {
             if(k==2 && state.a[i]!=(i<totalN ? i+17 : 0x5a5a5a5a)) return false;
             if(k==3 && state.b[i]!=(i<totalN ? (long)i+0x1234567800000000L : 0x5a5a5a5a5a5a5a5aL)) return false;
-            if(k==6 && state.c[i]!=(i<totalN ? state.a[i]+3 : 0x5a5a5a5a)) return false;
-            if(k==7 && state.d[i]!=(i<totalN ? state.b[i]+3L : 0x5a5a5a5a5a5a5a5aL)) return false;
+            if(k==6 && state.c[i]!=(i<totalN ? intSource[i]+3 : 0x5a5a5a5a)) return false;
+            if(k==7 && state.d[i]!=(i<totalN ? longSource[i]+3L : 0x5a5a5a5a5a5a5a5aL)) return false;
         }
         return true;
     }
@@ -363,60 +405,24 @@ public final class ShortOSRSupport {
         return x.equals(y);
     }
 
-    private static int word(byte[] bytes,int offset) {
-        return java.nio.ByteBuffer.wrap(bytes,offset,4).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt();
-    }
-
-    private static int entryGuardPatch(byte[] before,byte[] after,String compiler) {
-        boolean c2="c2".equals(compiler);
-        if (!c2 && !"jeandle".equals(compiler)) return -1;
-        int entry=c2 ? 36 : 20;
-        if (before.length!=after.length || before.length<entry+16 || before.length%4!=0) return -1;
-        if (word(before,0)!=0xd4200000) return -1;
-        for (int i=4;i<20;i+=4) if (word(before,i)!=0xd503201f) return -1;
-        if (c2) {
-            // C2 places its stack check and aligned small frame before the barrier.
-            int allocation=word(before,28), frame=(allocation>>>10)&0xfff;
-            if (word(before,20)!=0xd14053e9 || word(before,24)!=0xf900013f
-                    || (allocation&0xffc003ff)!=0xd10003ff || frame<16 || frame>512 || frame%16!=0
-                    || word(before,32)!=(0xa9007bfd|(((frame-16)/8)<<15))) return -1;
-        }
-        int load=word(before,entry), branch=word(before,entry+12);
-        if ((load&0xff00001f)!=0x18000008 || word(before,entry+4)!=0xb9402389
-                || word(before,entry+8)!=0xeb09011f || (branch&0xff00001f)!=0x54000001) return -1;
-        int displacement=(load<<8)>>13;
-        int guard=entry+displacement*4, stubSize=c2 ? 20 : 28, stub=guard-stubSize;
-        if (stub<entry+16 || guard+4>before.length || entry+12+((branch<<8)>>13)*4!=stub) return -1;
-        int address=stub+(c2 ? 0 : 4);
-        if ((!c2 && (word(before,stub)!=0xf81f0ffe || word(before,guard-8)!=0xf84107fe))
-                || (word(before,address)&0xffe0001f)!=0xd2800008
-                || (word(before,address+4)&0xffe0001f)!=0xf2a00008
-                || (word(before,address+8)&0xffe0001f)!=0xf2c00008
-                || word(before,address+12)!=0xd63f0100) return -1;
-        int continuation=word(before,guard-4);
-        if ((continuation&0xfc000000)!=0x14000000
-                || guard-4+((continuation<<6)>>6)*4!=entry+16
-                || word(before,guard)!=0 || word(after,guard)!=1) return -1;
-        for (int i=0;i<before.length;i++) if ((i<guard || i>=guard+4) && before[i]!=after[i]) return -1;
-        return guard;
-    }
-
+    // WhiteBox returns the ordinary entry even for an OSR nmethod. The
+    // interpreter transfers to a distinct address selected by the OSR BCI.
     private Map<String,Object> codeDiagnostic(boolean osr) throws Exception {
-        Object[] nm=WB.getNMethod(method,osr);
+        NMethod nm=NMethod.get(method,osr);
         return map("compiled",WB.isMethodCompiled(method,osr),"queued",WB.isMethodQueuedForCompilation(method),
-                "id",nm==null ? null : nm[3],"entry",nm==null ? null : nm[4],
-                "code_sha256",nm==null ? null : hex(MessageDigest.getInstance("SHA-256").digest((byte[])nm[2])));
+                "id",nm==null ? null : nm.compile_id,"ordinary_entry",nm==null ? null : nm.entry_point,
+                "code_sha256",nm==null ? null : hex(MessageDigest.getInstance("SHA-256").digest(nm.insts)));
     }
 
     private Map<String,Object> identity() throws Exception {
-        Object[] nm=WB.getNMethod(method,true);
+        NMethod nm=NMethod.get(method,true);
         require(nm != null, "missing OSR entry");
         String actual = compilerName(nm, method);
-        require(WB.isMethodCompiled(method,true) && (Integer)nm[1]==4 && (nm.length == 5 || compiler.equals(actual))
+        require(WB.isMethodCompiled(method,true) && nm.comp_level==4 && (nm.compiler == null || compiler.equals(actual))
                 && WB.getMethodEntryBci(method)==ENTRY[k] && !WB.isMethodCompiled(method)
                 && !WB.isMethodQueuedForCompilation(method),compiler + " OSR identity without ordinary contamination");
-        return map("id",nm[3],"level",nm[1],"compiler",actual,"bci",ENTRY[k],"entry",nm[4],
-                "code_sha256",hex(MessageDigest.getInstance("SHA-256").digest((byte[])nm[2])));
+        return map("id",nm.compile_id,"level",nm.comp_level,"compiler",actual,"bci",ENTRY[k],"ordinary_entry",nm.entry_point,
+                "code_sha256",hex(MessageDigest.getInstance("SHA-256").digest(nm.insts)));
     }
 
     public void finish() throws Exception {
@@ -457,7 +463,7 @@ public final class ShortOSRSupport {
                 }
             }
         }
-        Files.writeString(evidence.resolveSibling("maps-"+pid+".txt"),maps);
+        if (evidence != null) Files.writeString(evidence.resolveSibling("maps-"+pid+".txt"),maps);
         return map("java",file(Path.of("/proc/self/exe").toRealPath()),"libjvm",file(Path.of(jvm.iterator().next())),
                 "llvm",file(Path.of(llvm.iterator().next())),"workload",file(Path.of(System.getProperty("shortosr.workload"))),
                 "helpers",map("sources",sources,"classes",classes,"dependencies",dependencies));
@@ -470,7 +476,7 @@ public final class ShortOSRSupport {
                 "artifact_snapshot",artifactSnapshot,"compiler",compiler);
     }
     private void write(Map<String,Object> event) throws Exception {
-        Files.writeString(evidence,json(event)+"\n",StandardOpenOption.CREATE,StandardOpenOption.APPEND);
+        if (evidence != null) Files.writeString(evidence,json(event)+"\n",StandardOpenOption.CREATE,StandardOpenOption.APPEND);
     }
     private static Map<String,Object> file(Path path) throws Exception {
         return map("path",path.toRealPath().toString(),"sha256",digest(path));

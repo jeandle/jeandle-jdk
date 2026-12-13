@@ -2141,13 +2141,16 @@ packed.advance:
   br i1 %packed.more, label %packed.loop, label %miss, !llvm.loop !1
 pair.dispatch:
   ; Charge failed confirmations by the bytes examined, including a partial
-  ; final batch. Allow at least one needle's worth of work before paying for
-  ; Two-Way preprocessing. Mixed-width comparisons report only equality, so
-  ; count each as a full attempt.
+  ; final batch. Give a filter learned after a multi-batch mismatch one
+  ; more confirmation before paying for Two-Way preprocessing.
+  ; Mixed-width comparisons report only equality, so count full attempts.
   %batch = load i64, ptr @Jeandle.string_equals_batch
   %first.batch = call i64 @llvm.umin.i64(i64 %compare.bytes, i64 %batch)
   %attempts = shl i64 %first.batch, 6
-  %work.limit = call i64 @llvm.umax.i64(i64 %attempts, i64 %compare.bytes)
+  %floor.bytes = mul i64 %compare.bytes, 2
+  %work.limit = call i64 @llvm.umax.i64(i64 %attempts, i64 %floor.bytes)
+  %multiple.chunks = icmp ugt i64 %compare.bytes, %batch
+  %learn.in.block = and i1 %multiple.chunks, %same.encoding
   %failures.max = select i1 %same.encoding, i64 %work.limit, i64 64
   %pair.only = icmp eq i32 %tgtCount, 2
   %last.offset = sub i32 %tgtCount, 1
@@ -2174,11 +2177,11 @@ filter:
 ; O(target) before switching to the linear Two-Way search.
 ; All search polls replay the read-only invocation with its original arrays.
 scan.header:
-  %pos = phi i32 [ %from, %unprepared ], [ %from, %filter ], [ %next, %vector.next ], [ %l64.next.pos, %latin64.exit ], [ %empty32.pos, %vector.empty32.next ], [ %empty16.pos, %vector.empty16.next ], [ %empty4.pos, %vector.empty4.next ]
-  %refinement.state = phi i32 [ -4, %unprepared ], [ -4, %filter ], [ %refinement.exit, %vector.next ], [ %refinement.state, %latin64.exit ], [ %refinement.state, %vector.empty32.next ], [ %refinement.state, %vector.empty16.next ], [ %refinement.state, %vector.empty4.next ]
-  %failures.state = phi i64 [ 0, %unprepared ], [ 0, %filter ], [ %failures.exit, %vector.next ], [ %failures.state, %latin64.exit ], [ %failures.state, %vector.empty32.next ], [ %failures.state, %vector.empty16.next ], [ %failures.state, %vector.empty4.next ]
-  %filter.offset = phi i32 [ 0, %unprepared ], [ %prepared.filter.offset, %filter ], [ %filter.offset, %vector.next ], [ %filter.offset, %latin64.exit ], [ %filter.offset, %vector.empty32.next ], [ %filter.offset, %vector.empty16.next ], [ %filter.offset, %vector.empty4.next ]
-  %filter.char = phi i32 [ %first, %unprepared ], [ %prepared.filter.char, %filter ], [ %filter.char, %vector.next ], [ %filter.char, %latin64.exit ], [ %filter.char, %vector.empty32.next ], [ %filter.char, %vector.empty16.next ], [ %filter.char, %vector.empty4.next ]
+  %pos = phi i32 [ %from, %unprepared ], [ %from, %filter ], [ %next, %vector.next ], [ %l64.next.pos, %latin64.exit ], [ %empty32.pos, %vector.empty32.next ], [ %empty16.pos, %vector.empty16.next ], [ %empty4.pos, %vector.empty4.next ], [ %restart.index, %learning.found ]
+  %refinement.state = phi i32 [ -4, %unprepared ], [ -4, %filter ], [ %refinement.exit, %vector.next ], [ %refinement.state, %latin64.exit ], [ %refinement.state, %vector.empty32.next ], [ %refinement.state, %vector.empty16.next ], [ %refinement.state, %vector.empty4.next ], [ %learning.mismatch, %learning.found ]
+  %failures.state = phi i64 [ 0, %unprepared ], [ 0, %filter ], [ %failures.exit, %vector.next ], [ %failures.state, %latin64.exit ], [ %failures.state, %vector.empty32.next ], [ %failures.state, %vector.empty16.next ], [ %failures.state, %vector.empty4.next ], [ %failures.next, %learning.found ]
+  %filter.offset = phi i32 [ 0, %unprepared ], [ %prepared.filter.offset, %filter ], [ %filter.offset, %vector.next ], [ %filter.offset, %latin64.exit ], [ %filter.offset, %vector.empty32.next ], [ %filter.offset, %vector.empty16.next ], [ %filter.offset, %vector.empty4.next ], [ %filter.offset, %learning.found ]
+  %filter.char = phi i32 [ %first, %unprepared ], [ %prepared.filter.char, %filter ], [ %filter.char, %vector.next ], [ %filter.char, %latin64.exit ], [ %filter.char, %vector.empty32.next ], [ %filter.char, %vector.empty16.next ], [ %filter.char, %vector.empty4.next ], [ %filter.char, %learning.found ]
   call hotspotcc void @jeandle.safepoint_poll() [ "deopt"() ]
   %remaining = sub i32 %limit, %pos
   %more.candidates = icmp sge i32 %remaining, 0
@@ -2658,8 +2661,8 @@ third.done:
   br i1 %third.empty, label %vector.next, label %block.filtered
 block.filtered:
   %candidate.mask = phi i32 [ %mask, %refine.check ], [ %fixed.mask, %refine.fixed.nonempty ], [ %fixed.mask, %refine.learned.check ], [ %fixed.mask, %refine.learned.bounds ], [ %refined.mask, %third.done ]
-  ; A surviving learned mask starts a fresh failure budget. A filter
-  ; learned while draining this mask remains intact until a later window.
+  ; A surviving learned mask resets only the filter-learning delay. The
+  ; cumulative confirmation cost still bounds work across all windows.
   %refinement.initial = phi i32 [ %refinement.state, %refine.check ], [ %refinement.state, %refine.fixed.nonempty ], [ %refinement.state, %refine.learned.check ], [ %refinement.state, %refine.learned.bounds ], [ -4, %third.done ]
   br label %candidate.check
 candidate.check:
@@ -2702,17 +2705,21 @@ candidate.compare:
   %region.equal = call hotspotcc i1 @jeandle.string_region_equals_ul(ptr addrspace(1) %wide, ptr addrspace(1) %narrow, i32 %tgtCount) [ "deopt"() ]
   br label %candidate.result
 candidate.result:
+  %mismatch.start = phi i64 [ %start, %candidate.chunk ], [ 0, %candidate.compare ]
   %work = phi i64 [ %end, %candidate.chunk ], [ 1, %candidate.compare ]
   %matched = phi i1 [ %candidate.equal, %candidate.chunk ], [ %region.equal, %candidate.compare ]
   br i1 %matched, label %hit, label %candidate.failed
 candidate.failed:
   %failures.next = add nuw i64 %failures.candidate, %work
   %failures.limit = icmp uge i64 %failures.next, %failures.max
-  ; With at most four starts left, finish with the same polled comparisons.
-  ; This adds at most four needle lengths of work and avoids preprocessing
-  ; a long needle for a short tail. The limit is the last legal start.
+  ; Compare the cost of confirming every remaining start with two scalar
+  ; suffix passes. Budget 32 bytes of chunked memcmp per scalar character
+  ; per pass, hence at most 64 Latin1 or 32 UTF16 confirmations. Keep the
+  ; smaller allowance for mixed-width comparisons. All paths still poll.
+  %memcmp.starts = select i1 %su, i32 32, i32 64
+  %tail.limit = select i1 %same.encoding, i32 %memcmp.starts, i32 4
   %tail.starts = sub i32 %limit, %index
-  %long.tail = icmp ugt i32 %tail.starts, 4
+  %long.tail = icmp ugt i32 %tail.starts, %tail.limit
   %use.linear = and i1 %failures.limit, %long.tail
   br i1 %use.linear, label %candidate.linear, label %candidate.learning
 candidate.linear:
@@ -2740,8 +2747,16 @@ candidate.learning:
 candidate.budget:
   %learning.budget.next = add i32 %refinement.candidate, 1
   %learning.fourth = icmp eq i32 %refinement.candidate, -1
-  br i1 %learning.fourth, label %learning.check, label %candidate.next
+  ; A failure past the first batch is already expensive enough to learn
+  ; from. Keep the four-failure delay for cheap or mixed-width candidates.
+  %learning.expensive = icmp ne i64 %mismatch.start, 0
+  %learning.ready = or i1 %learning.fourth, %learning.expensive
+  br i1 %learning.ready, label %learning.check, label %candidate.next
 learning.check:
+  ; Earlier complete batches compared equal. Start the mismatch probe
+  ; at the first code unit overlapping the failed batch.
+  %mismatch.units = lshr i64 %mismatch.start, %shift
+  %mismatch.begin = trunc i64 %mismatch.units to i32
   ; Amortize a new mismatch probe over repeated full failures. Sparse blocks
   ; defer learning until a later dense window can benefit from the filter.
   %learning.mask.minus.one = sub i32 %candidate.mask, 1
@@ -2755,10 +2770,16 @@ learning.check:
   %learning.future = sub i64 %learning.limit64, %learning.next64
   %learning.has.window = icmp sge i64 %learning.future, 15
   %learning.vector = and i1 %learning.dense, %learning.wide
-  %learning.use = and i1 %learning.vector, %learning.has.window
+  ; A long confirmation can cost many batches. While there is still work
+  ; budget, use the new filter on the untested part of this window too.
+  %learning.budget.left = xor i1 %failures.limit, true
+  %learning.restart = and i1 %learn.in.block, %learning.budget.left
+  %learning.remaining = icmp uge i32 %tail.starts, 16
+  %learning.room = select i1 %learning.restart, i1 %learning.remaining, i1 %learning.has.window
+  %learning.use = and i1 %learning.vector, %learning.room
   br i1 %learning.use, label %learning.vector.header, label %learning.done
 learning.vector.header:
-  %learning.vector.i = phi i32 [ 0, %learning.check ], [ %learning.vector.next, %learning.vector.equal ]
+  %learning.vector.i = phi i32 [ %mismatch.begin, %learning.check ], [ %learning.vector.next, %learning.vector.equal ]
   %learning.vector.left = sub i32 %tgtCount, %learning.vector.i
   %learning.vector.wide = icmp uge i32 %learning.vector.left, 16
   br i1 %learning.vector.wide, label %learning.vector.load, label %learning.header
@@ -2798,7 +2819,11 @@ learning.found:
   %learning.distinct = icmp ne i32 %learning.mismatch, %filter.offset
   %learning.keep = and i1 %learning.interior, %learning.distinct
   %learning.offset = select i1 %learning.keep, i32 %learning.mismatch, i32 0
-  br label %learning.done
+  ; All earlier candidates have failed. Resume at the successor with the
+  ; accumulated failure cost, polling at scan.header before reloading.
+  %restart = and i1 %learning.keep, %learning.restart
+  %restart.index = add i32 %index, 1
+  br i1 %restart, label %scan.header, label %learning.done
 learning.done:
   %learning.result = phi i32 [ -4, %learning.check ], [ 0, %learning.header ], [ %learning.offset, %learning.found ]
   br label %candidate.next

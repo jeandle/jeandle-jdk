@@ -21,17 +21,21 @@
  * @test
  * @summary A Jeandle-compiled adversarial substring search keeps time-to-safepoint bounded
  * @library /test/lib
+ * @build jdk.test.whitebox.WhiteBox
+ * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
  * @run main/othervm/timeout=300 compiler.jeandle.intrinsic.TestStringSafepointLatency
  */
 package compiler.jeandle.intrinsic;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import jdk.test.lib.process.ProcessTools;
+import jdk.test.whitebox.code.NMethod;
 
 /**
  * The search template polls during scanning and candidate confirmation.
@@ -55,18 +59,20 @@ public class TestStringSafepointLatency {
 
     private static volatile boolean running = true;
     private static volatile int sink;
+    private static volatile long completed;
+    private static int overlaps;
 
     public static void main(String[] args) throws Exception {
         if (args.length != 0) {
             runChild();
+            if (overlaps == 0) throw new AssertionError("No search spanned a full GC");
             System.out.println("String safepoint latency PASSED");
             return;
         }
-        Path log = Files.createTempFile("string-safepoint-latency", ".xml");
         var command = new ArrayList<>(List.of("-Xmixed", "-Xbatch", "-Xcomp",
                 "-XX:-TieredCompilation", "-XX:-BackgroundCompilation", "-XX:+UseJeandleCompiler",
-                "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation", "-XX:LogFile=" + log,
-                "-Xlog:jeandle=debug", "-Xmx64m", "-XX:+UseSerialGC",
+                "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI", "-Xbootclasspath/a:.",
+                "-Xlog:jeandle=debug,safepoint=info", "-Xmx64m", "-XX:+UseSerialGC", "-XX:-DisableExplicitGC",
                 "-XX:CompileCommand=inline,java.lang.String::indexOf",
                 "-XX:CompileCommand=compileonly," + TestStringSafepointLatency.class.getName() + "::search"));
         command.add(TestStringSafepointLatency.class.getName());
@@ -74,12 +80,41 @@ public class TestStringSafepointLatency {
         var output = ProcessTools.executeTestJava(command.toArray(String[]::new));
         output.shouldHaveExitValue(0).shouldContain("String safepoint latency PASSED");
         output.shouldContain("StringLatin1.indexOf").shouldContain("is parsed as intrinsic");
-        String xml = Files.readString(log);
-        if (xml.lines().noneMatch(line -> line.contains("<nmethod")
-                && line.contains("compiler='jeandle'")
-                && line.contains(TestStringSafepointLatency.class.getName() + " search "))) {
-            throw new AssertionError("Missing Jeandle compilation of the search root");
+        var events = Pattern.compile("Safepoint \"GenCollectFull\".*Reaching safepoint: (\\d+) ns,"
+                + ".*At safepoint: (\\d+) ns").matcher(output.getStdout());
+        long worstReach = 0;
+        long worstPause = 0;
+        int count = 0;
+        while (events.find()) {
+            count++;
+            worstReach = Math.max(worstReach, Long.parseLong(events.group(1)));
+            worstPause = Math.max(worstPause, Long.parseLong(events.group(2)));
         }
+        if (count < GC_PROBES) throw new AssertionError("Missing full GC safepoints");
+        System.out.printf("%d full GCs, max reaching safepoint %d ns, max at safepoint %d ns%n",
+                count, worstReach, worstPause);
+    }
+
+    private static int searchId() throws Exception {
+        var method = TestStringSafepointLatency.class.getMethod("search", String.class, String.class);
+        NMethod code = NMethod.get(method, false);
+        if (code == null || !"jeandle".equalsIgnoreCase(code.compiler)) {
+            throw new AssertionError("No installed Jeandle search nmethod");
+        }
+        return code.compile_id;
+    }
+
+    private static boolean inSearch(Thread worker) {
+        for (var frame : worker.getStackTrace()) {
+            if (frame.getClassName().equals(TestStringSafepointLatency.class.getName())
+                    && frame.getMethodName().equals("search")) return true;
+        }
+        return false;
+    }
+
+    private static long collections() {
+        return ManagementFactory.getGarbageCollectorMXBeans().stream()
+                .mapToLong(bean -> bean.getCollectionCount()).sum();
     }
 
     private static void runChild() throws Exception {
@@ -108,6 +143,7 @@ public class TestStringSafepointLatency {
         if (search(source, needle) != -1) {
             throw new AssertionError("adversarial fixture must not match");
         }
+        int id = searchId();
         long worstSearch = 0;
         for (int i = 0; i < 5; i++) {
             long begin = System.nanoTime();
@@ -119,17 +155,31 @@ public class TestStringSafepointLatency {
                 if (search(source, needle) != -1) {
                     throw new AssertionError("unexpected match while collecting");
                 }
+                completed++;
             } while (running);
             return null;
         });
         Thread worker = new Thread(searches);
+        long collectionsBefore = collections();
+        int overlapsBefore = overlaps;
         worker.start();
         long worstGc = 0;
         try {
             for (int i = 0; i < GC_PROBES; i++) {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                long before;
+                do {
+                    if (searches.isDone() || System.nanoTime() > deadline) {
+                        throw new AssertionError("No active search frame");
+                    }
+                    before = completed;
+                } while (!inSearch(worker));
                 long begin = System.nanoTime();
                 System.gc();
                 worstGc = Math.max(worstGc, System.nanoTime() - begin);
+                // A short search can finish between sampling and requesting GC.
+                // Count only calls observed on both sides without returning.
+                if (inSearch(worker) && completed == before) overlaps++;
                 Thread.sleep(50);
             }
         } finally {
@@ -137,6 +187,11 @@ public class TestStringSafepointLatency {
             worker.join();
         }
         searches.get();
+        if (searchId() != id) throw new AssertionError("Search changed compilation during GC probes");
+        long delta = collections() - collectionsBefore;
+        if (delta < GC_PROBES) throw new AssertionError("Only " + delta + " collections");
+        System.out.printf("Jeandle search id=%d collections=%d overlapping calls=%d%n",
+                id, delta, overlaps - overlapsBefore);
         long searchMs = (worstSearch + 500_000) / 1_000_000;
         long gcMs = (worstGc + 500_000) / 1_000_000;
         System.out.println("worst adversarial search: " + searchMs + " ms");
