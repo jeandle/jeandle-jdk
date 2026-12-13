@@ -538,6 +538,12 @@ bool vmIntrinsics::disabled_by_jvm_flags(vmIntrinsics::ID id) {
     break;
   case vmIntrinsics::_equalsB:
   case vmIntrinsics::_equalsC:
+  case vmIntrinsics::_equalsZ:
+  case vmIntrinsics::_equalsS:
+  case vmIntrinsics::_equalsI:
+  case vmIntrinsics::_equalsJ:
+  case vmIntrinsics::_equalsF:
+  case vmIntrinsics::_equalsD:
     if (!SpecialArraysEquals) return true;
     break;
   case vmIntrinsics::_encodeISOArray:

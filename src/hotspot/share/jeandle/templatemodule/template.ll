@@ -511,10 +511,11 @@ continue_loop:
   br label %scan_loop
 
 return_true:
-  ; Success, cache the super klass we found.
+  ; Cache the matching entry from the metadata array. The caller's
+  ; super_klass pointer is only used for comparison and is not published.
   %secondary_super_cache_offset = load i32, ptr @Klass.secondary_super_cache_offset
   %secondary_super_cache_addr = getelementptr inbounds i8, ptr addrspace(0) %sub_klass, i32 %secondary_super_cache_offset
-  store atomic ptr addrspace(0) %super_klass, ptr addrspace(0) %secondary_super_cache_addr unordered, align 8
+  store atomic ptr addrspace(0) %current_klass, ptr addrspace(0) %secondary_super_cache_addr unordered, align 8
 
   ret i1 true
 
@@ -1191,6 +1192,30 @@ check_subtype:
   %is_subtype = call hotspotcc i1 @jeandle.check_instanceof(ptr addrspace(0) %super_klass, ptr addrspace(1) nocapture nonnull %oop)
 
   ret i1 %is_subtype
+}
+
+; A successful secondary-super search can update the subtype's cache.
+; Here the subtype is loaded from the value, so the write is outside argmem.
+; The result can reveal nullness and Klass identity, never oop provenance.
+define hotspotcc i1 @jeandle.check_nullable_value(ptr readonly captures(address) %component, ptr addrspace(1) readonly captures(address_is_null) %value) noinline memory(readwrite, argmem: read, inaccessiblemem: none) "lower-phase"="1" "jeandle-java-heap-write"="none" #0 {
+entry:
+  %is_null = icmp eq ptr addrspace(1) %value, null
+  br i1 %is_null, label %return_true, label %check_subtype
+
+return_true:
+  ret i1 true
+
+check_subtype:
+  %ok = call hotspotcc i1 @jeandle.check_instanceof(ptr %component, ptr addrspace(1) nonnull %value)
+  ret i1 %ok
+}
+
+; Here the same cache write is through the explicit value_klass parameter.
+define hotspotcc i1 @jeandle.check_array_component(ptr captures(address) %value_klass, ptr addrspace(1) nocapture readonly %array) noinline memory(read, argmem: readwrite) "lower-phase"="1" "jeandle-java-heap-write"="none" #0 {
+  %array_klass = call hotspotcc ptr @jeandle.load_klass(ptr addrspace(1) %array)
+  %component = call hotspotcc ptr @jeandle.load_array_element_klass(ptr %array_klass)
+  %ok = call hotspotcc i1 @jeandle.check_klass_subtype(ptr %value_klass, ptr %component)
+  ret i1 %ok
 }
 
 ; Implementation of array store check operation
@@ -5068,6 +5093,128 @@ declare i32 @llvm.ctlz.i32(i32, i1 immarg)
 declare i8 @llvm.cttz.i8(i8, i1 immarg)
 declare i4 @llvm.cttz.i4(i4, i1 immarg)
 declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) noalias nocapture writeonly, ptr addrspace(1) noalias nocapture readonly, i64, i1 immarg)
+
+; Arrays.equals on floating-point arrays distinguishes signed zeros and
+; equates all NaN encodings. Compare full vectors by bits first and repair
+; differing lanes only when both are NaNs. Each caller has already checked
+; both arrays and passes the full payload size in bytes.
+define private hotspotcc i32 @jeandle.array_equals_float(ptr addrspace(1) nocapture readonly %a, ptr addrspace(1) nocapture readonly %b, i64 noundef %bytes) noinline optnone "lower-phase"="1" #0 memory(read) {
+entry:
+  %end = and i64 %bytes, -32
+  %small = icmp eq i64 %end, 0
+  br i1 %small, label %tail, label %vector
+
+vector:
+  %i = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %ap = getelementptr inbounds i8, ptr addrspace(1) %a, i64 %i
+  %bp = getelementptr inbounds i8, ptr addrspace(1) %b, i64 %i
+  %x = load <8 x i32>, ptr addrspace(1) %ap, align 4
+  %y = load <8 x i32>, ptr addrspace(1) %bp, align 4
+  %bits = icmp eq <8 x i32> %x, %y
+  %mask = bitcast <8 x i1> %bits to i8
+  %same = icmp eq i8 %mask, -1
+  br i1 %same, label %advance, label %nan
+
+nan:
+  %xf = bitcast <8 x i32> %x to <8 x float>
+  %yf = bitcast <8 x i32> %y to <8 x float>
+  %xn = fcmp uno <8 x float> %xf, %xf
+  %yn = fcmp uno <8 x float> %yf, %yf
+  %both = and <8 x i1> %xn, %yn
+  %matches = or <8 x i1> %bits, %both
+  %matches.mask = bitcast <8 x i1> %matches to i8
+  %all = icmp eq i8 %matches.mask, -1
+  br i1 %all, label %advance, label %different
+
+advance:
+  %next = add nuw i64 %i, 32
+  %done = icmp eq i64 %next, %end
+  br i1 %done, label %tail, label %vector
+
+tail:
+  %j = phi i64 [ %end, %entry ], [ %end, %advance ], [ %inc, %scalar ]
+  %finished = icmp eq i64 %j, %bytes
+  br i1 %finished, label %equal, label %scalar
+
+scalar:
+  %pa = getelementptr inbounds i8, ptr addrspace(1) %a, i64 %j
+  %pb = getelementptr inbounds i8, ptr addrspace(1) %b, i64 %j
+  %l = load atomic i32, ptr addrspace(1) %pa unordered, align 4
+  %r = load atomic i32, ptr addrspace(1) %pb unordered, align 4
+  %identical = icmp eq i32 %l, %r
+  %lf = bitcast i32 %l to float
+  %rf = bitcast i32 %r to float
+  %ln = fcmp uno float %lf, %lf
+  %rn = fcmp uno float %rf, %rf
+  %both.nan = and i1 %ln, %rn
+  %match = or i1 %identical, %both.nan
+  %inc = add nuw i64 %j, 4
+  br i1 %match, label %tail, label %different
+
+equal:
+  ret i32 0
+different:
+  ret i32 1
+}
+
+define private hotspotcc i32 @jeandle.array_equals_double(ptr addrspace(1) nocapture readonly %a, ptr addrspace(1) nocapture readonly %b, i64 noundef %bytes) noinline optnone "lower-phase"="1" #0 memory(read) {
+entry:
+  %end = and i64 %bytes, -32
+  %small = icmp eq i64 %end, 0
+  br i1 %small, label %tail, label %vector
+
+vector:
+  %i = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %ap = getelementptr inbounds i8, ptr addrspace(1) %a, i64 %i
+  %bp = getelementptr inbounds i8, ptr addrspace(1) %b, i64 %i
+  %x = load <4 x i64>, ptr addrspace(1) %ap, align 8
+  %y = load <4 x i64>, ptr addrspace(1) %bp, align 8
+  %bits = icmp eq <4 x i64> %x, %y
+  %mask = bitcast <4 x i1> %bits to i4
+  %same = icmp eq i4 %mask, -1
+  br i1 %same, label %advance, label %nan
+
+nan:
+  %xf = bitcast <4 x i64> %x to <4 x double>
+  %yf = bitcast <4 x i64> %y to <4 x double>
+  %xn = fcmp uno <4 x double> %xf, %xf
+  %yn = fcmp uno <4 x double> %yf, %yf
+  %both = and <4 x i1> %xn, %yn
+  %matches = or <4 x i1> %bits, %both
+  %matches.mask = bitcast <4 x i1> %matches to i4
+  %all = icmp eq i4 %matches.mask, -1
+  br i1 %all, label %advance, label %different
+
+advance:
+  %next = add nuw i64 %i, 32
+  %done = icmp eq i64 %next, %end
+  br i1 %done, label %tail, label %vector
+
+tail:
+  %j = phi i64 [ %end, %entry ], [ %end, %advance ], [ %inc, %scalar ]
+  %finished = icmp eq i64 %j, %bytes
+  br i1 %finished, label %equal, label %scalar
+
+scalar:
+  %pa = getelementptr inbounds i8, ptr addrspace(1) %a, i64 %j
+  %pb = getelementptr inbounds i8, ptr addrspace(1) %b, i64 %j
+  %l = load atomic i64, ptr addrspace(1) %pa unordered, align 8
+  %r = load atomic i64, ptr addrspace(1) %pb unordered, align 8
+  %identical = icmp eq i64 %l, %r
+  %lf = bitcast i64 %l to double
+  %rf = bitcast i64 %r to double
+  %ln = fcmp uno double %lf, %lf
+  %rn = fcmp uno double %rf, %rf
+  %both.nan = and i1 %ln, %rn
+  %match = or i1 %identical, %both.nan
+  %inc = add nuw i64 %j, 8
+  br i1 %match, label %tail, label %different
+
+equal:
+  ret i32 0
+different:
+  ret i32 1
+}
 
 ; =============================================================================
 ; jeandle.memcmp - Vectorized bcmp-Style Equality Check

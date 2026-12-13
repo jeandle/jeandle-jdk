@@ -349,6 +349,18 @@ class methodHandle;
    do_signature(equalsC_signature,                               "([C[C)Z")                                             \
   do_intrinsic(_equalsB,                  java_util_Arrays,       equals_name,    equalsB_signature,             F_S)   \
    do_signature(equalsB_signature,                               "([B[B)Z")                                             \
+  do_intrinsic(_equalsZ,                  java_util_Arrays,       equals_name,    equalsZ_signature,             F_S)   \
+   do_signature(equalsZ_signature,                               "([Z[Z)Z")                                             \
+  do_intrinsic(_equalsS,                  java_util_Arrays,       equals_name,    equalsS_signature,             F_S)   \
+   do_signature(equalsS_signature,                               "([S[S)Z")                                             \
+  do_intrinsic(_equalsI,                  java_util_Arrays,       equals_name,    equalsI_signature,             F_S)   \
+   do_signature(equalsI_signature,                               "([I[I)Z")                                             \
+  do_intrinsic(_equalsJ,                  java_util_Arrays,       equals_name,    equalsJ_signature,             F_S)   \
+   do_signature(equalsJ_signature,                               "([J[J)Z")                                             \
+  do_intrinsic(_equalsF,                  java_util_Arrays,       equals_name,    equalsF_signature,             F_S)   \
+   do_signature(equalsF_signature,                               "([F[F)Z")                                             \
+  do_intrinsic(_equalsD,                  java_util_Arrays,       equals_name,    equalsD_signature,             F_S)   \
+   do_signature(equalsD_signature,                               "([D[D)Z")                                             \
                                                                                                                         \
   do_intrinsic(_vectorizedHashCode,       jdk_internal_util_ArraysSupport, vectorizedHashCode_name,  vectorizedHashCode_signature, F_S)   \
    do_name(     vectorizedHashCode_name,                         "vectorizedHashCode")                                  \

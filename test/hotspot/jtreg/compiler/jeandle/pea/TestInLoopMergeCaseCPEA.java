@@ -59,7 +59,18 @@ public class TestInLoopMergeCaseCPEA {
             assertCompatibleCaseC(run, compatible);
             assertRejectedCaseC(run, identity, true, true);
             assertRejectedCaseC(run, differentClass, true, false);
-            assertRejectedCaseC(run, incompatibleState, true, false);
+            // The length and first element of each array reach the loop as
+            // scalars, so different lengths do not require an object merge.
+            var arrays = run.report(incompatibleState);
+            var before = arrays.round0Before();
+            Asserts.assertEquals(before.peaAllocCount(), 2);
+            before.assertAbsent(" = phi ptr addrspace(1) ");
+            before.assertAbsent("@jeandle.arraylength(");
+            Asserts.assertEquals(arrays.round(0).effectCount("CreatePHI"), 0L);
+            Asserts.assertEquals(arrays.finalAfter().peaAllocCount(), 0);
+            arrays.finalAfter().assertAbsent(CASE_C_FIELD_PHI);
+            arrays.finalAfter().assertAbsent("poison");
+            Asserts.assertEquals(run.finalIR(incompatibleState).loweredAllocCount(), 0);
             assertCompatibleCaseC(run, outsideLoop);
         }
 

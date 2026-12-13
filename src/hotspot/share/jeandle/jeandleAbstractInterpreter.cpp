@@ -29,6 +29,7 @@
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/Deoptimization.h"
 #include "llvm/IR/Jeandle/GCStrategy.h"
+#include "llvm/IR/Jeandle/HeapAccess.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/Metadata.h"
@@ -2785,6 +2786,11 @@ void JeandleAbstractInterpreter::do_get_xxx(ciField* field, bool is_static) {
     bt = T_OBJECT; // The JavaOp performs compressed-oop decoding itself.
   } else {
     value = load_from_address(addr, bt, ordering);
+    if (is_reference_type(field->layout_type())) {
+      llvm::cast<llvm::LoadInst>(value)->setMetadata(
+          llvm::LLVMContext::MD_tbaa,
+          llvm::jeandle::getHeapAccessTag(*_context, llvm::jeandle::HeapAccess::ReferenceField));
+    }
   }
 
   // Attach java-klass metadata to the actual field load before decoding.
@@ -3953,9 +3959,8 @@ void JeandleAbstractInterpreter::shared_lock(LockValue lock) {
   // call inside the unexpanded body is invisible to PEA.
   if (DiagnoseSyncOnValueBasedClasses != 0) {
     // Off-by-default diagnostic: keep the value-based check and its own slow
-    // path in user IR. PEA already materializes on jeandle.check_if_value_based,
-    // so atomicity on this rare path is not expected; the value-based warning
-    // is triggered by routing directly to the SharedRuntime slow routine.
+    // path in user IR. The SharedRuntime slow routine observes the lock
+    // object and reports synchronization on a value-based class.
     llvm::BasicBlock* monitorenter_slow_path = llvm::BasicBlock::Create(*_context, "bci_" + std::to_string(cur_bci) + "_monitorenter_slow_path", _llvm_func);
     llvm::BasicBlock* monitor_entered = llvm::BasicBlock::Create(*_context, "bci_" + std::to_string(cur_bci) + "_monitor_entered", _llvm_func);
     llvm::BasicBlock* not_value_based = llvm::BasicBlock::Create(*_context, "bci_" + std::to_string(cur_bci) + "_not_value_based", _llvm_func);
