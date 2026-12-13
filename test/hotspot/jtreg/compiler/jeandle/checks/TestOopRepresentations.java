@@ -453,8 +453,11 @@ public class TestOopRepresentations {
         cursor = a;
         Asserts.assertTrue(testPrevious() == a);
         Asserts.assertTrue(testPrevious() == null);
+        h.first = a;
+        array[0] = b;
         testClear(h, array);
-        Asserts.assertTrue(h.first == null && array[0] == null);
+        Asserts.assertNull(h.first, "testClear field store");
+        Asserts.assertNull(array[0], "testClear array store");
         try {
             testArray(array, 1);
             throw new AssertionError("missing range check");

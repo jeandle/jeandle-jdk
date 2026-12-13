@@ -62,7 +62,8 @@ public class JeandleVectorizedHashCodeTiers {
 
     @Setup
     public void setup() {
-        int n = length + 8;
+        // The fixed-length controls also run with small dynamic lengths.
+        int n = Math.max(65, length) + 8;
         byte[] b = new byte[n];
         byte[] u = new byte[n * 2];
         char[] c = new char[n];
@@ -89,6 +90,13 @@ public class JeandleVectorizedHashCodeTiers {
 
     @Benchmark public int signedByte() {
         return ArraysSupport.vectorizedHashCode(bytes, offset, length, seed, ArraysSupport.T_BYTE);
+    }
+    // Hold the offset and seed dynamic on both sides of the inline limit.
+    @Benchmark public int signedByteConst64() {
+        return ArraysSupport.vectorizedHashCode(bytes, offset, 64, seed, ArraysSupport.T_BYTE);
+    }
+    @Benchmark public int signedByteConst65() {
+        return ArraysSupport.vectorizedHashCode(bytes, offset, 65, seed, ArraysSupport.T_BYTE);
     }
     @Benchmark public int unsignedByte() {
         return ArraysSupport.vectorizedHashCode(bytes, offset, length, seed, ArraysSupport.T_BOOLEAN);

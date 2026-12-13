@@ -182,6 +182,23 @@ public class JeandleChecks {
         return sum;
     }
 
+    // A nullable argument needs a local proof before either array field is
+    // loaded. Keep both entries live independently of JMH stub inlining.
+    @Benchmark
+    public int nullablePairs() {
+        return nullablePairsKernel((sequence++ & 255) == 0 ? null : this);
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int nullablePairsKernel(JeandleChecks input) {
+        if (input == null) return 0;
+        int sum = 0;
+        for (int i = 0; i < input.size; i++) {
+            sum += input.values[i] + input.other[i];
+        }
+        return sum;
+    }
+
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
     public static void touch(int[] a, int index) {
         a[0] ^= index;

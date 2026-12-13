@@ -115,9 +115,17 @@ public class TestLoopAnchorPEATransparency {
                 require(count(MONITOR_ENTRY, before) == (allocations == 2 ? 1 : 0), identity + " source monitor entry");
                 require(count(MONITOR, after) == 0, identity + " PEA eliminated local monitor");
                 require(count(POLL, before) > 0, identity + " real safepoint polls");
-                require((count(MARKER, before) > 0) == anchors, identity + " real PEA input markers");
-                if (!recovery) {
+                // The unrolled loops have only polls left. The recovery loop
+                // still checks an external array and needs its entry state.
+                int markers = anchors && recovery ? 1 : 0;
+                require(count(MARKER, before) == markers && count(MARKER, after) == markers,
+                        identity + " live anchors across PEA");
+                if (recovery) {
+                    require(before.contains("@jeandle.arraylength(") && before.contains("!jeandle.null.check")
+                            && before.contains("!jeandle.range.check"), identity + " checked access at PEA entry");
+                } else {
                     require(!before.contains("@jeandle.arraylength("), identity + " no high-level length at PEA entry");
+                    require(!before.contains("@llvm.experimental.deoptimize."), identity + " no stale checkpoint state");
                 }
                 Shape shape = new Shape(allocations, cyclic(before), count(MONITOR, before), count(POLL, before),
                                         count(POLL, after));

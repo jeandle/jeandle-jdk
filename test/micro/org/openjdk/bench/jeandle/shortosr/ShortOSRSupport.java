@@ -17,6 +17,7 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.jar.JarFile;
+import java.util.regex.Pattern;
 import jdk.test.whitebox.WhiteBox;
 import jdk.test.whitebox.code.NMethod;
 import jdk.vm.ci.meta.ProfilingInfo;
@@ -126,37 +127,42 @@ public final class ShortOSRSupport {
     }
 
     public void install() throws Exception {
-        require(Boolean.TRUE.equals(WB.getBooleanVMFlag("UseCompiler")), "normally initialized compiler");
+        Boolean useCompiler = WB.getBooleanVMFlag("UseCompiler");
+        require(Boolean.TRUE.equals(useCompiler), "normally initialized compiler");
         require(!WB.isMethodCompiled(method) && !WB.isMethodCompiled(method,true)
                 && !WB.isMethodQueuedForCompilation(method), "fresh target");
-        WB.setBooleanVMFlag("UseCompiler",false);
-        require(Boolean.FALSE.equals(WB.getBooleanVMFlag("UseCompiler")), "compiler disabled readback");
         int[] a = new int[8192], c = new int[8192];
         long[] b = new long[8192], d = new long[8192];
-        initialize(a,b,c,d);
         long checksum = 0;
-        for (int i=0; i<20000; i++) checksum += call(a,b,c,d,2);
-        ProfilingInfo trained = resolved.getProfilingInfo(true,true);
-        Map<String,Object> diagnostic = event("training-diagnostic");
-        diagnostic.put("header",trained.getExecutionCount(HEAD[k]));
-        diagnostic.put("goto",trained.getExecutionCount(BACK[k]));
-        diagnostic.put("mature",trained.isMature());
-        diagnostic.put("mdo",WB.getMethodData(method));
-        diagnostic.put("queue",WB.getCompileQueueSize(4));
-        diagnostic.put("ordinary",codeDiagnostic(false));
-        diagnostic.put("osr",codeDiagnostic(true));
-        Map<String,Object> flags = new TreeMap<>();
-        for (String name:List.of("UseCompiler","ProfileInterpreter","TieredCompilation",
-                "CompileThreshold","Tier0BackedgeNotifyFreqLog","Tier0ProfilingStartPercentage",
-                "Tier0Delay","ProfileMaturityPercentage","CICompilerCount","BackgroundCompilation")) {
-            flags.put(name,WB.getVMFlag(name));
+        int[] training;
+        try {
+            WB.setBooleanVMFlag("UseCompiler", false);
+            require(Boolean.FALSE.equals(WB.getBooleanVMFlag("UseCompiler")), "compiler disabled readback");
+            initialize(a,b,c,d);
+            for (int i=0; i<20000; i++) checksum += call(a,b,c,d,2);
+            ProfilingInfo trained = resolved.getProfilingInfo(true,true);
+            Map<String,Object> diagnostic = event("training-diagnostic");
+            diagnostic.put("header",trained.getExecutionCount(HEAD[k]));
+            diagnostic.put("goto",trained.getExecutionCount(BACK[k]));
+            diagnostic.put("mature",trained.isMature());
+            diagnostic.put("mdo",WB.getMethodData(method));
+            diagnostic.put("queue",WB.getCompileQueueSize(4));
+            diagnostic.put("ordinary",codeDiagnostic(false));
+            diagnostic.put("osr",codeDiagnostic(true));
+            Map<String,Object> flags = new TreeMap<>();
+            for (String name:List.of("UseCompiler","ProfileInterpreter","TieredCompilation",
+                    "CompileThreshold","Tier0BackedgeNotifyFreqLog","Tier0ProfilingStartPercentage",
+                    "Tier0Delay","ProfileMaturityPercentage","CICompilerCount","BackgroundCompilation")) {
+                flags.put(name,WB.getVMFlag(name));
+            }
+            diagnostic.put("flags",flags); write(diagnostic);
+            require(!WB.isMethodCompiled(method) && !WB.isMethodCompiled(method,true)
+                    && !WB.isMethodQueuedForCompilation(method), "genuine interpreted training");
+            training = counts();
+        } finally {
+            WB.setBooleanVMFlag("UseCompiler", useCompiler);
+            require(useCompiler.equals(WB.getBooleanVMFlag("UseCompiler")), "compiler restored readback");
         }
-        diagnostic.put("flags",flags); write(diagnostic);
-        require(!WB.isMethodCompiled(method) && !WB.isMethodCompiled(method,true)
-                && !WB.isMethodQueuedForCompilation(method), "genuine interpreted training");
-        int[] training = counts();
-        WB.setBooleanVMFlag("UseCompiler",true);
-        require(Boolean.TRUE.equals(WB.getBooleanVMFlag("UseCompiler")), "compiler restored readback");
         require(WB.enqueueMethodForCompilation(method,4,ENTRY[k]), "enqueue exact OSR");
         long deadline = System.nanoTime() + 60_000_000_000L;
         while ((!WB.isMethodCompiled(method,true) || WB.isMethodQueuedForCompilation(method)) && System.nanoTime()<deadline) {
@@ -329,16 +335,47 @@ public final class ShortOSRSupport {
         return null;
     }
 
+    // HotSpot expands the first %p and %t in the basename. The timestamp
+    // comes from opening the log and need not match the process start time.
+    private Path compilationLog() throws Exception {
+        String name = WB.getStringVMFlag("LogFile");
+        Path path = Path.of(name == null ? "hotspot_%p.log" : name).toAbsolutePath();
+        String file = path.getFileName().toString().replaceFirst("%p", "pid" + pid);
+        int time = file.indexOf("%t");
+        if (time < 0) return path.resolveSibling(file);
+
+        Pattern pattern = Pattern.compile(Pattern.quote(file.substring(0, time))
+                + "[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}"
+                + Pattern.quote(file.substring(time + 2)));
+        Path match = null;
+        try (var files = Files.newDirectoryStream(path.getParent())) {
+            for (Path candidate : files) {
+                if (!pattern.matcher(candidate.getFileName().toString()).matches()
+                        || !Files.isRegularFile(candidate)) continue;
+                try (var lines = Files.lines(candidate)) {
+                    if (lines.limit(2).noneMatch(this::ownLogHeader)) continue;
+                }
+                require(match == null, "Ambiguous compilation logs for pid " + pid + " in " + path);
+                match = candidate;
+            }
+        }
+        require(match != null, "Missing compilation log for pid " + pid + " in " + path);
+        return match;
+    }
+
+    private boolean ownLogHeader(String line) {
+        return line.startsWith("<hotspot_log ") && line.contains(" process='" + pid + "'");
+    }
+
     private void verifyLegacyCompilers() throws Exception {
         if (legacyMethods.isEmpty()) return;
-        String name = WB.getStringVMFlag("LogFile");
-        Path path = Path.of((name == null ? "hotspot_%p.log" : name).replace("%p", "pid" + pid));
+        Path path = compilationLog();
         try (var lines = Files.lines(path)) {
             var records = lines.iterator();
             boolean ownLog = false;
             while (records.hasNext() && !legacyMethods.isEmpty()) {
                 String line = records.next();
-                if (line.startsWith("<hotspot_log ")) ownLog = line.contains(" process='" + pid + "'");
+                if (line.startsWith("<hotspot_log ")) ownLog = ownLogHeader(line);
                 if (!ownLog || !line.startsWith("<nmethod ")) continue;
                 legacyMethods.entrySet().removeIf(entry -> {
                     Method target = entry.getValue();

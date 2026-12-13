@@ -98,6 +98,7 @@ declare noundef i1 @jeandle.argument.null.profile(ptr addrspace(1) nocapture, i1
 @java_lang_Class.klass = external global i64
 @Klass.secondary_super_cache_offset = external global i32
 @Klass.secondary_supers_offset = external global i32
+@JeandleRuntimeRoutine.check_secondary_supers = external global i64
 @Klass.super_check_offset_offset = external global i32
 @ObjArrayKlass.element_klass_offset = external global i32
 
@@ -505,7 +506,17 @@ entry:
   %base_offset = load i32, ptr @KlassArray.base_offset_in_bytes
   %base_addr = getelementptr inbounds i8, ptr addrspace(0) %secondary_supers, i32 %base_offset
 
-  br label %scan_loop
+  ; Keep the common short scan inline. For larger class hierarchies use
+  ; HotSpot's allocation-free metadata lookup, including its cache update.
+  %short = icmp ule i32 %length, 8
+  br i1 %short, label %scan_loop, label %lookup
+
+lookup:
+  %lookup_address = load i64, ptr @JeandleRuntimeRoutine.check_secondary_supers
+  %callee = inttoptr i64 %lookup_address to ptr
+  %found = call i32 %callee(ptr %sub_klass, ptr %super_klass) #0
+  %match = icmp ne i32 %found, 0
+  ret i1 %match
 
 scan_loop:
   ; Scan the secondary_supers until the super_klass is found, if not found, then return false.

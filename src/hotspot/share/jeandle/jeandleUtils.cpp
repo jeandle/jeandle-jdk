@@ -32,6 +32,7 @@
 #include "ci/ciInstanceKlass.hpp"
 #include "ci/ciKlass.hpp"
 #include "ci/ciObjArrayKlass.hpp"
+#include "ci/ciSymbols.hpp"
 #include "ci/ciType.hpp"
 #include "code/codeCache.hpp"
 #include "code/compiledMethod.hpp"
@@ -221,6 +222,18 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
         // Skip interface types (see comment above for receiver).
         if (klass->is_loaded() && !is_unverified_interface(klass)) {
           Klass* klass_enc = (Klass*)(klass->constant_encoding());
+          // A non-null argument includes the declared instance's fields, even
+          // after inlining a method that uses it as its receiver. Object also
+          // admits arrays. Mirrors and stack chunks have variable layouts.
+          if (klass->is_instance_klass() && !klass->is_java_lang_Object() &&
+              klass->name() != ciSymbols::java_lang_Class() &&
+              klass->name() != ciSymbols::jdk_internal_vm_StackChunk() &&
+              Klass::layout_helper_is_instance(klass->layout_helper())) {
+            func->addParamAttr(arg_idx, llvm::Attribute::getWithDereferenceableOrNullBytes(
+                context, klass->as_instance_klass()->layout_helper_size_in_bytes()));
+            func->addParamAttr(arg_idx, llvm::Attribute::getWithAlignment(
+                context, llvm::Align(MinObjAlignmentInBytes)));
+          }
           func->addParamAttr(arg_idx, llvm::Attribute::get(context,
               llvm::jeandle::Attribute::JavaKlass,
               std::to_string((uintptr_t)klass_enc)));

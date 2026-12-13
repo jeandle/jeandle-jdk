@@ -1039,6 +1039,14 @@ def(StubRoutines_generic_arraycopy,                                             
       llvm::Type::getInt64Ty(context),                                              \
       llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace))    \
                                                                                     \
+  def(JeandleRuntime_check_secondary_supers,                                        \
+      JeandleRuntimeRoutine::check_secondary_supers,                                \
+      false,                                                                        \
+      true,                                                                         \
+      llvm::Type::getInt32Ty(context),                                              \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace),    \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace))    \
+                                                                                    \
   def(JeandleRuntime_string_indexof_linear,                                          \
       JeandleRuntimeRoutine::string_indexof_linear,                                  \
       false,                                                                        \
@@ -1085,6 +1093,10 @@ class JeandleRuntimeRoutine : public AllStatic {
  public:
   // Generate all routines.
   static bool generate(llvm::TargetMachine* target_machine, llvm::DataLayout* data_layout);
+
+  // Requires the final layout and CPU constants in the template.
+  static bool generate_hashcode_stubs(llvm::TargetMachine* target_machine, llvm::DataLayout* data_layout,
+                                      llvm::Module& template_module);
 
   static address get_routine_entry(llvm::StringRef name) {
     assert(_routine_entry.contains(name), "invalid runtime routine: %s", name.str().c_str());
@@ -1185,6 +1197,8 @@ class JeandleRuntimeRoutine : public AllStatic {
     func->addFnAttr(llvm::Attribute::get(context, "gc-leaf-function"));
     return callee;
   }
+
+  static jint check_secondary_supers(Klass* sub, Klass* super);
 
   // Character-data pointers remain valid throughout this allocation-free
   // leaf. The string-indexOf kernel in template.ll reaches it through the

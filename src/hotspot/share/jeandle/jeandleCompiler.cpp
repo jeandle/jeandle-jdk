@@ -181,6 +181,11 @@ bool JeandleCompiler::initialize_template_buffer() {
     return false;
   }
 
+  if (UseVectorizedHashCodeIntrinsic &&
+      !JeandleRuntimeRoutine::generate_hashcode_stubs(target_machine(), data_layout(), *template_module)) {
+    return false;
+  }
+
   llvm::SmallVector<char, 0> bitcode_buffer;
   llvm::raw_svector_ostream bitcode_stream(bitcode_buffer);
   llvm::WriteBitcodeToFile(*template_module, bitcode_stream);

@@ -54,7 +54,6 @@
 #include <string>
 
 #include "jeandle/jeandleAbstractInterpreter.hpp"
-#include "jeandle/jeandleCallVM.hpp"
 #include "jeandle/jeandleCompilation.hpp"
 #include "jeandle/jeandleCompiler.hpp"
 #include "jeandle/jeandle_globals.hpp"
@@ -295,18 +294,16 @@ JeandleCompilation::JeandleCompilation(llvm::TargetMachine* target_machine,
 JeandleCompilation::JeandleCompilation(llvm::TargetMachine* target_machine,
                                        llvm::DataLayout* data_layout,
                                        ciEnv* env,
-                                       std::unique_ptr<llvm::LLVMContext> context,
+                                       llvm::LLVMContext& context,
                                        const char* name,
-                                       address routine_address,
-                                       llvm::FunctionType* func_type) :
+                                       llvm::function_ref<void(llvm::Module&, JeandleCompiledCode&)> generate) :
                                        _target_machine(target_machine),
                                        _data_layout(data_layout),
                                        _env(env),
                                        _method(nullptr),
                                        _name(name),
                                        _entry_bci(-1),
-                                       _context(std::move(context)),
-                                       _llvm_module(std::make_unique<llvm::Module>(name, *_context)),
+                                       _llvm_module(std::make_unique<llvm::Module>(name, context)),
                                        _replay_inline_data(nullptr),
                                        _inline_tree_root(nullptr),
                                        _oops(),
@@ -320,7 +317,8 @@ JeandleCompilation::JeandleCompilation(llvm::TargetMachine* target_machine,
 
   _llvm_module->setDataLayout(*_data_layout);
   _llvm_module->setTargetTriple(_target_machine->getTargetTriple());
-  JeandleCallVM::generate_call_VM(name, routine_address, func_type, *_llvm_module, _code);
+  generate(*_llvm_module, _code);
+  RETURN_VOID_ON_JEANDLE_ERROR();
 
   // Verify module in debug builds.
   DEBUG_ONLY({

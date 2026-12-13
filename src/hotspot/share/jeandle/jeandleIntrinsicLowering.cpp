@@ -4672,8 +4672,13 @@ bool JeandleIntrinsicLowering::lower_object_notify(vmIntrinsics::ID id) {
   llvm::FunctionCallee callee = notify_all
       ? JeandleRuntimeRoutine::monitor_notify_all_callee(module)
       : JeandleRuntimeRoutine::monitor_notify_callee(module);
-  emit_callsite(callee, llvm::CallingConv::Hotspot_JIT,
-                {receiver, current_thread}, attrs);
+  llvm::CallBase* site = emit_callsite(callee, llvm::CallingConv::Hotspot_JIT,
+                                      {receiver, current_thread}, attrs);
+  RETURN_ON_JEANDLE_ERROR(true);
+  // quick_notify can return without entering the VM or servicing a local
+  // handshake. Only the slow path needs the GC state and exception edge.
+  site->addFnAttr(llvm::Attribute::get(site->getContext(),
+                                       llvm::jeandle::Attribute::NotGuaranteedSafepoint));
   return true;
 }
 

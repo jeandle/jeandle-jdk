@@ -98,8 +98,13 @@ public class TestDecodedNullGuardCodegen {
         return sum;
     }
 
-    private static void compile() throws Exception {
+    private static void compile(boolean disjoint) throws Exception {
         WhiteBox wb = WhiteBox.getWhiteBox();
+        // The addressing modes below require a three-bit shift and the
+        // requested heap base. Check the layout the VM actually reserved.
+        Asserts.assertEquals(System.getProperty("java.vm.compressedOopsMode"),
+                disjoint ? "Non-zero disjoint base" : "Zero based", "compressed oop mode");
+        Asserts.assertEquals(wb.getIntVMFlag("ObjectAlignmentInBytes"), 8L, "object alignment");
         Box holder = new Box();
         holder.first = new Box();
         holder.first.value = 7;
@@ -263,7 +268,7 @@ public class TestDecodedNullGuardCodegen {
     public static void main(String[] args) throws Exception {
         boolean disjoint = args.length > 0 && args[0].equals("disjoint");
         if (args.length > 1) {
-            compile();
+            compile(disjoint);
             return;
         }
 
@@ -274,13 +279,12 @@ public class TestDecodedNullGuardCodegen {
                 "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI",
                 "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler", "-XX:+ImplicitNullChecks",
                 "-XX:+JeandleDumpObjects", "-XX:+ShowCodeDetailsInExceptionMessages", "-Xmx4g",
+                "-XX:+UseCompressedOops", "-XX:ObjectAlignmentInBytes=8",
+                "-XX:HeapBaseMinAddress=" + (disjoint ? "64g" : "1g"),
                 "-XX:CompileCommand=compileonly," + TARGET + "::chain",
                 "-XX:CompileCommand=compileonly," + TARGET + "::fields",
                 "-XX:CompileCommand=compileonly," + TARGET + "::lengthAndField",
                 "-XX:CompileCommand=compileonly," + TARGET + "::walk"));
-        if (disjoint) {
-            flags.add("-XX:HeapBaseMinAddress=64g");
-        }
         flags.add("-XX:JeandleLLVMOptions=--print-after=implicit-null-checks");
         flags.add(TARGET);
         flags.add(disjoint ? "disjoint" : "zero");

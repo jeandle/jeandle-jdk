@@ -21,6 +21,7 @@
 #include "precompiled.hpp"
 #include "jeandle/jeandleStringSearch.hpp"
 #include "unittest.hpp"
+#include <type_traits>
 
 namespace {
 
@@ -41,16 +42,47 @@ struct CountedUnit {
 };
 size_t CountedUnit::reads = 0;
 
-// Resume the same search with a fresh pair of array pointers at each step.
+// Bound resumptions independently of the read counter so a stalled search
+// fails even for native character types.
 template <typename S, typename T>
-static int search(const S* source, int n, const T* target, int m, int from, int budget = 1024) {
+static int run_search(const S* source, int n, const T* target, int m, int from, int budget) {
   JeandleStringSearch state(from);
-  int result;
-  do {
+  for (int step = 0; step <= 12 * (n + m) / budget; step++) {
     size_t before = CountedUnit::reads;
-    result = state.advance(source, n, target, m, budget);
-    EXPECT_LE(CountedUnit::reads - before, size_t(2 * budget));
-  } while (result == JeandleStringSearch::more);
+    int result = state.advance(source, n, target, m, budget);
+    if constexpr (std::is_same_v<S, CountedUnit> && std::is_same_v<T, CountedUnit>) {
+      size_t reads = CountedUnit::reads - before;
+      EXPECT_LE(reads, size_t(2 * budget));
+      // An unfinished step spends its full budget, with at least one
+      // code-unit read per charge. An impossible start needs no reads.
+      if (result == JeandleStringSearch::more) {
+        EXPECT_GE(reads, size_t(budget));
+      } else if (from <= n - m) {
+        EXPECT_GT(reads, size_t(0));
+      }
+    }
+    if (result != JeandleStringSearch::more) return result;
+  }
+  ADD_FAILURE() << "Search did not finish, n=" << n << ", m=" << m << ", budget=" << budget;
+  return JeandleStringSearch::more;
+}
+
+static int counted_search(const CountedUnit* source, int n, const CountedUnit* target, int m,
+                          int from, int budget = 1024) {
+  CountedUnit::reads = 0;
+  return run_search(source, n, target, m, from, budget);
+}
+
+// Exercise the original character widths and measure the same search with
+// instrumented inputs, including the small budgets used by differential tests.
+template <typename S, size_t N, typename T, size_t M>
+static int search(const S (&source)[N], int n, const T (&target)[M], int m, int from, int budget = 1024) {
+  int result = run_search(source, n, target, m, from, budget);
+  CountedUnit counted_source[N];
+  CountedUnit counted_target[M];
+  for (int i = 0; i < n; i++) counted_source[i].value = source[i];
+  for (int i = 0; i < m; i++) counted_target[i].value = target[i];
+  EXPECT_EQ(result, counted_search(counted_source, n, counted_target, m, from, budget));
   return result;
 }
 
@@ -109,12 +141,10 @@ TEST(JeandleStringSearch, linear_work) {
       for (int i = 0; i < 32768; i++) source[i].value = uint16_t((i % period) << 8);
       for (int i = 0; i < m; i++) target[i].value = uint16_t((i % period) << 8);
       target[m - 2].value = 0xffff;
-      CountedUnit::reads = 0;
-      ASSERT_EQ(-1, search(source, 32768, target, m, 0));
+      ASSERT_EQ(-1, counted_search(source, 32768, target, m, 0));
       ASSERT_LE(CountedUnit::reads, size_t(12 * (32768 + m)));
       for (int i = 0; i < m; i++) source[32768 - m + i].value = target[i].value;
-      CountedUnit::reads = 0;
-      ASSERT_EQ(32768 - m, search(source, 32768, target, m, 0));
+      ASSERT_EQ(32768 - m, counted_search(source, 32768, target, m, 0));
       ASSERT_LE(CountedUnit::reads, size_t(12 * (32768 + m)));
     }
   }
@@ -128,8 +158,7 @@ TEST(JeandleStringSearch, long_needle_shifts) {
     for (int period : {1, 7, 257}) {
       for (int i = 0; i < m; i++) target[i].value = i % period == 0 ? 'a' : 'b';
       for (int i = 0; i < n; i++) source[i].value = '_';
-      CountedUnit::reads = 0;
-      ASSERT_EQ(-1, search(source, n, target, m, 0));
+      ASSERT_EQ(-1, counted_search(source, n, target, m, 0));
       // An absent low byte should reject whole windows even when building
       // a complete bad-character table would exceed the leaf's budget.
       EXPECT_LT(CountedUnit::reads, size_t(n / 2));
@@ -148,6 +177,7 @@ TEST(JeandleStringSearch, partial_suffix) {
   for (int i = 0; i < 1024; i++) source[323 + i] = target[i];
   for (int budget : {1, 8, 37, 1024}) {
     ASSERT_EQ(323, search(source, 2048, target, 1024, 0, budget));
+    ASSERT_GT(CountedUnit::reads, size_t(2 * budget));
   }
 }
 
@@ -161,10 +191,13 @@ TEST(JeandleStringSearch, resume_after_move) {
   JeandleStringSearch state(3);
   int current = 0;
   int result;
+  int steps = 0;
   CountedUnit::reads = 0;
   do {
+    ASSERT_LE(++steps, 1 + 12 * (4096 + 2048) / 37);
     size_t before = CountedUnit::reads;
     result = state.advance(source[current], 4096, target[current], 2048, 37);
+    ASSERT_GT(CountedUnit::reads, before);
     ASSERT_LE(CountedUnit::reads - before, size_t(2 * 37));
     ASSERT_LE(CountedUnit::reads, size_t(12 * (4096 + 2048)));
     for (int i = 0; i < 4096; i++) {
@@ -177,6 +210,7 @@ TEST(JeandleStringSearch, resume_after_move) {
     }
     current = 1 - current;
   } while (result == JeandleStringSearch::more);
+  ASSERT_GT(steps, 1);
   ASSERT_EQ(2048, result);
 }
 
