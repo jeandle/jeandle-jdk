@@ -33,6 +33,9 @@ public class JeandleStringScan {
 
     private String latin;
     private String utf16;
+    private String utf16Hit;
+    private String latinHit;
+    private String pattern;
     private int start;
     private int needle;
 
@@ -43,6 +46,12 @@ public class JeandleStringScan {
         needle = 'z';
         latin = "zza" + "a".repeat(size);
         utf16 = "zza" + "\u0100".repeat(size);
+        pattern = "request-id=";
+        latinHit = latin.substring(0, latin.length() - pattern.length()) + pattern;
+        utf16Hit = utf16.substring(0, utf16.length() - 1) + "z";
+        JeandleBenchmarkSupport.check(utf16Tail() == start + size - 1, "UTF16 tail");
+        JeandleBenchmarkSupport.check(latinSubstringTail() == start + size - pattern.length(), "Latin1 tail");
+        JeandleBenchmarkSupport.check(latinSubstringMiss() == -1, "Latin1 miss");
         JeandleBenchmarkSupport.check(latinMiss() == -1 && utf16Miss() == -1, "nonzero start");
         JeandleBenchmarkSupport.check(latinEarly() == 0 && utf16Early() == 0, "first match");
     }
@@ -55,6 +64,21 @@ public class JeandleStringScan {
     @Benchmark
     public int utf16Miss() {
         return utf16.indexOf(needle, start);
+    }
+
+    @Benchmark
+    public int utf16Tail() {
+        return utf16Hit.indexOf(needle, start);
+    }
+
+    @Benchmark
+    public int latinSubstringTail() {
+        return latinHit.indexOf(pattern, start);
+    }
+
+    @Benchmark
+    public int latinSubstringMiss() {
+        return latin.indexOf(pattern, start);
     }
 
     @Benchmark

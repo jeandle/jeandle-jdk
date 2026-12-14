@@ -85,11 +85,11 @@ public class TestStringCompareFastPaths {
         if (ir.contains("@llvm.vector.reduce.umax.")) {
             throw new AssertionError("Unexpected byte-maximum reduction in comparison: " + name);
         }
+        if (ir.lines().anyMatch(line -> line.contains("@safepoint_handler,")
+                && line.contains("\"deopt\"(i64 0, i32 2, i32 2,"))) {
+            throw new AssertionError("Unexpected poll at the comparison call: " + name);
+        }
         if (name.startsWith("equals")) {
-            if (ir.lines().noneMatch(line -> line.contains("@safepoint_handler,")
-                    && line.contains("\"deopt\"(") && line.contains("\"gc-live\"(ptr addrspace(1)"))) {
-                throw new AssertionError("Missing equality batch poll with live arrays: " + name);
-            }
             if (!ir.contains("load <")
                     || !Pattern.compile("icmp eq ptr addrspace\\(1\\) %[\\w.]+, %[\\w.]+")
                             .matcher(ir).find()) {

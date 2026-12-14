@@ -19,7 +19,7 @@
 
 /*
  * @test
- * @summary String scans poll between batches and do not hide their enclosing Java backedge
+ * @summary Leaf string scans leave poll placement to the enclosing Java loop
  * @library /test/lib
  * @build jdk.test.whitebox.WhiteBox
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
@@ -118,21 +118,27 @@ public class TestStringLoopCoverage {
                     name, "child");
             output.shouldHaveExitValue(0).shouldNotContain("SafepointCoverageVerifier:")
                   .shouldContain("String loops passed");
-            // The count loop must still have a Java backedge poll (BCI 27)
-            // as well as the optional poll inside equals (BCI 15).
             String count = optimizedBody(dump, "count");
             String scan = optimizedBody(dump, "scan");
-            if (!hasPoll(count, 27) || !hasPoll(count, 15)
-                    || !scan.contains("@memchr(") || !hasPoll(scan, 3)) {
-                throw new AssertionError("Missing loop or intrinsic poll in " + dump);
+            if (hasPoll(count, 15) || hasPoll(scan, 3)) {
+                throw new AssertionError("Unexpected poll inside a string intrinsic in " + dump);
+            }
+            // A version with a retained array check may still be strip-mined
+            // at COUNT. Smaller intervals require a poll even on the fast path.
+            boolean backedge = hasPoll(count, 27);
+            if ((interval == 0 && backedge) || (interval > 0 && interval < COUNT && !backedge)) {
+                throw new AssertionError("Wrong backedge policy for interval " + interval + " in " + dump);
+            }
+            if (!count.contains("load <32 x i8>") || !scan.contains("load <16 x i8>")
+                    || !scan.contains("load <16 x i16>")) {
+                throw new AssertionError("Missing string intrinsic expansion in " + dump);
             }
         }
     }
 
     private static boolean hasPoll(String body, int bci) {
         return body.lines().anyMatch(line -> line.contains("@safepoint_handler,")
-                && line.contains("\"deopt\"(i64 0, i32 " + bci + ", i32 " + bci + ",")
-                && line.contains("\"gc-live\"(ptr addrspace(1)"));
+                && line.contains("\"deopt\"(i64 0, i32 " + bci + ", i32 " + bci + ","));
     }
 
     private static String optimizedBody(java.nio.file.Path dump, String name) throws Exception {

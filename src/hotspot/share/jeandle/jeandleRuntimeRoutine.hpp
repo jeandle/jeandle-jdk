@@ -1058,8 +1058,6 @@ def(StubRoutines_generic_arraycopy,                                             
       llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace), \
       llvm::Type::getInt32Ty(context),                                              \
       llvm::Type::getInt32Ty(context),                                              \
-      llvm::Type::getInt32Ty(context),                                              \
-      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace),    \
       llvm::Type::getInt32Ty(context))                                              \
                                                                                     \
   def(JeandleRuntime_clone,                                                         \
@@ -1209,7 +1207,7 @@ class JeandleRuntimeRoutine : public AllStatic {
   // jeandleRuntimeDefinedJavaOps.cpp.
   static jint string_indexof_linear(const uint8_t* src, jint src_count,
                                     const uint8_t* tgt, jint tgt_count,
-                                    jint from, jint encoding, void* storage, jint budget);
+                                    jint from, jint encoding);
 
  private:
   static llvm::StringMap<address> _routine_entry;

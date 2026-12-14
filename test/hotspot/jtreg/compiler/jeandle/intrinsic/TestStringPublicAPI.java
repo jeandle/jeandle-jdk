@@ -147,29 +147,14 @@ public class TestStringPublicAPI {
                 int begin = ir.indexOf("define hotspotcc");
                 if (begin < 0 || !ir.substring(begin, ir.indexOf('\n', begin)).contains(symbol)) continue;
                 String body = ir.substring(begin, ir.indexOf("\n}", begin));
-                require(hasSearchPoll(body, bci), "Missing poll in resumed search at BCI " + bci + " in " + file);
+                require(body.contains("%linear.result"), "Missing linear search fallback in " + file);
+                require(body.lines().noneMatch(line -> line.contains("@safepoint_handler,")
+                        && line.contains("\"deopt\"(i64 0, i32 " + bci + ", i32 " + bci + ",")),
+                        "Unexpected poll at the search call in " + file);
                 bodies++;
             }
         }
         require(bodies == versions.size(), "Missing optimized body for search" + signature);
-    }
-
-    private static boolean hasSearchPoll(String body, int bci) {
-        // Match the backedge to the same header. An entry poll in a peeled
-        // iteration, or a poll at the Java return, cannot satisfy this check.
-        var header = Pattern.compile("(?m)^(linear\\.chunk[\\w.]*):").matcher(body);
-        while (header.find()) {
-            int backedge = body.indexOf("label %" + header.group(1) + ",", header.end());
-            if (backedge < 0) continue;
-            String loop = body.substring(header.end(), backedge);
-            if (loop.contains("%linear.result") && loop.contains("%linear.continue")
-                    && loop.lines().anyMatch(line -> line.contains("@safepoint_handler,")
-                    && line.contains("\"deopt\"(i64 0, i32 " + bci + ", i32 " + bci + ",")
-                    && line.contains("\"gc-live\"(ptr addrspace(1)"))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static volatile int warmupSink;
@@ -232,6 +217,22 @@ public class TestStringPublicAPI {
         require(search("x\ud83d\ude00y", "\ude00", 0) == 2, "substring searches code units");
         shortSearchWindows();
         searchBoundaries();
+        adversarialSearch();
+    }
+
+    private static void adversarialSearch() {
+        // Many candidates agree at the filter positions but differ inside.
+        int length = 1 << 20;
+        String needle = "a".repeat(128) + "b" + "a".repeat(127);
+        require(search("a".repeat(length), needle, 0) == -1, "middle mismatch");
+        String block = "a".repeat(4095) + "b";
+        require(search(block.repeat(1024), "a".repeat(8192), 0) == -1, "periodic mismatches");
+        for (String unit : List.of("a", "\u1261")) {
+            String source = unit.repeat(length - 1) + "b" + unit.repeat(512);
+            require(search(source, unit.repeat(length), 0) == -1, "late mismatch");
+        }
+        require(search("a".repeat(32767) + "\u1261" + "a".repeat(512), "a".repeat(32768), 0) == -1,
+                "mixed-width late mismatch");
     }
 
     private static void shortSearchWindows() {
@@ -278,8 +279,7 @@ public class TestStringPublicAPI {
     }
 
     private static void searchBoundaries() {
-        // Empty filter windows may skip to the next batch. Check both
-        // halves of the last window and the first match across the poll.
+        // Check the first match on both sides of a vector window boundary.
         String suffix = "a".repeat(47) + "b";
         for (int hit : new int[]{31, 32, 63, 64, 991, 992, 1023, 1024, 1025, 4048}) {
             String source = "a".repeat(hit) + suffix + "a".repeat(64) + suffix;

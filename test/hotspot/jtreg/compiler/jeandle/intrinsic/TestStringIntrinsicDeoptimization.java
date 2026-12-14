@@ -113,25 +113,12 @@ public class TestStringIntrinsicDeoptimization {
                         + " = \\{[^\n]*\"no-realign-stack\"[^\n]*\\}").matcher(ir).find()) {
                     throw new AssertionError("Comparison frame permits stack realignment: " + methodIR);
                 }
-                boolean hasChunkPoll = ir.lines().anyMatch(line -> line.contains("@safepoint_handler,")
-                        && line.contains("\"deopt\"(") && line.contains("\"gc-live\"(ptr addrspace(1)"));
-                if (!hasChunkPoll) {
-                    throw new AssertionError("Missing safepoint with live array in comparison: " + methodIR);
+                if (ir.lines().anyMatch(line -> line.contains("@safepoint_handler,")
+                        && line.contains("\"deopt\"(i64 0, i32 2, i32 2,"))) {
+                    throw new AssertionError("Unexpected poll at the comparison call: " + methodIR);
                 }
-                if (!method.startsWith("equals") && interval != null && interval == 4) {
-                    // With a 16-unit vector loop and a scalar tail of up to three
-                    // units, a 35-unit batch would already require five iterations.
-                    Path input = Path.of(methodIR.toString().replace("_optimized.ll", ".ll"));
-                    String call = Files.readAllLines(input).stream()
-                            .filter(line -> line.contains("call hotspotcc i32 @jeandle.string_compare_remaining("))
-                            .findFirst().orElseThrow();
-                    Matcher batch = Pattern.compile(", i32 ([0-9]+), i32 [0-3], i1 false\\)").matcher(call);
-                    if (!batch.find() || Integer.parseInt(batch.group(1)) >= 35) {
-                        throw new AssertionError("Unbounded vector and scalar work: " + call);
-                    }
-                }
-                if (method.startsWith("equals") || (interval != null && interval > 0 && interval <= 3)) {
-                    continue; // Equality kernels and tiny batches need no vector mismatch recovery.
+                if (method.startsWith("equals")) {
+                    continue;
                 }
                 // Mismatch masks locate the first unequal lane; scalar source
                 // reloads recover its exact code units without a vector spill.

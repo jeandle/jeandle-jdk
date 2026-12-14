@@ -19,7 +19,7 @@
 
 /*
  * @test
- * @summary Character search uses bounded UTF16 vector tiers and batched Latin1 memchr
+ * @summary Character search uses bounded vector tiers and bypasses vector setup for short inputs
  * @library /test/lib /
  * @compile --patch-module java.base=${test.src} java/lang/JeandleStringIntrinsicCaller.java
  * @run main/othervm/timeout=180 compiler.jeandle.intrinsic.TestStringCharSearchTiers
@@ -37,7 +37,7 @@ import jdk.test.lib.process.ProcessTools;
 
 public class TestStringCharSearchTiers {
     private static final String CALLER = "java.lang.JeandleStringIntrinsicCaller";
-    private static final int[] LENGTHS = {0, 1, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 63, 64, 65};
+    private static final int[] LENGTHS = {0, 1, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129};
 
     public static void main(String[] args) throws Exception {
         if (args.length != 0) {
@@ -51,7 +51,6 @@ public class TestStringCharSearchTiers {
                 "--patch-module=java.base=" + System.getProperty("test.class.path"),
                 "-Xmixed", "-Xbatch", "-XX:CompileThreshold=100", "-XX:-TieredCompilation",
                 "-XX:+UseJeandleCompiler", "-XX:+UnlockDiagnosticVMOptions",
-                "-XX:JeandleLoopStripMiningIter=1000",
                 "-XX:+LogCompilation", "-XX:LogFile=" + log,
                 "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dumps,
                 "-XX:CompileCommand=compileonly," + CALLER + "::indexOfL_char",
@@ -77,6 +76,11 @@ public class TestStringCharSearchTiers {
                 }
             }).filter(text -> text.contains("load <16 x i16>")).findFirst()
                     .orElseThrow(() -> new AssertionError("UTF16 vector search intrinsic was not reached"));
+            if (ir.contains("load <32 x i16>")
+                    && !Pattern.compile("(?m)^vw32\\.load[\\w.]*:[^\\n]*\\n +%[\\w.]+ = phi i(?:32|64) ")
+                            .matcher(ir).find()) {
+                throw new AssertionError("UTF16 search repeats the width dispatch for full vectors");
+            }
             if (!ir.contains("load <8 x i16>")
                     || !Pattern.compile("icmp eq <8 x i16>").matcher(ir).find()) {
                 throw new AssertionError("Missing bounded eight-word character search tier");
@@ -92,19 +96,15 @@ public class TestStringCharSearchTiers {
                 } catch (java.io.IOException exception) {
                     throw new java.io.UncheckedIOException(exception);
                 }
-            }).filter(text -> text.contains("call ptr addrspace(1) @memchr(")).findFirst()
-                    .orElseThrow(() -> new AssertionError("Latin1 search intrinsic was not reached"));
-            // The first batch does not poll. Each subsequent memchr receives
-            // a newly bounded length and the poll can restart the Java invoke.
-            int first = ir.indexOf("call ptr addrspace(1) @memchr(");
-            int poll = ir.indexOf("@safepoint_handler,", first);
-            int next = ir.indexOf("call ptr addrspace(1) @memchr(", first + 1);
-            var bound = Pattern.compile("@llvm\\.umin\\.i32\\(i32 [^,]+, i32 1024\\)");
-            if (poll < 0 || next < poll || ir.indexOf("load volatile i64, ptr addrspace(2)") < first
-                    || !bound.matcher(ir.substring(0, first)).find()
-                    || !bound.matcher(ir.substring(poll, next)).find()
-                    || !ir.substring(poll, next).contains("\"deopt\"(i64 0, i32 7, i32 7,")) {
-                throw new AssertionError("Missing bounded Latin1 batches or poll between them");
+            }).filter(text -> text.contains("load <16 x i8>")).findFirst()
+                    .orElseThrow(() -> new AssertionError("Latin1 vector search intrinsic was not reached"));
+            if (!Pattern.compile("%initial\\.vector[\\w.]* = icmp (?:samesign )?"
+                    + "(?:(?:sge|uge) i32 %initial\\.left[\\w.]*, 16"
+                    + "|(?:sgt|ugt) i32 %initial\\.left[\\w.]*, 15)")
+                    .matcher(ir).find()
+                    || !Pattern.compile("br i1 %initial\\.vector[\\w.]*, label %vector\\.prepare[\\w.]*, label %tail\\.check")
+                    .matcher(ir).find()) {
+                throw new AssertionError("Short Latin1 search does not bypass vector preparation");
             }
         }
     }
