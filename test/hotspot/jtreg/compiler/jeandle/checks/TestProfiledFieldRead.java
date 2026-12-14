@@ -143,12 +143,12 @@ public class TestProfiledFieldRead {
         Asserts.assertNE(replacement, id);
         Asserts.assertEQ(invoke(handle, cell), 19);
         Asserts.assertEQ(installed(target), replacement);
-        checkNull(handle);
-        Asserts.assertEQ(invoke(handle, cell), 19);
-        if (!handle) {
-            Asserts.assertEQ(installed(target), replacement, "hot field check stays compiled");
+        for (int i = 0; i < 64; i++) {
+            checkNull(handle);
+            Asserts.assertEQ(invoke(handle, cell), 19);
         }
-        System.out.println("REINSTALLED id=" + replacement + " activeAfterNull=" + wb.isMethodCompiled(target));
+        Asserts.assertEQ(installed(target), replacement, "hot field check stays compiled");
+        System.out.println("REINSTALLED id=" + replacement);
     }
 
     private static String section(String text, String start, String end) {
@@ -186,18 +186,19 @@ public class TestProfiledFieldRead {
         FileCheck replacement = new FileCheck(dir.toString(), method, true, 1);
         replacement.selectFunction("define .*" + Pattern.quote(root));
         replacement.checkNot("argument_null_profile_fail");
-        // A synthesized method handle receiver check has its own implicit permission.
-        if (name.equals("direct")) {
-            replacement.checkNot("!make.implicit");
+        replacement.checkNot("!make.implicit");
+        if (name.equals("handle")) {
+            replacement.checkPatternAnywhere("@throw_null_pointer_exception");
         }
     }
 
-    private static void run(String name, boolean implicit) throws Exception {
+    private static void run(String name, boolean implicit, boolean fastThrow) throws Exception {
         Path dir = Files.createTempDirectory(Path.of("."), name + "-");
         var flags = new ArrayList<>(List.of(
                 "-Xbootclasspath/a:" + Path.of(".").toAbsolutePath(), "-XX:+UnlockDiagnosticVMOptions",
                 "-XX:+WhiteBoxAPI", "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler",
-                "-XX:CompileThreshold=10000", "-XX:-UseOnStackReplacement", "-XX:-OmitStackTraceInFastThrow",
+                "-XX:CompileThreshold=10000", "-XX:-UseOnStackReplacement",
+                fastThrow ? "-XX:+OmitStackTraceInFastThrow" : "-XX:-OmitStackTraceInFastThrow",
                 "-XX:+LogCompilation", "-XX:LogFile=compilation.xml", "-XX:+JeandleDumpIR",
                 "-XX:JeandleLLVMOptions=-print-before=jeandle-check-preparation -print-after=implicit-null-checks",
                 "-XX:CompileCommand=compileonly," + NAME + "::" + name,
@@ -221,6 +222,11 @@ public class TestProfiledFieldRead {
                 || (name.equals("handle") && firstTrap.contains("reason='predicate'"))
                 : firstTrap.contains("reason='speculate_null_check'");
         Asserts.assertTrue(expected, firstTrap);
+        if (name.equals("handle")) {
+            String replacement = result.firstMatch("REINSTALLED id=(\\d+)", 1);
+            Asserts.assertFalse(log.lines().anyMatch(line -> line.startsWith("<uncommon_trap ")
+                    && line.contains("compile_id='" + replacement + "'")), "hot throws must stay in compiled code");
+        }
         System.out.println(name + " implicit=" + implicit + " " + firstTrap);
     }
 
@@ -228,8 +234,11 @@ public class TestProfiledFieldRead {
         if (args.length == 2) {
             exercise(args[0]);
         } else {
-            run(args[0], false);
-            run(args[0], true);
+            run(args[0], false, false);
+            run(args[0], true, false);
+            if (args[0].equals("handle")) {
+                run(args[0], true, true);
+            }
         }
     }
 }

@@ -35,6 +35,7 @@
 
 #include "jeandle/__hotspotHeadersBegin__.hpp"
 #include "classfile/javaClasses.hpp"
+#include "interpreter/interpreterRuntime.hpp"
 #include "memory/oopFactory.hpp"
 #include "oops/access.hpp"
 #include "runtime/atomic.hpp"

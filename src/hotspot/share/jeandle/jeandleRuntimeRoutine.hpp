@@ -84,6 +84,11 @@
       llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace), \
       llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace))    \
                                                                                     \
+  def(throw_null_pointer_exception,                                                 \
+      InterpreterRuntime::throw_NullPointerException,                               \
+      llvm::Type::getVoidTy(context),                                               \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace))    \
+                                                                                    \
   def(monitor_notify,                                                               \
       JeandleRuntimeRoutine::monitor_notify,                                        \
       llvm::Type::getVoidTy(context),                                               \

@@ -2076,6 +2076,39 @@ void JeandleAbstractInterpreter::table_switch() {
   attach_switch_weights(switch_inst, cur_bci);
 }
 
+// Return the exception edge to complete with the same frame state as the invoke.
+llvm::BasicBlock* JeandleAbstractInterpreter::check_link_to_receiver(
+    ciMethod* target, const ciTypeStackSlotEntries* profile) {
+  vmIntrinsics::ID iid = target->intrinsic_id();
+  if (iid != vmIntrinsics::_linkToSpecial && iid != vmIntrinsics::_linkToVirtual &&
+      iid != vmIntrinsics::_linkToInterface) {
+    return nullptr;
+  }
+
+  // A null first argument to an instance linkTo* always throws. The argument
+  // profile can record it even when a speculative guard trapped first.
+  bool null_seen = profile != nullptr && profile->number_of_entries() > 0 &&
+                   TypeEntries::was_null_seen(profile->type(0));
+  if (!null_seen && !builtin_throw_is_hot(Deoptimization::Reason_null_check)) {
+    return nullptr;
+  }
+
+  // These static adapters take the target receiver as their first argument.
+  llvm::Value* receiver = _jvm->raw_peek(target->arg_size() - 1).value();
+  llvm::BasicBlock* fail = llvm::BasicBlock::Create(*_context, "link_to_null_receiver", _llvm_func);
+  llvm::BasicBlock* pass = llvm::BasicBlock::Create(*_context, "link_to_non_null_receiver", _llvm_func);
+  _ir_builder.CreateCondBr(_ir_builder.CreateIsNull(receiver), fail, pass);
+  if (CURRENT_ENV->jvmti_can_post_on_exceptions()) {
+    // Reexecution for JVMTI needs the full argument stack at the invoke BCI.
+    _ir_builder.SetInsertPoint(fail);
+    uncommon_trap_if_should_post_on_exceptions(Deoptimization::Reason_null_check);
+    fail = _ir_builder.GetInsertBlock();
+  }
+  _ir_builder.SetInsertPoint(pass);
+  _block->set_tail_llvm_block(pass);
+  return fail;
+}
+
 // Generate call instructions.
 void JeandleAbstractInterpreter::invoke() {
   bool will_link;
@@ -2244,6 +2277,9 @@ void JeandleAbstractInterpreter::invoke() {
     }
   }
 
+  llvm::BasicBlock* null_receiver = target->is_method_handle_intrinsic()
+      ? check_link_to_receiver(target, profile) : nullptr;
+
   // Pop arguments from the JVM stack in reverse order, then the receiver.
   const int arg_size = method_signature->count() + receiver;
   llvm::SmallVector<llvm::Value*> args(arg_size);
@@ -2253,6 +2289,20 @@ void JeandleAbstractInterpreter::invoke() {
   }
   if (receiver) {
     args[0] = _jvm->pop(BasicType::T_OBJECT);
+  }
+
+  if (null_receiver != nullptr) {
+    // As in Graal's explicit exception path, throw at the invoke BCI and
+    // unwind through the normal exception edges, including inlined callers.
+    llvm::BasicBlock* pass = _ir_builder.GetInsertBlock();
+    _ir_builder.SetInsertPoint(null_receiver);
+    llvm::Value* thread = call_java_op("jeandle.current_thread", {});
+    create_call_ex(JeandleRuntimeRoutine::throw_null_pointer_exception_callee(_module),
+                   {thread}, llvm::CallingConv::Hotspot_JIT, {create_current_deopt_bundle()});
+    RETURN_VOID_ON_JEANDLE_ERROR();
+    _ir_builder.CreateUnreachable();
+    _ir_builder.SetInsertPoint(pass);
+    _block->set_tail_llvm_block(pass);
   }
 
   const bool call_does_dispatch =

@@ -430,6 +430,7 @@ class JeandleAbstractInterpreter : public StackObj {
   void lookup_switch();
   void table_switch();
   void invoke();
+  llvm::BasicBlock* check_link_to_receiver(ciMethod* target, const ciTypeStackSlotEntries* profile);
   static bool is_intrinsic_enabled(vmIntrinsics::ID id);
   bool try_lower_intrinsic(const ciMethod* target);
 
