@@ -57,6 +57,56 @@ public class TestProfileNullChecks {
     public static int testNever(Object value) { effects++; return helper(value); }
     public static int testAlways(Object value) { effects++; return helper(value); }
     public static int testWide(Object value) { effects++; return helperWide(7L, value, 3.0, 5); }
+
+    static class Cell {
+        int value = 17;
+    }
+
+    static int helperCaught(Cell cell) {
+        try {
+            return cell.value;
+        } catch (NullPointerException expected) {
+            return -1;
+        }
+    }
+
+    static int testCaught(Cell cell) { return helperCaught(cell); }
+    static int testMixed(Cell cell) { return helperCaught(cell); }
+
+    private static void checkHotHandler() throws Exception {
+        // The inlinee has a hot null handler even at the NeverNull call site.
+        Cell cell = new Cell();
+        for (int i = 0; i < 6000; i++) {
+            sink = testMixed((i & 1) == 0 ? cell : null);
+            sink = testCaught(cell);
+        }
+        Method caught = TestProfileNullChecks.class.getDeclaredMethod("testCaught", Cell.class);
+        Method mixed = TestProfileNullChecks.class.getDeclaredMethod("testMixed", Cell.class);
+        compile(caught);
+        compile(mixed);
+        for (Method method : new Method[] {caught, mixed}) {
+            FileCheck output = new FileCheck(System.getProperty("user.dir"), method, true);
+            output.selectFunction("define .*TestProfileNullChecks_" + method.getName() + "\\(");
+            output.checkPatternAnywhere("load atomic i32, ptr addrspace\\(1\\)");
+            output.checkNot("!make.implicit");
+            if (method == caught) {
+                output.checkPatternAnywhere("argument_null_profile_fail");
+            } else {
+                output.checkNot("argument_null_profile_fail");
+            }
+        }
+        int traps = WB.getMethodTrapCount(caught, "speculate_null_check");
+        Asserts.assertEQ(testCaught(cell), 17);
+        Asserts.assertEQ(testCaught(null), -1);
+        Asserts.assertTrue(WB.getMethodTrapCount(caught, "speculate_null_check") > traps);
+        Object id = WB.getNMethod(mixed, false)[3];
+        for (int i = 0; i < 100; i++) {
+            Asserts.assertEQ(testMixed(null), -1);
+            Asserts.assertEQ(testMixed(cell), 17);
+        }
+        Asserts.assertEquals(WB.getNMethod(mixed, false)[3], id, "hot handler stays compiled");
+    }
+
     private static void compile(Method m) {
         Asserts.assertTrue(WB.enqueueMethodForCompilation(m, 4));
         Asserts.assertTrue(WB.isMethodCompiled(m), "ordinary target installed: " + m);
@@ -126,6 +176,7 @@ public class TestProfileNullChecks {
         Asserts.assertEquals(WB.getMethodTrapCount(never, "speculate_null_check"), checks);
         Asserts.assertEquals(WB.getMethodTrapCount(always, "speculate_null_assert"), assertions);
         Asserts.assertEquals(WB.getMethodTrapCount(wide, "speculate_null_assert"), wideAssertions);
+        checkHotHandler();
         System.out.println("PROFILE_NULL_RECOVERY_EXECUTED");
     }
 }
