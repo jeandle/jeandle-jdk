@@ -1477,7 +1477,7 @@ void JeandleCompilation::compile_module() {
   {
     llvm::raw_svector_ostream obj_stream(obj_buffer);
 
-    llvm::legacy::PassManager pm;
+    llvm::jeandle::CodeGenPassManager pm;
     const llvm::TargetOptions& options = _target_machine->Options;
     pm.add(new llvm::RuntimeLibraryInfoWrapper(
         _llvm_module->getTargetTriple(), options.ExceptionModel, options.FloatABIType,

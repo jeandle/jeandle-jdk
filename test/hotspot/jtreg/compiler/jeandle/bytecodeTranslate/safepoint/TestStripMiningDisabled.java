@@ -92,7 +92,8 @@ public class TestStripMiningDisabled {
     private static final String[] SCENARIOS = {
         "countedIntRuntimeBound", "countedIntBelowExclusiveLimit",
         "countedIntAtExclusiveLimit", "countedConst5000", "fixedRecurrence", "arraySum",
-        "countedLongRuntimeBound", "runtimeInclusive", "wrappingStride"
+        "countedLongRuntimeBound", "runtimeInclusive", "wrappingStride",
+        "shortCountdown", "largeStride", "nested", "notEqual"
     };
 
     // =========================================================================
@@ -157,6 +158,28 @@ public class TestStripMiningDisabled {
     }
 
     // The stop value lets the child exercise the wrap in a few iterations.
+    static long shortCountdown(long n, long x) {
+        for (long i = n & 65535; i > 0; --i) x = 31 * x + i;
+        return x;
+    }
+
+    static long largeStride(long n, long x) {
+        for (long i = 0; i < (n & 0x7fff_ffff_ffffL); i += 1L << 32) x = 31 * x + i;
+        return x;
+    }
+
+    static int nested(int x) {
+        for (int i = 0; i < 64; ++i)
+            for (int j = 0; j < 64; ++j) x = (x * 31) ^ (i + j);
+        return x;
+    }
+
+    static int notEqual(int start, int limit) {
+        int x = 0;
+        for (int i = start; i != limit; ++i) x = 31 * x + i;
+        return x;
+    }
+
     static int runtimeInclusive(int start, int limit) {
         int trips = 0;
         for (int i = start; i <= limit; i++) {
@@ -230,6 +253,11 @@ public class TestStripMiningDisabled {
         System.out.println("RESULT fixedRecurrence " + fixedRecurrence(SEED));
         System.out.println("RESULT countedConst5000 " + countedConst5000());
         System.out.println("RESULT countedLongRuntimeBound " + countedLongRuntimeBound(NL));
+        System.out.println("RESULT shortCountdown " + shortCountdown(NL, SEED));
+        System.out.println("RESULT largeStride " + largeStride(1L << 45, SEED));
+        System.out.println("RESULT nested " + nested(SEED));
+        System.out.println("RESULT notEqual " + notEqual(-7, 10000));
+        System.out.println("RESULT notEqualWrap " + notEqual(Integer.MAX_VALUE - 1, Integer.MIN_VALUE));
         int start = Integer.MAX_VALUE - 3;
         stopAt = Integer.MIN_VALUE;
         System.out.println("RESULT runtimeInclusiveSafe " +
@@ -322,6 +350,11 @@ public class TestStripMiningDisabled {
         expected.put("fixedRecurrence", "200078949");
         expected.put("countedConst5000", Integer.toString(refCountedConst5000()));
         expected.put("countedLongRuntimeBound", Long.toString(refCountedLongRuntimeBound(NL)));
+        expected.put("shortCountdown", Long.toString(shortCountdown(NL, SEED)));
+        expected.put("largeStride", Long.toString(largeStride(1L << 45, SEED)));
+        expected.put("nested", Integer.toString(nested(SEED)));
+        expected.put("notEqual", Integer.toString(notEqual(-7, 10000)));
+        expected.put("notEqualWrap", Integer.toString(notEqual(Integer.MAX_VALUE - 1, Integer.MIN_VALUE)));
         expected.put("runtimeInclusiveSafe", "3");
         expected.put("runtimeInclusiveWrap", "4");
         expected.put("wrappingStride", "3");
@@ -367,6 +400,18 @@ public class TestStripMiningDisabled {
             Asserts.assertEquals(pollsInEarlyAfter(out, suffix), 1,
                 variant + ": " + suffix + ": counted loop needs only the return poll");
         }
+
+        for (String method : List.of("shortCountdown", "largeStride", "nested")) {
+            String suffix = CLASS + "_" + method;
+            checkPipelineShape(out, suffix, variant);
+            Asserts.assertEquals(pollsInEarlyAfter(out, suffix), 1,
+                variant + " " + method + " needs only a return poll");
+        }
+        String ne = CLASS + "_notEqual";
+        String neIR = IRDumpParser.extractNthSection(out, "After", "SafepointPollElimination", ne, 0);
+        IRDumpParser.assertContains(neIR, "loop_limit.first_iteration",
+            variant + " needs a direction guard for a dynamic != limit");
+        IRDumpParser.assertWrappingPolls(neIR, ne, true);
 
         // Constant-bounded int loop: its live recurrence is needed only by the
         // loop poll's deopt state, so deletion prep removes the loop and poll

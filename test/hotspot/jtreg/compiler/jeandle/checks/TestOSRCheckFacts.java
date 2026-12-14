@@ -58,6 +58,18 @@ public class TestOSRCheckFacts {
         return sum;
     }
 
+    private static void checkEntry(int[] a, int n) {
+        int before = side;
+        Asserts.assertEquals(scaled(a, 0, Integer.MAX_VALUE), a.length);
+        Asserts.assertEquals(side, before, "zero iterations have no effects");
+        try {
+            scaled(null, n, 1);
+            throw new AssertionError("missing null check");
+        } catch (NullPointerException expected) {
+            Asserts.assertEquals(side, before, "null fails before loop effects");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length == 0) {
             for (boolean pea : new boolean[] {false, true}) {
@@ -120,6 +132,10 @@ public class TestOSRCheckFacts {
             }
         }
         Asserts.assertTrue(inputSeen && optimizedSeen, "input and optimized OSR dumps examined");
+        // Both inputs finish before a backedge, so exercise an ordinary nmethod.
+        Asserts.assertTrue(wb.enqueueMethodForCompilation(target, 4), "compile ordinary entry");
+        Asserts.assertTrue(wb.isMethodCompiled(target), "ordinary entry installed");
+        checkEntry(a, n);
         wb.deoptimizeMethod(target, false);
         wb.makeMethodNotCompilable(target, -1, false);
         Asserts.assertFalse(wb.isMethodCompiled(target), "failure must start in the interpreter");
@@ -132,14 +148,6 @@ public class TestOSRCheckFacts {
         } catch (ArrayIndexOutOfBoundsException expected) {
             Asserts.assertFalse(wb.isMethodCompiled(target), "ordinary entry excluded");
             Asserts.assertEquals(side, before + n / 2 + 1, "partial effects survive the failing iteration");
-        }
-        before = side;
-        Asserts.assertEquals(scaled(a, 0, Integer.MAX_VALUE), a.length);
-        try {
-            scaled(null, n, 1);
-            throw new AssertionError("missing null check");
-        } catch (NullPointerException expected) {
-            Asserts.assertEquals(side, before, "null fails before loop effects");
         }
         System.out.println("OSR_CHECK_FACTS_EXECUTED " + side);
     }

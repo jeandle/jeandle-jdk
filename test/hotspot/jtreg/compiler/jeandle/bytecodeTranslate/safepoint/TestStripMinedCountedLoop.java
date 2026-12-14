@@ -422,8 +422,10 @@ public class TestStripMinedCountedLoop {
         checkPipelineShape(out, suffix);
         String wrapped = findStripMiningAfter(out, suffix, ".outer.latch");
         Asserts.assertNotNull(wrapped, suffix + ": expected a strip-mined (.outer.latch) loop nest");
-        IRDumpParser.assertContains(wrapped, "llvm.smin",
-            suffix + ": outer batch limit must be clamped with an SCEV-friendly min");
+        IRDumpParser.assertContains(wrapped, "llvm.umin.i64",
+            suffix + " must clamp the positive distance at native width");
+        IRDumpParser.assertNotContains(wrapped, "sub nsw i128",
+            suffix + " must avoid widening the guarded batch subtraction");
         IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
     }
 

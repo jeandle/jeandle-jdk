@@ -98,6 +98,11 @@ public class TestStringCharSearchTiers {
                 }
             }).filter(text -> text.contains("load <16 x i8>")).findFirst()
                     .orElseThrow(() -> new AssertionError("Latin1 vector search intrinsic was not reached"));
+            if (ir.contains("load <64 x i8>")
+                    && !Pattern.compile("(?m)^latin64\\.load[\\w.]*:[^\\n]*\\n +%[\\w.]+ = phi i64 ")
+                            .matcher(ir).find()) {
+                throw new AssertionError("Latin1 search repeats the width dispatch for full vectors");
+            }
             if (!Pattern.compile("%initial\\.vector[\\w.]* = icmp (?:samesign )?"
                     + "(?:(?:sge|uge) i32 %initial\\.left[\\w.]*, 16"
                     + "|(?:sgt|ugt) i32 %initial\\.left[\\w.]*, 15)")

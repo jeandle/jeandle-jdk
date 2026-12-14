@@ -19,13 +19,15 @@
 
 /*
  * @test
- * @summary Check faulting loads of independent receivers and decoded references in both heap modes
+ * @summary Check faulting loads with unscaled, zero-based and disjoint compressed references
  * @requires os.family == "linux" & os.arch == "amd64"
  * @modules java.base/jdk.internal.misc jdk.hotspot.agent/sun.jvm.hotspot.debugger.posix.elf
  * @library /test/lib /
  * @build jdk.test.whitebox.WhiteBox
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
+ * @run driver compiler.jeandle.checks.TestDecodedNullGuardCodegen unscaled
  * @run driver compiler.jeandle.checks.TestDecodedNullGuardCodegen zero
+ * @run driver compiler.jeandle.checks.TestDecodedNullGuardCodegen shift4
  * @run driver compiler.jeandle.checks.TestDecodedNullGuardCodegen disjoint
  */
 
@@ -49,9 +51,8 @@ import jdk.test.whitebox.WhiteBox;
 import sun.jvm.hotspot.debugger.posix.elf.ELFFileParser;
 
 /**
- * A null guard keeps the wide form where the machine pass can turn the
- * access behind it into the faulting check and the decoded reference costs
- * nothing that the narrow form saves: with a zero heap base it is one shift.
+ * A field load can carry its null check in a zero-base mode, even
+ * when the machine instruction compares only the low 32 bits of the address.
  * With a heap base register the machine pass cannot fold the access, and the
  * wide form pays the null-safe decode on every path: the guard then compares
  * the narrow value. The loop variable of a list walk is merged from decoded
@@ -62,7 +63,7 @@ public class TestDecodedNullGuardCodegen {
     private static final String PREFIX = TARGET.replace('.', '_') + "_";
     // The shift of a decode that is not folded into a memory operand.
     private static final Pattern DECODE_SHIFT =
-            Pattern.compile("SHL64ri .*tied-def.* 3,");
+            Pattern.compile("SHL64ri .*tied-def.* [34],");
 
     static class Box {
         Box first;
@@ -73,10 +74,27 @@ public class TestDecodedNullGuardCodegen {
 
     // Both the receiver and the decoded field are dereferenced right after
     // their guard: the access is the faulting check of the receiver's guard
-    // in either heap mode, and of the decoded field's guard with a zero
+    // in every heap mode, and of the decoded field's guard with a zero
     // heap base only.
     static int chain(Box holder) {
         return holder.first.value;
+    }
+
+    static int optional(Box holder) {
+        Box b = holder.first;
+        return b == null ? -1 : b.value;
+    }
+
+    // A reference load can use the same register for the old address and
+    // the next narrow reference. The two values have separate last uses.
+    static int deep(Box holder) {
+        return holder.first.first.value;
+    }
+
+    // The address of the first field also feeds a later read.
+    static int shared(Box holder) {
+        Box b = holder.first;
+        return b.first.value + b.value;
     }
 
     // Independent receivers make both comparisons available at method entry.
@@ -98,28 +116,43 @@ public class TestDecodedNullGuardCodegen {
         return sum;
     }
 
-    private static void compile(boolean disjoint) throws Exception {
+    private static void compile(String mode) throws Exception {
         WhiteBox wb = WhiteBox.getWhiteBox();
-        // The addressing modes below require a three-bit shift and the
-        // requested heap base. Check the layout the VM actually reserved.
+        String expectedMode = switch (mode) {
+            case "unscaled" -> "32-bit";
+            case "zero", "shift4" -> "Zero based";
+            case "disjoint" -> "Non-zero disjoint base";
+            default -> throw new IllegalArgumentException(mode);
+        };
         Asserts.assertEquals(System.getProperty("java.vm.compressedOopsMode"),
-                disjoint ? "Non-zero disjoint base" : "Zero based", "compressed oop mode");
-        Asserts.assertEquals(wb.getIntVMFlag("ObjectAlignmentInBytes"), 8L, "object alignment");
+                expectedMode, "compressed oop mode");
+        Asserts.assertEquals(wb.getIntVMFlag("ObjectAlignmentInBytes"),
+                mode.equals("shift4") ? 16L : 8L, "object alignment");
         Box holder = new Box();
         holder.first = new Box();
         holder.first.value = 7;
+        holder.first.first = new Box();
+        holder.first.first.value = 13;
         head = holder;
         Method chain = TestDecodedNullGuardCodegen.class.getDeclaredMethod("chain", Box.class);
+        Method optional = TestDecodedNullGuardCodegen.class.getDeclaredMethod("optional", Box.class);
+        Method deep = TestDecodedNullGuardCodegen.class.getDeclaredMethod("deep", Box.class);
+        Method shared = TestDecodedNullGuardCodegen.class.getDeclaredMethod("shared", Box.class);
         Method fields = TestDecodedNullGuardCodegen.class.getDeclaredMethod("fields", Box.class, Box.class);
         Method lengthAndField = TestDecodedNullGuardCodegen.class.getDeclaredMethod("lengthAndField",
                 int[].class, Box.class);
         for (Method method : new Method[] {
-                chain, fields, lengthAndField, TestDecodedNullGuardCodegen.class.getDeclaredMethod("walk")}) {
+                chain, optional, deep, shared, fields, lengthAndField,
+                TestDecodedNullGuardCodegen.class.getDeclaredMethod("walk")}) {
             Asserts.assertTrue(wb.enqueueMethodForCompilation(method, 4), method.toString());
             Asserts.assertTrue(wb.isMethodCompiled(method), method.toString());
         }
         Asserts.assertEquals(chain(holder), 7);
-        Asserts.assertEquals(walk(), 7);
+        Asserts.assertEquals(optional(holder), 7);
+        Asserts.assertEquals(optional(new Box()), -1);
+        Asserts.assertEquals(deep(holder), 13);
+        Asserts.assertEquals(shared(holder), 20);
+        Asserts.assertEquals(walk(), 20);
         Asserts.assertEquals(fields(holder, holder.first), 7);
         Asserts.assertEquals(lengthAndField(new int[5], holder.first), 12);
         try {
@@ -139,6 +172,7 @@ public class TestDecodedNullGuardCodegen {
             throw new AssertionError("missing NullPointerException");
         } catch (NullPointerException expected) {
             Asserts.assertEquals(expected.getStackTrace()[0].getMethodName(), "chain");
+            Asserts.assertTrue(expected.getMessage().contains("\"value\""), expected.getMessage());
         }
         // The null receiver takes the faulting guard of the compiled code.
         Asserts.assertTrue(wb.isMethodCompiled(chain), "chain compiled");
@@ -147,6 +181,7 @@ public class TestDecodedNullGuardCodegen {
             throw new AssertionError("missing NullPointerException");
         } catch (NullPointerException expected) {
             Asserts.assertEquals(expected.getStackTrace()[0].getMethodName(), "chain");
+            Asserts.assertTrue(expected.getMessage().contains("\"first\""), expected.getMessage());
         }
     }
 
@@ -178,10 +213,10 @@ public class TestDecodedNullGuardCodegen {
         return name;
     }
 
-    // A test of the register with itself that branches to a failed null guard.
-    // The null-safe decode of a heap base register tests the value as well,
-    // but selects instead of branching.
-    private static boolean explicitGuard(String code, String test) {
+    // A test that branches to a failed null guard. The null-safe decode
+    // of a heap base register can select instead of branching.
+    private static int explicitGuards(String code, String test) {
+        int count = 0;
         Map<String, String> blocks = new HashMap<>();
         code.lines().forEach(line -> {
             Matcher m = BLOCK.matcher(line);
@@ -191,34 +226,40 @@ public class TestDecodedNullGuardCodegen {
         List<String> lines = code.lines().toList();
         for (int i = 0; i + 1 < lines.size(); i++) {
             Matcher branch = FAULTING_BRANCH.matcher(lines.get(i + 1));
-            if (lines.get(i).contains(test + " renamable ") && branch.find()
+            if (lines.get(i).contains(test + " ") && branch.find()
                     && blocks.getOrDefault(branch.group(1), "").contains("null_check_fail"))
-                return true;
+                count++;
         }
-        return false;
+        return count;
     }
 
     private static long narrowTests(String code) {
-        return code.lines().filter(line -> line.contains("TEST32rr renamable ")).count();
+        return code.lines().filter(line -> line.contains("TEST32rr ")).count();
     }
 
-    private static void checkChain(String code, boolean disjoint) {
+    private static int checkChain(String code, int accesses, boolean disjoint, boolean shift4) {
         // The receiver is a wide argument: its guard takes the faulting form
-        // in either mode.
-        Asserts.assertEQ(faultingAccesses(code), disjoint ? 1L : 2L, "faulting accesses in chain");
+        // in every mode. A shift by four does not fit the address scale.
+        // The selector can use its flags directly for the null branch.
+        int expected = disjoint ? 1 : accesses - (shift4 ? explicitGuards(code, "SHL64ri") : 0);
+        Asserts.assertTrue(expected >= 1, "the receiver has a faulting load");
+        Asserts.assertEQ(faultingAccesses(code), (long) expected, "faulting accesses in chain");
         Asserts.assertEquals(code.contains("CMOV"), false, "no null-safe decode");
         // With a heap base register the decoded field is compared in the
         // narrow form: its guard is an explicit test.
-        Asserts.assertEquals(explicitGuard(code, "TEST32rr"), disjoint,
+        Asserts.assertEquals(explicitGuards(code, "TEST32rr"), disjoint ? accesses - 1 : 0,
                 "explicit guard of the decoded field");
-        Asserts.assertEQ(narrowTests(code), disjoint ? 1L : 0L, "narrow tests in chain");
+        Asserts.assertEQ(narrowTests(code), disjoint ? accesses - 1L : 0L, "narrow tests in chain");
+        Asserts.assertEquals(DECODE_SHIFT.matcher(code).find(), shift4,
+                "the scale of a field address is limited to eight");
+        return expected;
     }
 
-    private static void checkWalk(String code, boolean disjoint) {
+    private static void checkWalk(String code, boolean disjoint, boolean unscaled) {
         Asserts.assertEquals(code.contains("CMOV"), false, "no null-safe decode in the walk");
         if (!disjoint) {
             // The loop variable stays wide: shifting it is all its decode costs.
-            Asserts.assertTrue(DECODE_SHIFT.matcher(code).find(), "wide loop variable");
+            Asserts.assertEquals(DECODE_SHIFT.matcher(code).find(), !unscaled, "wide loop variable");
             return;
         }
         Asserts.assertEquals(DECODE_SHIFT.matcher(code).find(), false,
@@ -266,9 +307,11 @@ public class TestDecodedNullGuardCodegen {
     }
 
     public static void main(String[] args) throws Exception {
-        boolean disjoint = args.length > 0 && args[0].equals("disjoint");
+        boolean disjoint = args[0].equals("disjoint");
+        boolean unscaled = args[0].equals("unscaled");
+        boolean shift4 = args[0].equals("shift4");
         if (args.length > 1) {
-            compile(disjoint);
+            compile(args[0]);
             return;
         }
 
@@ -278,29 +321,43 @@ public class TestDecodedNullGuardCodegen {
                 "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
                 "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI",
                 "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler", "-XX:+ImplicitNullChecks",
-                "-XX:+JeandleDumpObjects", "-XX:+ShowCodeDetailsInExceptionMessages", "-Xmx4g",
-                "-XX:+UseCompressedOops", "-XX:ObjectAlignmentInBytes=8",
+                "-XX:+JeandleDumpObjects", "-XX:+ShowCodeDetailsInExceptionMessages",
+                unscaled ? "-Xmx512m" : "-Xmx4g",
+                "-XX:+UseCompressedOops", "-XX:ObjectAlignmentInBytes=" + (shift4 ? 16 : 8),
                 "-XX:HeapBaseMinAddress=" + (disjoint ? "64g" : "1g"),
                 "-XX:CompileCommand=compileonly," + TARGET + "::chain",
+                "-XX:CompileCommand=compileonly," + TARGET + "::optional",
+                "-XX:CompileCommand=compileonly," + TARGET + "::deep",
+                "-XX:CompileCommand=compileonly," + TARGET + "::shared",
                 "-XX:CompileCommand=compileonly," + TARGET + "::fields",
                 "-XX:CompileCommand=compileonly," + TARGET + "::lengthAndField",
                 "-XX:CompileCommand=compileonly," + TARGET + "::walk"));
         flags.add("-XX:JeandleLLVMOptions=--print-after=implicit-null-checks");
         flags.add(TARGET);
-        flags.add(disjoint ? "disjoint" : "zero");
+        flags.add(args[0]);
         flags.add("compile");
 
         var builder = ProcessTools.createTestJavaProcessBuilder(flags.toArray(String[]::new));
         builder.directory(dir.toFile());
         String output = ProcessTools.executeProcess(builder).shouldHaveExitValue(0).getOutput();
         String chain = machineCode(output, "chain");
-        checkChain(chain, disjoint);
-        checkWalk(machineCode(output, "walk"), disjoint);
+        int chainFaults = checkChain(chain, 2, disjoint, shift4);
+        checkWalk(machineCode(output, "walk"), disjoint, unscaled);
+        String optional = machineCode(output, "optional");
+        String deep = machineCode(output, "deep");
+        int deepFaults = checkChain(deep, 3, disjoint, shift4);
+        if (!shift4) {
+            Asserts.assertTrue(narrowTests(optional) >= 1, "explicit null check uses a narrow comparison");
+        }
+        Asserts.assertEquals(DECODE_SHIFT.matcher(optional).find(), shift4,
+                "optional field decode uses a legal scale");
 
         try (var files = Files.list(dir)) {
             List<Path> objects = files.filter(p -> p.getFileName().toString().startsWith(PREFIX))
                     .filter(p -> p.toString().endsWith(".o")).toList();
-            checkFaultMap(objects, rootName(chain), disjoint ? 1 : 2);
+            checkFaultMap(objects, rootName(chain), chainFaults);
+            checkFaultMap(objects, rootName(optional), 1);
+            checkFaultMap(objects, rootName(deep), deepFaults);
             checkFaultMap(objects, rootName(machineCode(output, "fields")), 2);
             checkFaultMap(objects, rootName(machineCode(output, "lengthAndField")), 2);
             checkFaultMap(objects, rootName(machineCode(output, "walk")), 0);

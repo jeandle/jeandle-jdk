@@ -17,8 +17,10 @@ import org.openjdk.jmh.infra.IterationParams;
 
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
-@Warmup(iterations = 24, time = 250, timeUnit = TimeUnit.MILLISECONDS)
-@Measurement(iterations = 5, time = 500, timeUnit = TimeUnit.MILLISECONDS)
+// Bound each sample independently of the total measurement time. For
+// 4097 iterations the conservative MDO budget is about a million calls.
+@Warmup(iterations = 60, time = 100, timeUnit = TimeUnit.MILLISECONDS)
+@Measurement(iterations = 25, time = 100, timeUnit = TimeUnit.MILLISECONDS)
 // Direct JMH runs from the micro image use the sibling jar. The make runner
 // stages that jar in the working directory for Short OSR selections.
 @Fork(value = 5, jvmArgsPrepend = {

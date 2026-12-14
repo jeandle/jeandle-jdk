@@ -4170,8 +4170,6 @@ int.w8.select:
   %int.ge32 = icmp sge i64 %int.remaining, 32
   br i1 %int.ge32, label %int.w8.check, label %int.mid.select
 int.mid.select:
-  ; Short inputs and grouped-loop remainders use one 8-lane accumulator
-  ; before the scalar tail.
   %int.ge8 = icmp sge i64 %int.remaining, 8
   br i1 %int.ge8, label %int.mid.arch, label %int.tail
 int.mid.arch:
@@ -4342,84 +4340,78 @@ int.x86.vector.select:
   %int.x86.ge8 = icmp sge i64 %int.x86.remaining, 8
   br i1 %int.x86.ge8, label %int.x86.mid.scale, label %int.x86.reduce
 int.x86.mid.scale:
-  ; Scale the weighted prefix independently of the raw suffix recurrence.
-  %int.x86.mid.items = and i64 %int.x86.remaining, -8
-  %int.x86.mid.is8 = icmp eq i64 %int.x86.mid.items, 8
-  %int.x86.mid.is16 = icmp eq i64 %int.x86.mid.items, 16
-  %int.x86.mid.p16or24 = select i1 %int.x86.mid.is16, i32 1353309697, i32 2217757953
-  %int.x86.mid.power = select i1 %int.x86.mid.is8, i32 2487512833, i32 %int.x86.mid.p16or24
+  ; Only grouped inputs have a prefix to rescale. Keep the broadcast
+  ; and vector multiply off the short-input path.
+  %int.x86.mid.has24 = icmp uge i64 %int.x86.remaining, 24
+  %int.x86.mid.has16 = icmp uge i64 %int.x86.remaining, 16
+  %int.x86.mid.p16or24 = select i1 %int.x86.mid.has24, i32 2217757953, i32 1353309697
+  %int.x86.mid.power = select i1 %int.x86.mid.has16, i32 %int.x86.mid.p16or24, i32 2487512833
   %int.x86.mid.power.lane = insertelement <8 x i32> poison, i32 %int.x86.mid.power, i32 0
   %int.x86.mid.power.vector = shufflevector <8 x i32> %int.x86.mid.power.lane, <8 x i32> poison, <8 x i32> zeroinitializer
   %int.x86.mid.scaled.u = mul <8 x i32> %int.x86.u, %int.x86.mid.power.vector
   br label %int.x86.mid.entry
 int.x86.mid.entry:
+  ; After all 32-element groups, one to three full vectors remain.
+  ; Weight each independently by its distance from the end of the
+  ; vector prefix. Only the last incomplete vector needs scalar work.
   %int.x86.mid.begin = phi i64 [ %int.k.begin, %int.mid.arch ], [ %int.x86.k, %int.x86.mid.scale ]
   %int.x86.mid.s = phi i32 [ %int.h.begin, %int.mid.arch ], [ %int.x86.s, %int.x86.mid.scale ]
   %int.x86.mid.u = phi <8 x i32> [ zeroinitializer, %int.mid.arch ], [ %int.x86.mid.scaled.u, %int.x86.mid.scale ]
-  %int.x86.mid.prefix = phi i1 [ false, %int.mid.arch ], [ true, %int.x86.mid.scale ]
-  ; The first guarded load initializes the raw suffix without a zero multiply.
-  br label %int.mid.load
-int.x86.mid.peeled:
-  %int.x86.mid.first.next = add i64 %int.mid.load.k, 8
-  %int.x86.mid.first.s = mul i32 %int.mid.load.s, 2487512833
-  br label %int.x86.mid.check
-int.x86.mid.check:
-  %int.x86.mid.k = phi i64 [ %int.x86.mid.first.next, %int.x86.mid.peeled ], [ %int.mid.k.next, %int.x86.mid.next ]
-  %int.x86.mid.acc = phi <8 x i32> [ %int.mid.wide, %int.x86.mid.peeled ], [ %int.mid.acc.next, %int.x86.mid.next ]
-  %int.x86.mid.saved.s = phi i32 [ %int.x86.mid.first.s, %int.x86.mid.peeled ], [ %int.x86.mid.next.s, %int.x86.mid.next ]
-  %int.x86.mid.saved.u = phi <8 x i32> [ %int.mid.load.u, %int.x86.mid.peeled ], [ %int.mid.load.u, %int.x86.mid.next ]
-  %int.x86.mid.saved.prefix = phi i1 [ %int.mid.load.prefix, %int.x86.mid.peeled ], [ %int.mid.load.prefix, %int.x86.mid.next ]
-  %int.x86.mid.end = add i64 %int.count, -7
-  %int.x86.mid.more = icmp slt i64 %int.x86.mid.k, %int.x86.mid.end
-  br i1 %int.x86.mid.more, label %int.mid.load, label %int.x86.mid.done
-int.x86.mid.next:
-  %int.x86.mid.next.s = mul i32 %int.mid.load.s, 2487512833
-  br label %int.x86.mid.check
-int.x86.mid.done:
-  %int.x86.mid.acc.coef = mul <8 x i32> %int.x86.mid.acc, <i32 1742810335, i32 887503681, i32 28629151, i32 923521, i32 29791, i32 961, i32 31, i32 1>
-  br i1 %int.x86.mid.saved.prefix, label %int.x86.mid.merge, label %int.x86.reduce
-int.x86.mid.merge:
-  %int.x86.mid.merged.u = add <8 x i32> %int.x86.mid.saved.u, %int.x86.mid.acc.coef
+  %int.x86.mid.end = and i64 %int.count, -8
+  %int.x86.mid.items = sub i64 %int.x86.mid.end, %int.x86.mid.begin
+  %int.x86.mid.limit = add i64 %int.start, %int.x86.mid.end
+  %int.x86.mid.ptr = getelementptr i32, ptr addrspace(1) %int.data, i64 %int.x86.mid.limit
+  switch i64 %int.x86.mid.items, label %int.x86.mid.8 [
+    i64 24, label %int.x86.mid.24
+    i64 16, label %int.x86.mid.16
+  ]
+int.x86.mid.24:
+  %int.p24 = getelementptr i32, ptr addrspace(1) %int.x86.mid.ptr, i64 -24
+  %int.v24 = load <8 x i32>, ptr addrspace(1) %int.p24, align 4
+  %int.dot24 = mul <8 x i32> %int.v24, <i32 4227960543, i32 1244764481, i32 2256911007, i32 211350913, i32 3886143071, i32 3450495425, i32 3297894943, i32 1353309697>
+  %int.sum24 = add <8 x i32> %int.dot24, %int.x86.mid.u
+  br label %int.x86.mid.16
+int.x86.mid.16:
+  %int.prefix24 = phi <8 x i32> [ %int.x86.mid.u, %int.x86.mid.entry ], [ %int.sum24, %int.x86.mid.24 ]
+  %int.power16 = phi i32 [ 1353309697, %int.x86.mid.entry ], [ 2217757953, %int.x86.mid.24 ]
+  %int.p16 = getelementptr i32, ptr addrspace(1) %int.x86.mid.ptr, i64 -16
+  %int.v16 = load <8 x i32>, ptr addrspace(1) %int.p16, align 4
+  %int.dot16 = mul <8 x i32> %int.v16, <i32 3784433119, i32 1507551809, i32 3789408671, i32 4001564289, i32 129082719, i32 2498015937, i32 4098453791, i32 2487512833>
+  %int.sum16 = add <8 x i32> %int.dot16, %int.prefix24
+  br label %int.x86.mid.8
+int.x86.mid.8:
+  %int.prefix16 = phi <8 x i32> [ %int.x86.mid.u, %int.x86.mid.entry ], [ %int.sum16, %int.x86.mid.16 ]
+  %int.power8 = phi i32 [ 2487512833, %int.x86.mid.entry ], [ %int.power16, %int.x86.mid.16 ]
+  %int.p8 = getelementptr i32, ptr addrspace(1) %int.x86.mid.ptr, i64 -8
+  %int.v8 = load <8 x i32>, ptr addrspace(1) %int.p8, align 4
+  %int.dot8 = mul <8 x i32> %int.v8, <i32 1742810335, i32 887503681, i32 28629151, i32 923521, i32 29791, i32 961, i32 31, i32 1>
+  %int.x86.mid.scaled.s = mul i32 %int.x86.mid.s, %int.power8
+  %int.x86.mid.merged.u = add <8 x i32> %int.dot8, %int.prefix16
   br label %int.x86.reduce
 int.x86.reduce:
-  ; H = S + sum(U): only S contains the seed, and U is already weighted.
-  %int.x86.final.k = phi i64 [ %int.x86.k, %int.x86.vector.select ], [ %int.x86.mid.k, %int.x86.mid.done ], [ %int.x86.mid.k, %int.x86.mid.merge ]
-  %int.x86.final.s = phi i32 [ %int.x86.s, %int.x86.vector.select ], [ %int.x86.mid.saved.s, %int.x86.mid.done ], [ %int.x86.mid.saved.s, %int.x86.mid.merge ]
-  %int.x86.final.u = phi <8 x i32> [ %int.x86.u, %int.x86.vector.select ], [ %int.x86.mid.acc.coef, %int.x86.mid.done ], [ %int.x86.mid.merged.u, %int.x86.mid.merge ]
+  %int.x86.final.k = phi i64 [ %int.x86.k, %int.x86.vector.select ], [ %int.x86.mid.end, %int.x86.mid.8 ]
+  %int.x86.final.s = phi i32 [ %int.x86.s, %int.x86.vector.select ], [ %int.x86.mid.scaled.s, %int.x86.mid.8 ]
+  %int.x86.final.u = phi <8 x i32> [ %int.x86.u, %int.x86.vector.select ], [ %int.x86.mid.merged.u, %int.x86.mid.8 ]
   %int.x86.reduced = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %int.x86.final.u)
   %int.x86.final.h = add i32 %int.x86.final.s, %int.x86.reduced
   br label %int.tail
 
 int.mid.check:
-  %int.mid.k = phi i64 [ %int.k.begin, %int.mid.arch ], [ %int.k, %int.w8.reduce ], [ %int.mid.k.next, %int.mid.legacy.next ]
-  %int.mid.h = phi i32 [ %int.h.begin, %int.mid.arch ], [ %int.h.final, %int.w8.reduce ], [ %int.mid.h.next, %int.mid.legacy.next ]
-  %int.mid.acc = phi <8 x i32> [ zeroinitializer, %int.mid.arch ], [ zeroinitializer, %int.w8.reduce ], [ %int.mid.acc.next, %int.mid.legacy.next ]
+  %int.mid.k = phi i64 [ %int.k.begin, %int.mid.arch ], [ %int.k, %int.w8.reduce ], [ %int.mid.k.next, %int.mid.body ]
+  %int.mid.h = phi i32 [ %int.h.begin, %int.mid.arch ], [ %int.h.final, %int.w8.reduce ], [ %int.mid.h.next, %int.mid.body ]
+  %int.mid.acc = phi <8 x i32> [ zeroinitializer, %int.mid.arch ], [ zeroinitializer, %int.w8.reduce ], [ %int.mid.acc.next, %int.mid.body ]
   %int.mid.end = add i64 %int.count, -7
   %int.mid.more = icmp slt i64 %int.mid.k, %int.mid.end
   br i1 %int.mid.more, label %int.mid.body, label %int.mid.done
 int.mid.body:
-  br label %int.mid.load
-int.mid.load:
-  %int.mid.load.k = phi i64 [ %int.mid.k, %int.mid.body ], [ %int.x86.mid.begin, %int.x86.mid.entry ], [ %int.x86.mid.k, %int.x86.mid.check ]
-  %int.mid.load.h = phi i32 [ %int.mid.h, %int.mid.body ], [ poison, %int.x86.mid.entry ], [ poison, %int.x86.mid.check ]
-  %int.mid.load.acc = phi <8 x i32> [ %int.mid.acc, %int.mid.body ], [ poison, %int.x86.mid.entry ], [ %int.x86.mid.acc, %int.x86.mid.check ]
-  %int.mid.load.first = phi i1 [ false, %int.mid.body ], [ true, %int.x86.mid.entry ], [ false, %int.x86.mid.check ]
-  %int.mid.load.s = phi i32 [ poison, %int.mid.body ], [ %int.x86.mid.s, %int.x86.mid.entry ], [ %int.x86.mid.saved.s, %int.x86.mid.check ]
-  %int.mid.load.u = phi <8 x i32> [ poison, %int.mid.body ], [ %int.x86.mid.u, %int.x86.mid.entry ], [ %int.x86.mid.saved.u, %int.x86.mid.check ]
-  %int.mid.load.prefix = phi i1 [ poison, %int.mid.body ], [ %int.x86.mid.prefix, %int.x86.mid.entry ], [ %int.x86.mid.saved.prefix, %int.x86.mid.check ]
-  %int.mid.off = add i64 %int.start, %int.mid.load.k
+  %int.mid.off = add i64 %int.start, %int.mid.k
   %int.mid.p = getelementptr i32, ptr addrspace(1) %int.data, i64 %int.mid.off
   %int.mid.wide = load <8 x i32>, ptr addrspace(1) %int.mid.p, align 4
-  br i1 %int.mid.load.first, label %int.x86.mid.peeled, label %int.mid.recur
-int.mid.recur:
-  %int.mid.acc.mul = mul <8 x i32> %int.mid.load.acc, <i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833>
+  %int.mid.acc.mul = mul <8 x i32> %int.mid.acc, <i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833>
   %int.mid.acc.next = add <8 x i32> %int.mid.acc.mul, %int.mid.wide
-  %int.mid.k.next = add i64 %int.mid.load.k, 8
-  br i1 %delayed.reduction, label %int.x86.mid.next, label %int.mid.legacy.next
-int.mid.legacy.next:
-  %int.mid.h.next = mul i32 %int.mid.load.h, 2487512833
+  %int.mid.k.next = add i64 %int.mid.k, 8
+  %int.mid.h.next = mul i32 %int.mid.h, 2487512833
   br label %int.mid.check
-
 int.mid.done:
   %int.mid.acc.coef = mul <8 x i32> %int.mid.acc, <i32 1742810335, i32 887503681, i32 28629151, i32 923521, i32 29791, i32 961, i32 31, i32 1>
   %int.mid.sum = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %int.mid.acc.coef)
@@ -4886,17 +4878,20 @@ vector.prepare:
   %byte16.splat = shufflevector <16 x i8> %byte16.ins, <16 x i8> poison, <16 x i32> zeroinitializer
   br i1 %utf16, label %vw32.check, label %latin.check
 latin.check:
-  %latin.pos = phi i32 [ %from, %vector.prepare ], [ %latin.next, %latin.next.block ], [ %latin64.next, %latin64.next.block ]
   %latin.avx512 = load i1, ptr @VM_Version.string_vector_512bit
   %last.full64 = sub i32 %max, 64
-  %latin.fits64 = icmp sle i32 %latin.pos, %last.full64
+  %latin.fits64 = icmp sle i32 %from, %last.full64
   %latin.use64 = and i1 %latin.avx512, %latin.fits64
+  %latin64.start = zext i32 %from to i64
+  %latin64.last = zext i32 %last.full64 to i64
   br i1 %latin.use64, label %latin64.load, label %latin.check32
 latin.check32:
+  %latin.pos = phi i32 [ %from, %latin.check ], [ %latin.next, %latin.next.block ], [ %latin64.end, %latin64.exit ]
   %latin.wide = icmp sle i32 %latin.pos, %last.full32
   br i1 %latin.wide, label %latin.load, label %vector.check
+; Once a full block fits, the inclusive last offset is non-negative.
 latin64.load:
-  %latin64.off = zext i32 %latin.pos to i64
+  %latin64.off = phi i64 [ %latin64.start, %latin.check ], [ %latin64.next, %latin64.next.block ]
   %latin64.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin64.off
   %latin64.v = load <64 x i8>, ptr addrspace(1) %latin64.ptr, align 1
   %latin64.splat.ins = insertelement <64 x i8> poison, i8 %byte.char, i32 0
@@ -4907,11 +4902,16 @@ latin64.load:
   br i1 %latin64.any, label %latin64.hit, label %latin64.next.block
 latin64.hit:
   %latin64.lane = call hotspotcc i32 @jeandle.string_first_lane64(<64 x i1> %latin64.matches)
-  %latin64.result = add i32 %latin.pos, %latin64.lane
+  %latin64.pos = trunc i64 %latin64.off to i32
+  %latin64.result = add i32 %latin64.pos, %latin64.lane
   ret i32 %latin64.result
 latin64.next.block:
-  %latin64.next = add i32 %latin.pos, 64
-  br label %latin.check, !llvm.loop !5
+  %latin64.next = add i64 %latin64.off, 64
+  %latin64.more = icmp ule i64 %latin64.next, %latin64.last
+  br i1 %latin64.more, label %latin64.load, label %latin64.exit, !llvm.loop !5
+latin64.exit:
+  %latin64.end = trunc i64 %latin64.next to i32
+  br label %latin.check32
 latin.load:
   %latin.offset = zext i32 %latin.pos to i64
   %latin.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin.offset
@@ -4930,7 +4930,7 @@ latin.hit:
   ret i32 %latin.result
 latin.next.block:
   %latin.next = add i32 %latin.pos, 32
-  br label %latin.check, !llvm.loop !5
+  br label %latin.check32, !llvm.loop !5
 vw32.check:
   %vw32.avx512 = load i1, ptr @VM_Version.string_vector_512bit
   %vw32.fits = icmp sle i32 %from, %last.full32

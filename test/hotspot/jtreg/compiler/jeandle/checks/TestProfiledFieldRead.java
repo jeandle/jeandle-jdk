@@ -56,10 +56,16 @@ import jdk.test.whitebox.code.NMethod;
 public class TestProfiledFieldRead {
     private static final String NAME = TestProfiledFieldRead.class.getName();
     private static final MethodHandle READ;
+    private static final MethodHandle READ_PAIR;
     private static int effects;
 
     static final class Cell {
         int value = 7;
+        int other = 13;
+
+        int readPair() {
+            return value + other;
+        }
 
         int read() {
             return value;
@@ -69,6 +75,7 @@ public class TestProfiledFieldRead {
     static {
         try {
             READ = MethodHandles.lookup().findVirtual(Cell.class, "read", MethodType.methodType(int.class));
+            READ_PAIR = MethodHandles.lookup().findVirtual(Cell.class, "readPair", MethodType.methodType(int.class));
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
         }
@@ -88,19 +95,39 @@ public class TestProfiledFieldRead {
         return (int) READ.invokeExact(cell);
     }
 
-    private static int invoke(boolean handle, Cell cell) throws Throwable {
-        return handle ? handle(cell) : direct(cell);
+    static int handlePair(Cell cell) throws Throwable {
+        effects++;
+        return (int) READ_PAIR.invokeExact(cell);
     }
 
-    private static void checkNull(boolean handle) throws Throwable {
+    static int fields(Cell cell) {
+        return cell.value + cell.other;
+    }
+
+    static int directPair(Cell cell) {
+        effects++;
+        return fields(cell);
+    }
+
+    private static int invoke(String name, Cell cell) throws Throwable {
+        return switch (name) {
+            case "direct" -> direct(cell);
+            case "directPair" -> directPair(cell);
+            case "handle" -> handle(cell);
+            case "handlePair" -> handlePair(cell);
+            default -> throw new AssertionError(name);
+        };
+    }
+
+    private static void checkNull(String name) throws Throwable {
         int before = effects;
         try {
-            invoke(handle, null);
+            invoke(name, null);
             throw new AssertionError("missing NullPointerException");
         } catch (NullPointerException expected) {
             var trace = expected.getStackTrace();
-            Asserts.assertEquals(trace[0].getMethodName(), handle ? "handle" : "field");
-            Asserts.assertEquals(trace[1].getMethodName(), handle ? "invoke" : "direct");
+            Asserts.assertEquals(trace[0].getMethodName(), name.startsWith("handle") ? name : name.equals("direct") ? "field" : "fields");
+            Asserts.assertEquals(trace[1].getMethodName(), name.startsWith("handle") ? "invoke" : name);
             Asserts.assertEquals(effects, before + 1, "the store before the call must not be replayed");
         }
     }
@@ -114,38 +141,38 @@ public class TestProfiledFieldRead {
     }
 
     private static void exercise(String name) throws Throwable {
-        boolean handle = name.equals("handle");
+        int extra = name.endsWith("Pair") ? 13 : 0;
         WhiteBox wb = WhiteBox.getWhiteBox();
         Method target = TestProfiledFieldRead.class.getDeclaredMethod(name, Cell.class);
         Cell cell = new Cell();
         for (int i = 0; i < 7000; i++) {
-            Asserts.assertEQ(invoke(handle, cell), 7);
+            Asserts.assertEQ(invoke(name, cell), 7 + extra);
         }
         Asserts.assertFalse(wb.isMethodCompiled(target));
         Asserts.assertTrue(wb.enqueueMethodForCompilation(target, 4));
         int id = installed(target);
         cell.value = 19;
-        Asserts.assertEQ(invoke(handle, cell), 19);
+        Asserts.assertEQ(invoke(name, cell), 19 + extra);
         Asserts.assertEQ(installed(target), id);
         System.out.println("FIRST_NULL id=" + id);
-        checkNull(handle);
+        checkNull(name);
         // A null_check trap may leave the entry valid until the site is hot.
         for (int i = 0; i < 32 && wb.isMethodCompiled(target); i++) {
-            checkNull(handle);
+            checkNull(name);
         }
         Asserts.assertFalse(wb.isMethodCompiled(target), "entry invalidated after repeated nulls");
         for (int i = 0; i < 100; i++) {
-            checkNull(handle);
-            Asserts.assertEQ(invoke(handle, cell), 19);
+            checkNull(name);
+            Asserts.assertEQ(invoke(name, cell), 19 + extra);
         }
         Asserts.assertTrue(wb.enqueueMethodForCompilation(target, 4));
         int replacement = installed(target);
         Asserts.assertNE(replacement, id);
-        Asserts.assertEQ(invoke(handle, cell), 19);
+        Asserts.assertEQ(invoke(name, cell), 19 + extra);
         Asserts.assertEQ(installed(target), replacement);
         for (int i = 0; i < 64; i++) {
-            checkNull(handle);
-            Asserts.assertEQ(invoke(handle, cell), 19);
+            checkNull(name);
+            Asserts.assertEQ(invoke(name, cell), 19 + extra);
         }
         Asserts.assertEQ(installed(target), replacement, "hot field check stays compiled");
         System.out.println("REINSTALLED id=" + replacement);
@@ -187,7 +214,7 @@ public class TestProfiledFieldRead {
         replacement.selectFunction("define .*" + Pattern.quote(root));
         replacement.checkNot("argument_null_profile_fail");
         replacement.checkNot("!make.implicit");
-        if (name.equals("handle")) {
+        if (name.startsWith("handle")) {
             replacement.checkPatternAnywhere("@throw_null_pointer_exception");
         }
     }
@@ -203,7 +230,7 @@ public class TestProfiledFieldRead {
                 "-XX:JeandleLLVMOptions=-print-before=jeandle-check-preparation -print-after=implicit-null-checks",
                 "-XX:CompileCommand=compileonly," + NAME + "::" + name,
                 implicit ? "-XX:+ImplicitNullChecks" : "-XX:-ImplicitNullChecks"));
-        if (name.equals("direct")) {
+        if (name.startsWith("direct")) {
             flags.add("-XX:TypeProfileLevel=222");
         }
         flags.add(NAME);
@@ -219,10 +246,10 @@ public class TestProfiledFieldRead {
         String firstTrap = log.lines().filter(line -> line.startsWith("<uncommon_trap ")
                 && line.contains("compile_id='" + id + "'")).findFirst().orElseThrow();
         boolean expected = implicit ? firstTrap.contains("reason='null_check'")
-                || (name.equals("handle") && firstTrap.contains("reason='predicate'"))
+                || (name.startsWith("handle") && firstTrap.contains("reason='predicate'"))
                 : firstTrap.contains("reason='speculate_null_check'");
         Asserts.assertTrue(expected, firstTrap);
-        if (name.equals("handle")) {
+        if (name.startsWith("handle")) {
             String replacement = result.firstMatch("REINSTALLED id=(\\d+)", 1);
             Asserts.assertFalse(log.lines().anyMatch(line -> line.startsWith("<uncommon_trap ")
                     && line.contains("compile_id='" + replacement + "'")), "hot throws must stay in compiled code");
@@ -236,6 +263,7 @@ public class TestProfiledFieldRead {
         } else {
             run(args[0], false, false);
             run(args[0], true, false);
+            run(args[0] + "Pair", true, false);
             if (args[0].equals("handle")) {
                 run(args[0], true, true);
             }

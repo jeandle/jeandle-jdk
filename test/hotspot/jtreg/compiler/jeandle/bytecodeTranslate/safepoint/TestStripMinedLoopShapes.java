@@ -35,6 +35,7 @@
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 import compiler.jeandle.utils.IRDumpParser;
 import jdk.test.lib.Asserts;
@@ -364,16 +365,6 @@ public class TestStripMinedLoopShapes {
             method + ": the relocated outer poll must carry the marker attribute");
     }
 
-    private static void assertBudgetMined(String output, String method) {
-        Asserts.assertTrue(minedSection(output, method).isEmpty(),
-            method + ": expected the independent-counter fallback");
-        String batch = IRDumpParser.extractNthSection(
-            output, "After", "SafepointBudgetStripMining", suffix(method), 0);
-        Asserts.assertTrue(batch.contains(".batch.poll"),
-            method + ": missing bounded-counter outer poll");
-        assertOuterAndReturnPolls(output, method, true);
-    }
-
     private static void assertOuterAndReturnPolls(String output, String method, boolean budget) {
         String afterElimination = IRDumpParser.extractNthSection(
             output, "After", "SafepointPollElimination", suffix(method), 1);
@@ -391,7 +382,19 @@ public class TestStripMinedLoopShapes {
         assertMined(output, "twoRecurrences");
         assertMined(output, "withContinue");
         assertMined(output, "withEarlyReturn");
-        assertBudgetMined(output, "decreasingArray");
+        assertMined(output, "decreasingArray");
+        String down = IRDumpParser.extractNthSection(
+            output, "After", "SafepointPollElimination", suffix("decreasingArray"), 1);
+        Asserts.assertEquals(IRDumpParser.countPolls(down), 2,
+            "decreasingArray should retain the outer and return polls");
+        // The post-tested outer latch polls before its conditional backedge.
+        String latch = "(?m)^([-\\w.]+)\\.outer\\.latch:.*\\R(?:^ +.*\\R)*?^ +"
+                + Pattern.quote(IRDumpParser.POLL_CALL)
+                + " #\\d+.*\\R^ +br i1 %outer.cond, label %\\1\\.outer,";
+        Asserts.assertTrue(Pattern.compile(latch).matcher(down).find(),
+            "decreasingArray should poll on the conditional outer backedge");
+        IRDumpParser.assertNotContains(down, "batch.tick",
+            "decreasingArray should reuse the decreasing induction");
         assertMined(output, "arrayLength");
         assertMined(output, "withBreak");
         assertOuterAndReturnPolls(output, "withBreak", false);
@@ -426,8 +429,8 @@ public class TestStripMinedLoopShapes {
             assertTrace(output, method, "strip-mine: wrapped loop");
         }
         assertTrace(output, "strideTwoConstant", "batch-stride=14");
-        assertTrace(output, "decreasingArray", "no canonical integer induction");
-        assertTrace(output, "decreasingArray", "bounded-counter batch:");
+        assertTrace(output, "decreasingArray", "strip-mine: wrapped loop");
+        assertTrace(output, "decreasingArray", "batch-stride=" + BUDGET);
         assertTrace(output, "withBreak", "batch-stride=" + BUDGET);
         assertTrace(output, "exactBudget", "within budget (short loop)");
     }

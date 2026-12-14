@@ -46,7 +46,7 @@ import org.openjdk.jmh.annotations.State;
 @State(Scope.Thread)
 @Warmup(iterations = 5, time = 1)
 @Measurement(iterations = 5, time = 1)
-@Fork(3)
+@Fork(value = 3, jvmArgsPrepend = "--add-exports=java.base/jdk.internal.util=ALL-UNNAMED")
 public class JeandleVectorizedHashCodeTiers {
     @Param({"7", "8", "15", "16", "24", "31", "32", "64", "65", "95", "96", "103", "104", "127", "128", "4096", "65536"})
     public int length;
@@ -62,6 +62,7 @@ public class JeandleVectorizedHashCodeTiers {
 
     @Setup
     public void setup() {
+        JeandleBenchmarkSupport.requireJavaBlackhole();
         // The fixed-length controls also run with small dynamic lengths.
         int n = Math.max(65, length) + 8;
         byte[] b = new byte[n];

@@ -644,7 +644,9 @@ define SetupRunMicroTestBody
 	      blackhole=; foe=; \
 	      if $$(GREP) -q '^org\.openjdk\.bench\.jeandle\.' $$($1_MICRO_LIST); then \
 	        blackhole='$$($1_JEANDLE_BLACKHOLE)'; foe='$$($1_JEANDLE_FAIL)'; \
-	        $$(ECHO) "Jeandle selection uses Java Blackholes for all selected benchmarks"; \
+	        if [ -n "$$$$blackhole" ]; then \
+	          $$(ECHO) "Jeandle selection uses Java Blackholes for all selected benchmarks"; \
+	        fi; \
 	      fi; \
 	      if $$(GREP) -q '^org\.openjdk\.bench\.jeandle\.shortosr\.' $$($1_MICRO_LIST); then \
 	        $$(CP) $$($1_MICRO_WHITEBOX) $$($1_TEST_SUPPORT_DIR)/ && \

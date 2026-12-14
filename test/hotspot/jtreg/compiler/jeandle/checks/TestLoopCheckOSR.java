@@ -63,16 +63,18 @@ public class TestLoopCheckOSR {
 
     public static void main(String[] args) throws Exception {
         for (String mode : List.of("default", "no-pea")) {
-            Path log = Path.of("osr-loop-" + mode + ".xml").toAbsolutePath();
+            Path dir = Files.createTempDirectory(Path.of("."), "osr-loop-" + mode + "-");
+            Path log = dir.resolve("compilation.xml").toAbsolutePath();
             ArrayList<String> options = new ArrayList<>(List.of(
-                    "-Xbootclasspath/a:.", "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI",
+                    "-Xbootclasspath/a:" + Path.of(".").toAbsolutePath(), "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI",
                     "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler",
                     "-XX:CompileThreshold=10000", "-XX:JeandleLLVMOptions=-unroll-allow-peeling=false",
                     "-XX:+JeandleDumpIR", "-XX:+LogCompilation", "-XX:LogFile=" + log,
                     "-XX:CompileCommand=compileonly,compiler.jeandle.checks.TestLoopCheckOSR::test"));
             if (mode.equals("no-pea")) options.add("-XX:-JeandleDoPEA");
             options.add(TestLoopCheckOSR.class.getName() + "$Worker");
-            ProcessTools.executeTestJava(options.toArray(String[]::new))
+            var child = ProcessTools.createTestJavaProcessBuilder(options.toArray(String[]::new));
+            ProcessTools.executeProcess(child.directory(dir.toFile()))
                     .shouldHaveExitValue(0).shouldContain("OSR_SHARED_FEEDBACK_RECOVERED");
             String xml = Files.readString(log);
             require(Pattern.compile("(?s)<uncommon_trap[^>]*reason='profile_predicate'[^>]*"
@@ -119,7 +121,15 @@ public class TestLoopCheckOSR {
             new FileCheck(System.getProperty("user.dir"), method, false)
                     .checkPattern("!\\{i1 false, i32 26, i32 29\\}");
             before = WB.getMethodTrapCount(method, "profile_predicate");
+            Object id = WB.getNMethod(method, false)[3];
+            phases = iterations = 0;
             require(test(unused, null, 1, 0, array, 1) == 7, "ordinary closed entry");
+            require(phases == 1 && iterations == 0, "closed entry effects");
+            phases = iterations = 0;
+            require(test(unused, null, 1, 2, array, 1) == 7, "ordinary open entry");
+            require(phases == 1 && iterations == 2, "open entry effects");
+            require(WB.isMethodCompiled(method) && id.equals(WB.getNMethod(method, false)[3]),
+                    "ordinary recompile must handle both inputs");
             require(WB.getMethodTrapCount(method, "profile_predicate") == before, "OSR feedback shared with ordinary entry");
             System.out.println("OSR_SHARED_FEEDBACK_RECOVERED");
         }
