@@ -19,9 +19,13 @@
  */
 
 #include "jeandle/__llvmHeadersBegin__.hpp"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+
+#include <mutex>
 
 #include "jeandle/jeandleCallVM.hpp"
 #include "jeandle/jeandleCompilation.hpp"
@@ -33,6 +37,7 @@
 #include "classfile/javaClasses.hpp"
 #include "memory/oopFactory.hpp"
 #include "oops/access.hpp"
+#include "runtime/atomic.hpp"
 #include "runtime/deoptimization.hpp"
 #include "runtime/javaThread.inline.hpp"
 #include "runtime/reflection.hpp"
@@ -133,39 +138,124 @@ static void generate_hashcode_stub(llvm::Module& module, llvm::Function& kernel,
   llvm::CloneAndPruneFunctionInto(stub, &kernel, values, true /* ModuleLevelChanges */, returns);
 }
 
-bool JeandleRuntimeRoutine::generate_hashcode_stubs(llvm::TargetMachine* target_machine, llvm::DataLayout* data_layout,
-                                                    llvm::Module& template_module) {
-  llvm::Function* kernel = template_module.getFunction("jeandle.vectorized_hashcode");
+namespace {
+
+struct HashCodeStub {
+  BasicType kind;
+  const char* name;
+  std::once_flag once{};
+  address volatile target = nullptr;
+  volatile bool failed = false;
+};
+
+HashCodeStub hashcode_stubs[] = {
+  {T_BOOLEAN, "jeandle_hashcode_boolean"},
+  {T_CHAR,    "jeandle_hashcode_char"},
+  {T_BYTE,    "jeandle_hashcode_byte"},
+  {T_SHORT,   "jeandle_hashcode_short"},
+  {T_INT,     "jeandle_hashcode_int"}
+};
+
+static address compile_hashcode_stub(const HashCodeStub& stub, llvm::MemoryBuffer& template_buffer,
+                                     llvm::TargetMachine* target_machine, llvm::DataLayout* data_layout) {
+  ResourceMark rm;
+  // The optimized method need no longer contain the kernel or its constants.
+  llvm::LLVMContext context;
+  auto source = llvm::parseBitcodeFile(template_buffer.getMemBufferRef(), context);
+  if (!source) {
+    llvm::consumeError(source.takeError());
+    return nullptr;
+  }
+  llvm::Function* kernel = (*source)->getFunction("jeandle.vectorized_hashcode");
   if (kernel == nullptr || kernel->isDeclaration()) {
-    return true; // The frontend will use the Java implementation.
+    return nullptr;
   }
 
-  static constexpr struct {
-    BasicType kind;
-    const char* name;
-  } entries[] = {
-    {T_BOOLEAN, "jeandle_hashcode_boolean"},
-    {T_CHAR,    "jeandle_hashcode_char"},
-    {T_BYTE,    "jeandle_hashcode_byte"},
-    {T_SHORT,   "jeandle_hashcode_short"},
-    {T_INT,     "jeandle_hashcode_int"}
+  // The nested compilation installs its own recorders. Restore the Java
+  // method's metadata and dependencies before its code is finalized.
+  ciEnv* env = ciEnv::current();
+  void* outer = env->compiler_data();
+  OopRecorder* oops = env->oop_recorder();
+  DebugInformationRecorder* debug_info = env->debug_info();
+  Dependencies* dependencies = env->dependencies();
+  auto restore = llvm::make_scope_exit([&] {
+    env->set_compiler_data(outer);
+    env->set_oop_recorder(oops);
+    env->set_debug_info(debug_info);
+    env->set_dependencies(dependencies);
+  });
+  auto generate = [&](llvm::Module& module, JeandleCompiledCode&) {
+    generate_hashcode_stub(module, *kernel, stub.name, stub.kind);
   };
-  for (const auto& entry : entries) {
-    ResourceMark rm;
-    auto generate = [&](llvm::Module& module, JeandleCompiledCode&) {
-      generate_hashcode_stub(module, *kernel, entry.name, entry.kind);
-    };
-    JeandleCompilation compilation(target_machine, data_layout, CompilerThread::current()->env(),
-                                   template_module.getContext(), entry.name, generate);
-    if (compilation.error_occurred()) {
+  JeandleCompilation compilation(target_machine, data_layout, env, context, stub.name, generate, true /* is_leaf */);
+  return compilation.error_occurred() ? nullptr : compilation.compiled_code()->routine_entry();
+}
+
+} // anonymous namespace
+
+void JeandleRuntimeRoutine::declare_hashcode_stubs(llvm::Module& template_module) {
+  llvm::Function* kernel = template_module.getFunction("jeandle.vectorized_hashcode");
+  if (kernel == nullptr || kernel->isDeclaration()) {
+    return;
+  }
+  // Keep the template and the symbol maps immutable once compilation starts.
+  for (const auto& stub : hashcode_stubs) {
+    _routine_entry.insert({stub.name, nullptr});
+    kernel->addFnAttr("jeandle.hashcode-stub." + std::to_string(stub.kind), stub.name);
+  }
+}
+
+bool JeandleRuntimeRoutine::ensure_hashcode_stubs(llvm::Module& module, llvm::MemoryBuffer& template_buffer,
+                                                 llvm::TargetMachine* target_machine, llvm::DataLayout* data_layout) {
+  // Only Java method compilation enters here. Compiler threads wait in
+  // native state and a stub compilation cannot request another stub.
+  assert(JeandleCompilation::current()->method() != nullptr, "must be a method compilation");
+  for (auto& stub : hashcode_stubs) {
+    llvm::Function* fn = module.getFunction(stub.name);
+    if (fn == nullptr || fn->use_empty()) {
+      continue;
+    }
+    std::call_once(stub.once, [&] {
+      address target = compile_hashcode_stub(stub, template_buffer, target_machine, data_layout);
+      if (target != nullptr) {
+        Atomic::release_store(&stub.target, target);
+      } else {
+        Atomic::release_store(&stub.failed, true);
+      }
+    });
+    if (Atomic::load_acquire(&stub.failed)) {
       return false;
     }
-    address target = compilation.compiled_code()->routine_entry();
-    _routine_entry.insert({entry.name, target});
-    _gc_leaf_routines.insert(target);
-    kernel->addFnAttr("jeandle.hashcode-stub." + std::to_string(entry.kind), entry.name);
   }
   return true;
+}
+
+bool JeandleRuntimeRoutine::supports_hashcode(int kind) {
+  // A failed installation leaves the kind on the ordinary Java path.
+  for (const auto& stub : hashcode_stubs) {
+    if (stub.kind == kind) {
+      return !Atomic::load_acquire(&stub.failed);
+    }
+  }
+  return false;
+}
+
+address JeandleRuntimeRoutine::hashcode_stub_entry(llvm::StringRef name) {
+  for (const auto& stub : hashcode_stubs) {
+    if (name == stub.name) {
+      return Atomic::load_acquire(&stub.target);
+    }
+  }
+  return nullptr;
+}
+
+bool JeandleRuntimeRoutine::is_hashcode_stub(address addr) {
+  for (const auto& stub : hashcode_stubs) {
+    if (addr != nullptr && addr == Atomic::load_acquire(&stub.target)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 //=============================================================================

@@ -56,6 +56,7 @@
 #include "jeandle/jeandleAbstractInterpreter.hpp"
 #include "jeandle/jeandleCompilation.hpp"
 #include "jeandle/jeandleCompiler.hpp"
+#include "jeandle/jeandleRuntimeRoutine.hpp"
 #include "jeandle/jeandle_globals.hpp"
 #include "jeandle/jeandleType.hpp"
 #include "jeandle/jeandleUtils.hpp"
@@ -80,6 +81,7 @@
 #include "opto/c2_globals.hpp"
 #include "runtime/handles.inline.hpp"
 #include "runtime/globals.hpp"
+#include "runtime/interfaceSupport.inline.hpp"
 #include "runtime/sharedRuntime.hpp"
 #include "runtime/thread.hpp"
 #include "runtime/timer.hpp"
@@ -277,7 +279,7 @@ JeandleCompilation::JeandleCompilation(llvm::TargetMachine* target_machine,
   }
 
   // Let's compile.
-  compile_java_method();
+  compile_java_method(template_buffer);
 
   if (error_occurred()) {
     _env->record_method_not_compilable(_error_msg);
@@ -285,7 +287,7 @@ JeandleCompilation::JeandleCompilation(llvm::TargetMachine* target_machine,
   }
 
   // Install code.
-  if (should_install) {
+  if (should_install && !_env->failing()) {
     install_code();
   }
 
@@ -296,7 +298,8 @@ JeandleCompilation::JeandleCompilation(llvm::TargetMachine* target_machine,
                                        ciEnv* env,
                                        llvm::LLVMContext& context,
                                        const char* name,
-                                       llvm::function_ref<void(llvm::Module&, JeandleCompiledCode&)> generate) :
+                                       llvm::function_ref<void(llvm::Module&, JeandleCompiledCode&)> generate,
+                                       bool is_leaf) :
                                        _target_machine(target_machine),
                                        _data_layout(data_layout),
                                        _env(env),
@@ -354,15 +357,30 @@ JeandleCompilation::JeandleCompilation(llvm::TargetMachine* target_machine,
     dump_obj();
   }
 
-  assert(!error_occurred(), "Jeandle stub compilation should not fail");
+  assert(is_leaf || !error_occurred(), "Jeandle stub compilation should not fail");
   if (error_occurred()) {
     return;
   }
 
   _code.finalize();
 
-  assert(!error_occurred(), "Jeandle stub compilation should not fail");
+  assert(is_leaf || !error_occurred(), "Jeandle stub compilation should not fail");
   if (error_occurred()) {
+    return;
+  }
+
+  if (is_leaf) {
+    // A leaf cannot safepoint or be walked. BufferBlob also allows a late
+    // allocation to fail when the code cache is full.
+    assert(_env->debug_info()->_oopmaps->size() == 0, "leaf must have no oop maps");
+    ThreadInVMfromUnknown in_vm;
+    BufferBlob* blob = BufferBlob::create(name, _code.code_buffer());
+    if (blob == nullptr) {
+      report_error("CodeCache is full");
+      return;
+    }
+    RuntimeBlob::trace_new_stub(blob, "RuntimeStub - ", name);
+    _code.set_routine_entry(blob->code_begin());
     return;
   }
 
@@ -1359,7 +1377,7 @@ static std::string construct_dump_path(const std::string& method_name,
   return clean_path.lexically_normal().string();
 }
 
-void JeandleCompilation::compile_java_method() {
+void JeandleCompilation::compile_java_method(llvm::MemoryBuffer* template_buffer) {
   // Build basic blocks. Then fill basic blocks with LLVM IR.
   {
     JeandleTraceTime tt_abstract_interpreter("Jeandle Abstract Interpret", abstract_interpreter_timer);
@@ -1421,6 +1439,14 @@ void JeandleCompilation::compile_java_method() {
 
   if (JeandleDumpIR) {
     dump_ir(true);
+  }
+
+  // Resolve only calls left by lowering and optimization, including calls
+  // from inlinees. Stub compilation runs outside the method's callback log.
+  if (UseVectorizedHashCodeIntrinsic &&
+      !JeandleRuntimeRoutine::ensure_hashcode_stubs(*_llvm_module, *template_buffer, _target_machine, _data_layout)) {
+    _env->record_failure("hashcode stub unavailable");
+    return;
   }
 
   // Compile the module to an object file.

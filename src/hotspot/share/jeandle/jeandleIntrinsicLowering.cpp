@@ -6087,15 +6087,8 @@ bool JeandleIntrinsicLowering::lower_vectorized_hashcode() {
     return false;
   }
   // The Java constants (ArraysSupport.T_*) share the BasicType numbering.
-  switch (static_cast<BasicType>(static_cast<int>(basic_type_const->getSExtValue()))) {
-    case T_BOOLEAN:
-    case T_CHAR:
-    case T_BYTE:
-    case T_SHORT:
-    case T_INT:
-      break;
-    default:
-      return false;
+  if (!JeandleRuntimeRoutine::supports_hashcode(basic_type_const->getSExtValue())) {
+    return false;
   }
 
   const int nargs = _target->signature()->count();

@@ -1957,36 +1957,8 @@ one:
   %impossible = and i1 %outside.latin1, %source.latin1
   br i1 %impossible, label %miss, label %one.search
 one.search:
-  br i1 %su, label %one.word, label %one.byte
-one.word:
   %one.result = call hotspotcc i32 @jeandle.string_find_char(ptr addrspace(1) %sp, i32 %first, i32 %from, i32 %srcCount, i1 %su) [ "deopt"() ]
   ret i32 %one.result
-one.byte:
-  %one.from = zext i32 %from to i64
-  %one.end = zext i32 %srcCount to i64
-  %one.batch = load i64, ptr @Jeandle.string_equals_batch
-  br label %one.chunk
-one.chunk:
-  %one.pos = phi i64 [ %one.from, %one.byte ], [ %one.next, %one.poll ]
-  %one.base = getelementptr i8, ptr addrspace(1) %sp, i64 %one.pos
-  %one.left = sub nuw i64 %one.end, %one.pos
-  %one.count = call i64 @llvm.umin.i64(i64 %one.left, i64 %one.batch)
-  %one.found = call ptr addrspace(1) @memchr(ptr addrspace(1) %one.base, i32 %first, i64 %one.count) #0 nobuiltin
-  %one.missed = icmp eq ptr addrspace(1) %one.found, null
-  br i1 %one.missed, label %one.advance, label %one.hit
-one.advance:
-  %one.next = add nuw i64 %one.pos, %one.count
-  %one.more = icmp ult i64 %one.next, %one.end
-  br i1 %one.more, label %one.poll, label %miss
-one.poll:
-  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"() ]
-  br label %one.chunk
-one.hit:
-  %one.address = ptrtoint ptr addrspace(1) %one.found to i64
-  %one.source = ptrtoint ptr addrspace(1) %sp to i64
-  %one.offset = sub i64 %one.address, %one.source
-  %one.index = trunc i64 %one.offset to i32
-  ret i32 %one.index
 packed.check:
   %packed.small = icmp ule i32 %tgtCount, 4
   br i1 %packed.small, label %packed.width, label %pair.dispatch
@@ -5016,140 +4988,118 @@ different:
   ret i1 false
 }
 
+; Single-character and single-unit substring searches share a poll only
+; between unsuccessful batches. Keep positions relative to the Java data
+; pointer so each batch uses the relocated address after a safepoint.
 define private hotspotcc i32 @jeandle.string_find_char(ptr addrspace(1) %data, i32 %ch, i32 %from, i32 %max, i1 %utf16) noinline optnone "lower-phase"="1" nounwind "jeandle.not-guaranteed-safepoint" {
 entry:
   %not.char = icmp ugt i32 %ch, 65535
   %invalid = and i1 %utf16, %not.char
-  br i1 %invalid, label %miss, label %prepare
+  %empty = icmp sge i32 %from, %max
+  %skip = or i1 %invalid, %empty
+  br i1 %skip, label %miss, label %prepare
 prepare:
-  %byte = and i32 %ch, 255
-  %value = select i1 %utf16, i32 %ch, i32 %byte
-  ; The vector-only preheader keeps broadcasts out of short scalar searches.
-  %initial.left = sub i32 %max, %from
-  %minimum.width = select i1 %utf16, i32 8, i32 16
-  %initial.vector = icmp sge i32 %initial.left, %minimum.width
-  br i1 %initial.vector, label %vector.prepare, label %tail.check
-vector.prepare:
-  ; Valid nonnegative positions fit a full block through these inclusive bounds.
-  %last.full32 = sub i32 %max, 32
-  %last.full16 = sub i32 %max, 16
-  %c = trunc i32 %value to i16
-  %ins = insertelement <16 x i16> poison, i16 %c, i32 0
-  %splat = shufflevector <16 x i16> %ins, <16 x i16> poison, <16 x i32> zeroinitializer
-  %byte.char = trunc i32 %byte to i8
-  %byte.ins = insertelement <32 x i8> poison, i8 %byte.char, i32 0
-  %byte.splat = shufflevector <32 x i8> %byte.ins, <32 x i8> poison, <32 x i32> zeroinitializer
-  %byte16.ins = insertelement <16 x i8> poison, i8 %byte.char, i32 0
-  %byte16.splat = shufflevector <16 x i8> %byte16.ins, <16 x i8> poison, <16 x i32> zeroinitializer
-  br i1 %utf16, label %vector.check, label %latin.check
-latin.check:
-  %latin.pos = phi i32 [ %from, %vector.prepare ], [ %latin.next, %latin.next.block ], [ %latin64.next, %latin64.next.block ]
-  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"() ]
-  %latin.avx512 = load i1, ptr @VM_Version.string_vector_512bit
-  %last.full64 = sub i32 %max, 64
-  %latin.fits64 = icmp sle i32 %latin.pos, %last.full64
-  %latin.use64 = and i1 %latin.avx512, %latin.fits64
-  br i1 %latin.use64, label %latin64.load, label %latin.check32
-latin.check32:
-  %latin.wide = icmp sle i32 %latin.pos, %last.full32
-  br i1 %latin.wide, label %latin.load, label %vector.check
-latin64.load:
-  %latin64.off = zext i32 %latin.pos to i64
-  %latin64.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin64.off
-  %latin64.v = load <64 x i8>, ptr addrspace(1) %latin64.ptr, align 1
-  %latin64.splat.ins = insertelement <64 x i8> poison, i8 %byte.char, i32 0
-  %latin64.splat = shufflevector <64 x i8> %latin64.splat.ins, <64 x i8> poison, <64 x i32> zeroinitializer
-  %latin64.matches = icmp eq <64 x i8> %latin64.v, %latin64.splat
-  %latin64.bits = bitcast <64 x i1> %latin64.matches to i64
-  %latin64.any = icmp ne i64 %latin64.bits, 0
-  br i1 %latin64.any, label %latin64.hit, label %latin64.next.block
-latin64.hit:
-  %latin64.lane = call hotspotcc i32 @jeandle.string_first_lane64(<64 x i1> %latin64.matches)
-  %latin64.result = add i32 %latin.pos, %latin64.lane
-  ret i32 %latin64.result
-latin64.next.block:
-  %latin64.next = add i32 %latin.pos, 64
-  br label %latin.check
-latin.load:
-  %latin.offset = zext i32 %latin.pos to i64
-  %latin.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin.offset
-  %latin.v = load <32 x i8>, ptr addrspace(1) %latin.ptr, align 1
-  %latin.matches = icmp eq <32 x i8> %latin.v, %byte.splat
-  ; FIXME: Upstream AArch64 LLVM vectorToScalarBitmask corrupts v16i8 masks
-  ; with Neon disabled, losing bits 8-15 in each chunk. This bitcast and the
-  ; string_first_lane* bitcasts can miss matches or return incorrect indices.
-  ; See https://github.com/llvm/llvm-project/issues/238712.
-  %latin.bits = bitcast <32 x i1> %latin.matches to i32
-  %latin.any = icmp ne i32 %latin.bits, 0
-  br i1 %latin.any, label %latin.hit, label %latin.next.block
-latin.hit:
-  %latin.lane = call hotspotcc i32 @jeandle.string_first_lane32(<32 x i1> %latin.matches)
-  %latin.result = add i32 %latin.pos, %latin.lane
-  ret i32 %latin.result
-latin.next.block:
-  %latin.next = add i32 %latin.pos, 32
-  br label %latin.check
-vector.check:
-  %pos = phi i32 [ %from, %vector.prepare ], [ %latin.pos, %latin.check32 ], [ %next, %vector.next ], [ %vw32.pos.next, %vw32.next ]
-  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"() ]
-  %wide = icmp sle i32 %pos, %last.full16
-  br i1 %wide, label %vector.dispatch, label %narrow.check
-vector.dispatch:
-  %vw32.avx512 = load i1, ptr @VM_Version.string_vector_512bit
-  %vw32.last.full32 = sub i32 %max, 32
-  %vw32.fits = icmp sle i32 %pos, %vw32.last.full32
-  ; The 32-lane helper loads 16-bit units, so only the UTF16 scan may use it;
-  ; Latin1 already has its own 64/32/16-byte tiering above.
-  %vw32.eligible = and i1 %utf16, %vw32.fits
-  %vw32.use = and i1 %vw32.avx512, %vw32.eligible
-  br i1 %vw32.use, label %vw32.load, label %vw16.dispatch
-vw16.dispatch:
-  br i1 %utf16, label %vector.load, label %latin16.load
-vw32.load:
-  %vw32.splat.ins = insertelement <32 x i16> poison, i16 %c, i32 0
-  %vw32.splat = shufflevector <32 x i16> %vw32.splat.ins, <32 x i16> poison, <32 x i32> zeroinitializer
-  %vw32.pos64 = zext i32 %pos to i64
-  %vw32.ptr = getelementptr i16, ptr addrspace(1) %data, i64 %vw32.pos64
-  %vw32.v = load <32 x i16>, ptr addrspace(1) %vw32.ptr, align 1
-  %vw32.eq = icmp eq <32 x i16> %vw32.v, %vw32.splat
-  %vw32.any = call i1 @llvm.vector.reduce.or.v32i1(<32 x i1> %vw32.eq)
-  br i1 %vw32.any, label %vw32.hit, label %vw32.next
-vw32.hit:
-  %vw32.lane = call hotspotcc i32 @jeandle.string_first_lane32(<32 x i1> %vw32.eq)
-  %vw32.result = add i32 %pos, %vw32.lane
-  ret i32 %vw32.result
-vw32.next:
-  %vw32.pos.next = add i32 %pos, 32
-  br label %vector.check
-latin16.load:
-  %latin16.offset = zext i32 %pos to i64
-  %latin16.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin16.offset
-  %latin16.v = load <16 x i8>, ptr addrspace(1) %latin16.ptr, align 1
-  %latin16.eq = icmp eq <16 x i8> %latin16.v, %byte16.splat
-  br label %vector.matches
-vector.load:
-  %v = call hotspotcc <16 x i16> @jeandle.string_load_vector(ptr addrspace(1) %data, i32 %pos, i1 %utf16)
-  %word.eq = icmp eq <16 x i16> %v, %splat
-  br label %vector.matches
-vector.matches:
-  %eq = phi <16 x i1> [ %latin16.eq, %latin16.load ], [ %word.eq, %vector.load ]
-  %any = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %eq)
-  br i1 %any, label %vector.hit, label %vector.next
-vector.hit:
-  %lane = call hotspotcc i32 @jeandle.string_first_lane(<16 x i1> %eq)
-  %result = add i32 %pos, %lane
+  %limit = load i64, ptr @Jeandle.string_equals_batch
+  %bytes = trunc i64 %limit to i32
+  ; The equality limit is eight bytes per iteration, capped at 1024.
+  ; A word batch uses at most one vector iteration per 16 units plus
+  ; seven scalar iterations. Use one unit per iteration for tiny budgets.
+  %tiny = icmp ult i32 %bytes, 128
+  %scalar = and i1 %utf16, %tiny
+  %iterations = lshr i32 %bytes, 3
+  %batch = select i1 %scalar, i32 %iterations, i32 %bytes
+  %shift = zext i1 %utf16 to i32
+  br label %chunk
+chunk:
+  %pos = phi i32 [ %from, %prepare ], [ %next, %poll ]
+  %left = sub nuw i32 %max, %pos
+  %size = call i32 @llvm.umin.i32(i32 %left, i32 %batch)
+  %offset = shl i32 %pos, %shift
+  %base = getelementptr i8, ptr addrspace(1) %data, i32 %offset
+  br i1 %utf16, label %word, label %byte
+byte:
+  %n = zext i32 %size to i64
+  %found = call ptr addrspace(1) @memchr(ptr addrspace(1) %base, i32 %ch, i64 %n) #0 nobuiltin
+  %absent = icmp eq ptr addrspace(1) %found, null
+  br i1 %absent, label %advance, label %byte.hit
+byte.hit:
+  %address = ptrtoint ptr addrspace(1) %found to i64
+  %source = ptrtoint ptr addrspace(1) %data to i64
+  %distance = sub i64 %address, %source
+  %index = trunc i64 %distance to i32
+  ret i32 %index
+word:
+  %c = trunc i32 %ch to i16
+  %lane = call hotspotcc i32 @jeandle.string_find_word(ptr addrspace(1) %base, i16 %c, i32 %size)
+  %missed = icmp eq i32 %lane, -1
+  br i1 %missed, label %advance, label %word.hit
+word.hit:
+  %result = add nuw i32 %pos, %lane
   ret i32 %result
-vector.next:
-  %next = add i32 %pos, 16
-  br label %vector.check
-narrow.check:
-  ; Only UTF16 may read eight words; Latin1 already has byte-vector tiers.
-  %last.full8 = sub i32 %max, 8
-  %fits8 = icmp sle i32 %pos, %last.full8
-  %use8 = and i1 %utf16, %fits8
-  br i1 %use8, label %narrow.load, label %tail.check
+advance:
+  %next = add nuw i32 %pos, %size
+  %more = icmp ult i32 %next, %max
+  br i1 %more, label %poll, label %miss
+poll:
+  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"() ]
+  br label %chunk
+miss:
+  ret i32 -1
+}
+
+; Search one bounded UTF16 batch. Keep loop counters relative to its start
+; so scalar evolution can see the bound after inlining.
+define private hotspotcc i32 @jeandle.string_find_word(ptr addrspace(1) nocapture readonly %data, i16 %c, i32 %size) noinline optnone "lower-phase"="1" #0 memory(read) {
+entry:
+  %wide = load i1, ptr @VM_Version.string_vector_512bit
+  %limit32 = and i32 %size, -32
+  %limit16 = and i32 %size, -16
+  %end32 = select i1 %wide, i32 %limit32, i32 0
+  %has32 = icmp ne i32 %end32, 0
+  br i1 %has32, label %scan32, label %check16
+scan32:
+  %i32 = phi i32 [ 0, %entry ], [ %next32, %advance32 ]
+  %ins32 = insertelement <32 x i16> poison, i16 %c, i32 0
+  %splat32 = shufflevector <32 x i16> %ins32, <32 x i16> poison, <32 x i32> zeroinitializer
+  %ptr32 = getelementptr i16, ptr addrspace(1) %data, i32 %i32
+  %v32 = load <32 x i16>, ptr addrspace(1) %ptr32, align 1
+  %eq32 = icmp eq <32 x i16> %v32, %splat32
+  %any32 = call i1 @llvm.vector.reduce.or.v32i1(<32 x i1> %eq32)
+  br i1 %any32, label %hit32, label %advance32
+hit32:
+  %lane32 = call hotspotcc i32 @jeandle.string_first_lane32(<32 x i1> %eq32)
+  %result32 = add i32 %i32, %lane32
+  ret i32 %result32
+advance32:
+  %next32 = add nuw i32 %i32, 32
+  %more32 = icmp ult i32 %next32, %end32
+  br i1 %more32, label %scan32, label %check16
+check16:
+  %has16 = icmp ult i32 %end32, %limit16
+  br i1 %has16, label %scan16, label %check8
+scan16:
+  %i16 = phi i32 [ %end32, %check16 ], [ %next16, %advance16 ]
+  %ins16 = insertelement <16 x i16> poison, i16 %c, i32 0
+  %splat16 = shufflevector <16 x i16> %ins16, <16 x i16> poison, <16 x i32> zeroinitializer
+  %ptr16 = getelementptr i16, ptr addrspace(1) %data, i32 %i16
+  %v16 = load <16 x i16>, ptr addrspace(1) %ptr16, align 1
+  %eq16 = icmp eq <16 x i16> %v16, %splat16
+  %any16 = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %eq16)
+  br i1 %any16, label %hit16, label %advance16
+hit16:
+  %lane16 = call hotspotcc i32 @jeandle.string_first_lane(<16 x i1> %eq16)
+  %result16 = add i32 %i16, %lane16
+  ret i32 %result16
+advance16:
+  %next16 = add nuw i32 %i16, 16
+  %more16 = icmp ult i32 %next16, %limit16
+  br i1 %more16, label %scan16, label %check8
+check8:
+  %limit8 = and i32 %size, -8
+  %has8 = icmp ult i32 %limit16, %limit8
+  br i1 %has8, label %narrow.load, label %tail
 narrow.load:
-  %n8.offset = zext i32 %pos to i64
+  %n8.offset = zext i32 %limit16 to i64
   %n8.ptr = getelementptr i16, ptr addrspace(1) %data, i64 %n8.offset
   %n8.v = load <8 x i16>, ptr addrspace(1) %n8.ptr, align 1
   %n8.ins = insertelement <8 x i16> poison, i16 %c, i32 0
@@ -5157,32 +5107,32 @@ narrow.load:
   %n8.eq = icmp eq <8 x i16> %n8.v, %n8.splat
   %n8.bits = bitcast <8 x i1> %n8.eq to i8
   %n8.any = icmp ne i8 %n8.bits, 0
-  br i1 %n8.any, label %narrow.hit, label %narrow.next
+  br i1 %n8.any, label %narrow.hit, label %tail
 narrow.hit:
   %n8.little = icmp eq i8 bitcast (<8 x i1> <i1 true, i1 false, i1 false, i1 false, i1 false, i1 false, i1 false, i1 false> to i8), 1
   %n8.reverse = call i8 @llvm.bitreverse.i8(i8 %n8.bits)
   %n8.ordered = select i1 %n8.little, i8 %n8.bits, i8 %n8.reverse
   %n8.lane8 = call i8 @llvm.cttz.i8(i8 %n8.ordered, i1 true)
   %n8.lane = zext i8 %n8.lane8 to i32
-  %n8.result = add i32 %pos, %n8.lane
+  %n8.result = add i32 %limit16, %n8.lane
   ret i32 %n8.result
-narrow.next:
-  %n8.next = add i32 %pos, 8
-  br label %tail.check
-tail.check:
-  %i = phi i32 [ %from, %prepare ], [ %pos, %narrow.check ], [ %n8.next, %narrow.next ], [ %i.next, %tail.next ]
-  %more = icmp slt i32 %i, %max
-  br i1 %more, label %tail.load, label %miss
+tail:
+  %remainder = and i32 %size, 7
+  %has.tail = icmp ne i32 %remainder, 0
+  br i1 %has.tail, label %tail.load, label %miss
 tail.load:
-  %x = call hotspotcc i32 @jeandle.string_load_char(ptr addrspace(1) %data, i32 %i, i1 %utf16)
-  %same = icmp eq i32 %x, %value
+  %i = phi i32 [ 0, %tail ], [ %next, %tail.next ]
+  %index = add i32 %limit8, %i
+  %ptr = getelementptr i16, ptr addrspace(1) %data, i32 %index
+  %x = load atomic i16, ptr addrspace(1) %ptr unordered, align 2
+  %same = icmp eq i16 %x, %c
   br i1 %same, label %tail.hit, label %tail.next
 tail.hit:
-  ret i32 %i
+  ret i32 %index
 tail.next:
-  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"() ]
-  %i.next = add i32 %i, 1
-  br label %tail.check
+  %next = add nuw i32 %i, 1
+  %more = icmp ult i32 %next, %remainder
+  br i1 %more, label %tail.load, label %miss
 miss:
   ret i32 -1
 }

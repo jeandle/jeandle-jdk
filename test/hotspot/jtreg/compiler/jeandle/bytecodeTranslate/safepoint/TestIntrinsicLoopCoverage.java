@@ -58,24 +58,50 @@ public class TestIntrinsicLoopCoverage {
         return ArraysSupport.vectorizedHashCode(data, from, length, seed, ArraysSupport.T_BYTE);
     }
 
+    static int probeFixed(byte[] data) {
+        return ArraysSupport.vectorizedHashCode(data, 3, 64, 17, ArraysSupport.T_BYTE);
+    }
+
+    private static long hashStubs(Path dir) throws Exception {
+        try (var files = Files.newDirectoryStream(dir, "jeandle_hashcode_*_optimized.ll")) {
+            long count = 0;
+            for (Path file : files) {
+                Asserts.assertTrue(file.getFileName().toString().startsWith("jeandle_hashcode_byte_"),
+                                   "Unexpected hash stub " + file);
+                count++;
+            }
+            return count;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length == 0) {
-            Path dir = Files.createTempDirectory("intrinsic-loops");
-            ProcessTools.executeTestJava("-XX:+UnlockDiagnosticVMOptions",
+            Path dir = Files.createTempDirectory(Path.of("."), "intrinsic-loops");
+            var output = ProcessTools.executeTestJava("-XX:+UnlockDiagnosticVMOptions",
                     "-XX:+UseJeandleCompiler", "-XX:-TieredCompilation", "-Xbatch", "-Xcomp",
                     "-XX:CompileCommand=compileonly," + TestIntrinsicLoopCoverage.class.getName() + "::probe*",
                     "-XX:JeandleLoopStripMiningIter=32",
                     "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal",
-                    "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dir,
+                    "-XX:+PrintFlagsFinal", "-XX:+JeandleDumpIR", "-XX:+JeandleDumpRuntimeStubs",
+                    "-XX:JeandleDumpDirectory=" + dir,
                     "--add-exports=java.base/jdk.internal.util=ALL-UNNAMED",
-                    TestIntrinsicLoopCoverage.class.getName(), "child").shouldHaveExitValue(0);
+                    TestIntrinsicLoopCoverage.class.getName(), dir.toString()).shouldHaveExitValue(0);
             FileCheck subtype = new FileCheck(dir.toString(), TestIntrinsicLoopCoverage.class
                     .getDeclaredMethod("probeInterface", Object.class), true);
             subtype.checkPattern("secondary_supers");
             subtype.checkPattern("call i32 inttoptr");
             FileCheck hash = new FileCheck(dir.toString(), TestIntrinsicLoopCoverage.class
                     .getDeclaredMethod("probeHash", byte[].class, int.class, int.class, int.class), true);
-            hash.checkPattern("call hotspotcc i32 @jeandle_hashcode_byte[(]");
+            String enabled = output.firstMatch("UseVectorizedHashCodeIntrinsic\\s*:?=\\s*(true|false)", 1);
+            Asserts.assertNotNull(enabled);
+            if (Boolean.parseBoolean(enabled)) {
+                hash.checkPattern("call hotspotcc i32 @jeandle_hashcode_byte[(]");
+                Asserts.assertEQ(hashStubs(dir), 1L);
+            } else {
+                hash.checkPattern("statepoint.*jdk_internal_util_ArraysSupport_vectorizedHashCode");
+                hash.checkNot("@jeandle_hashcode_");
+                Asserts.assertEQ(hashStubs(dir), 0L);
+            }
             hash.checkNot("hash.loop");
             hash.checkNot("mul <");
             hash.checkNotPattern("call.*@safepoint_handler.*\"deopt\"[(]i64 1,");
@@ -88,10 +114,17 @@ public class TestIntrinsicLoopCoverage {
         Asserts.assertTrue(probeInterface(new Large()));
         Asserts.assertFalse(probeInterface(new Other()));
         Asserts.assertFalse(probeInterface(null));
+        Asserts.assertEQ(hashStubs(Path.of(args[0])), 0L);
         byte[] data = new byte[262150];
         for (int i = 0; i < data.length; i++) {
             data[i] = (byte)(37 * i);
         }
+        int fixed = 17;
+        for (int i = 0; i < 64; i++) {
+            fixed = fixed * 31 + data[3 + i];
+        }
+        Asserts.assertEQ(probeFixed(data), fixed);
+        Asserts.assertEQ(hashStubs(Path.of(args[0])), 0L);
         for (int n : new int[] {-1, 0, 1, 63, 64, 65, 511, 512, 513, 1025, 262144}) {
             int expected = 17;
             for (int i = 0; i < n; i++) {

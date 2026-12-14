@@ -235,7 +235,8 @@ class JeandleCompilation : public StackObj {
                      ciEnv* env,
                      llvm::LLVMContext& context,
                      const char* name,
-                     llvm::function_ref<void(llvm::Module&, JeandleCompiledCode&)> generate);
+                     llvm::function_ref<void(llvm::Module&, JeandleCompiledCode&)> generate,
+                     bool is_leaf = false);
 
   ~JeandleCompilation();
 
@@ -354,7 +355,7 @@ class JeandleCompilation : public StackObj {
 
   void initialize();
   void setup_llvm_module(llvm::MemoryBuffer* template_buffer);
-  void compile_java_method();
+  void compile_java_method(llvm::MemoryBuffer* template_buffer);
   void compile_module();
   void install_code();
   int inline_scope_id_for_tree(const JeandleInlineTree* tree) const;
