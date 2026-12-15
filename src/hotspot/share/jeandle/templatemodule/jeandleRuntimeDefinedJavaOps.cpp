@@ -608,13 +608,19 @@ DEF_JAVA_OP(safepoint_poll, 1, llvm::Type::getVoidTy(context))
 
   // ******** Entry Block *********
   // Get the poll word pointer.
-  llvm::Value* poll_word_ptr = ir_builder.CreateIntToPtr(ir_builder.getInt64((uint64_t)JavaThread::polling_word_offset()),
-                                                         llvm::PointerType::get(context, llvm::jeandle::AddrSpace::TLSAddrSpace));
+  llvm::Constant* poll_word_ptr = llvm::ConstantExpr::getIntToPtr(
+      ir_builder.getInt64((uint64_t)JavaThread::polling_word_offset()),
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::TLSAddrSpace));
   // Do poll.
   llvm::LoadInst* poll_word = ir_builder.CreateLoad(intptr_type, poll_word_ptr, true /* is_volatile */);
   llvm::Constant* poll_bit = llvm::ConstantInt::get(intptr_type, SafepointMechanism::poll_bit());
   poll_word->setMetadata(llvm::jeandle::Metadata::PollWord,
                          llvm::MDNode::get(context, llvm::ConstantAsMetadata::get(poll_bit)));
+  // Hoisting the common load of two polls can discard instruction metadata.
+  // Keep the VM's exact TLS address and request mask available for verification.
+  template_module.getOrInsertNamedMetadata(llvm::jeandle::Metadata::PollWord)->addOperand(
+      llvm::MDNode::get(context, {llvm::ConstantAsMetadata::get(poll_word_ptr),
+                                  llvm::ConstantAsMetadata::get(poll_bit)}));
   llvm::Value* masked = ir_builder.CreateAnd(poll_word, poll_bit);
   llvm::Value* need_safepoint = ir_builder.CreateICmpNE(masked, llvm::ConstantInt::get(intptr_type, 0));
   llvm::MDNode* weights = llvm::MDBuilder(context).createBranchWeights(1, 9999, /* IsExpected */ true);

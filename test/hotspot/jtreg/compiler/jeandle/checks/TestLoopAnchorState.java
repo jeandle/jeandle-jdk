@@ -59,7 +59,9 @@ public class TestLoopAnchorState {
     public static int testNested(int[] a, int outer, int inner) {
         int sum = 0;
         for (int i = 0; i < outer; i++) {
-            for (int j = 0; j < inner; j++) sum += a[j];
+            for (int j = 0; j < inner; j++) {
+                if (j != 0) sum += a[j];
+            }
         }
         return sum;
     }
@@ -78,6 +80,12 @@ public class TestLoopAnchorState {
     private static FileCheck input(Method method) throws Exception {
         return new FileCheck(System.getProperty("user.dir"), method, false);
     }
+    private static void expectNull(Runnable call) {
+        try {
+            call.run();
+            throw new AssertionError("missing null exception");
+        } catch (NullPointerException expected) { }
+    }
     public static void main(String[] args) throws Exception {
         Object lock = new Object();
         int[] a = {2, 3, 5, 7};
@@ -85,7 +93,7 @@ public class TestLoopAnchorState {
         for (int i = 0; i < 20000; i++) {
             Asserts.assertEquals(testSequential(a, 4, a, 4), 34);
             Asserts.assertEquals(testInline(a, 4), 17);
-            Asserts.assertEquals(testNested(a, 8, 4), 136);
+            Asserts.assertEquals(testNested(a, 8, 4), 120);
             Asserts.assertEquals(testLocked(lock, a, 4, seed, 3.5), seed + 24);
         }
         Method sequential = TestLoopAnchorState.class.getDeclaredMethod("testSequential",
@@ -103,27 +111,35 @@ public class TestLoopAnchorState {
         phases = 0;
         int predicates = WB.getMethodTrapCount(sequential, "profile_predicate");
         Asserts.assertEquals(testSequential(a, 4, null, 0), 17);
-        Asserts.assertEquals(phases, 1, "second entry recovery must preserve first-loop effects");
+        Asserts.assertEquals(WB.getMethodTrapCount(sequential, "profile_predicate"), predicates);
+        expectNull(() -> testSequential(a, 4, null, 1));
+        Asserts.assertEquals(phases, 2, "second entry recovery must preserve first-loop effects");
         Asserts.assertTrue(WB.getMethodTrapCount(sequential, "profile_predicate") > predicates);
         compile(sequential);
         input(sequential).checkPattern("!\\{i1 false, i32");
         input(sequential).checkPattern("!\\{i1 true, i32");
         predicates = WB.getMethodTrapCount(sequential, "profile_predicate");
         Asserts.assertEquals(testSequential(null, 0, a, 4), 17);
-        Asserts.assertEquals(phases, 2);
+        Asserts.assertEquals(WB.getMethodTrapCount(sequential, "profile_predicate"), predicates);
+        expectNull(() -> testSequential(null, 1, a, 4));
+        Asserts.assertEquals(phases, 3);
         Asserts.assertTrue(WB.getMethodTrapCount(sequential, "profile_predicate") > predicates,
                 "failure of the second loop must leave the first loop's permission open");
         compile(sequential);
         predicates = WB.getMethodTrapCount(sequential, "profile_predicate");
         Asserts.assertEquals(testSequential(null, 0, null, 0), 0);
-        Asserts.assertEquals(phases, 3);
+        Asserts.assertEquals(phases, 4);
         Asserts.assertEquals(WB.getMethodTrapCount(sequential, "profile_predicate"), predicates);
         predicates = WB.getMethodTrapCount(inline, "profile_predicate");
         Asserts.assertEquals(testInline(null, 0), 0);
+        Asserts.assertEquals(WB.getMethodTrapCount(inline, "profile_predicate"), predicates);
+        expectNull(() -> testInline(null, 1));
         Asserts.assertTrue(WB.getMethodTrapCount(inline, "profile_predicate") > predicates,
                 "inlinee check must recover through its caller's loop entry");
         predicates = WB.getMethodTrapCount(nested, "profile_predicate");
         Asserts.assertEquals(testNested(null, 0, 4), 0);
+        Asserts.assertEquals(WB.getMethodTrapCount(nested, "profile_predicate"), predicates);
+        Asserts.assertEquals(testNested(null, 1, 1), 0);
         Asserts.assertTrue(WB.getMethodTrapCount(nested, "profile_predicate") > predicates,
                 "outer entry must own the initially hoisted check");
         compile(nested);
@@ -131,16 +147,22 @@ public class TestLoopAnchorState {
         input(nested).checkPattern("!\\{i1 true, i32");
         predicates = WB.getMethodTrapCount(nested, "profile_predicate");
         Asserts.assertEquals(testNested(null, 1, 0), 0);
+        Asserts.assertEquals(WB.getMethodTrapCount(nested, "profile_predicate"), predicates);
+        Asserts.assertEquals(testNested(null, 1, 1), 0);
         Asserts.assertTrue(WB.getMethodTrapCount(nested, "profile_predicate") > predicates,
                 "the same check must retreat to the still-open inner entry");
         compile(nested);
         predicates = WB.getMethodTrapCount(nested, "profile_predicate");
         Asserts.assertEquals(testNested(null, 0, 4), 0);
         Asserts.assertEquals(testNested(null, 1, 0), 0);
+        Asserts.assertEquals(testNested(null, 1, 1), 0);
+        expectNull(() -> testNested(null, 1, 2));
         Asserts.assertEquals(WB.getMethodTrapCount(nested, "profile_predicate"), predicates);
         WB.fullGC();
         predicates = WB.getMethodTrapCount(locked, "profile_predicate");
         Asserts.assertEquals(testLocked(lock, null, 0, seed, 3.5), seed + 3);
+        Asserts.assertEquals(WB.getMethodTrapCount(locked, "profile_predicate"), predicates);
+        expectNull(() -> testLocked(lock, null, 1, seed, 3.5));
         Asserts.assertTrue(WB.getMethodTrapCount(locked, "profile_predicate") > predicates);
         Asserts.assertFalse(Thread.holdsLock(lock), "deoptimized monitor released");
         synchronized (lock) { Asserts.assertTrue(Thread.holdsLock(lock)); }

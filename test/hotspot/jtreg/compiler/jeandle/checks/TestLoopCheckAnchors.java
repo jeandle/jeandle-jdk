@@ -66,6 +66,12 @@ public class TestLoopCheckAnchors {
         return sum;
     }
 
+    public static int testPair(int[] a, int[] b, int n) {
+        int sum = 0;
+        for (int i = 0; i < n; i++) sum += a[i] * b[i];
+        return sum;
+    }
+
     public static int testWalk(Node node, int[] a, int k) {
         int sum = 0;
         while (node != null) {
@@ -106,25 +112,48 @@ public class TestLoopCheckAnchors {
         Node unused = new Node(new Node(null, false), false);
         for (int i = 0; i < 20000; i++) {
             Asserts.assertEquals(testForward(a, 4), 17);
+            Asserts.assertEquals(testPair(a, a, 4), 87);
             Asserts.assertEquals(testWalk(hot, a, 1), 6);
             Asserts.assertEquals(testEffects(a, 4), 17);
             Asserts.assertEquals(testPrefix(a, 4), 21);
         }
         checkCompiled("testForward", int[].class, int.class);
+        checkCompiled("testPair", int[].class, int[].class, int.class);
         checkCompiled("testWalk", Node.class, int[].class, int.class);
         checkCompiled("testEffects", int[].class, int.class);
         checkCompiled("testPrefix", int[].class, int.class);
-        // Fail speculative entry predicates without executing a Java access.
         Method forward = TestLoopCheckAnchors.class.getDeclaredMethod(
                 "testForward", int[].class, int.class);
+        Method pair = TestLoopCheckAnchors.class.getDeclaredMethod(
+                "testPair", int[].class, int[].class, int.class);
+        Object forwardId = WB.getNMethod(forward, false)[3];
+        Object pairId = WB.getNMethod(pair, false)[3];
         int predicates = WB.getMethodTrapCount(forward, "profile_predicate");
+        int pairPredicates = WB.getMethodTrapCount(pair, "profile_predicate");
         Asserts.assertEquals(testForward(null, 0), 0);
+        Asserts.assertEquals(testForward(null, -1), 0);
+        Asserts.assertEquals(testPair(null, null, 0), 0);
+        Asserts.assertEquals(testPair(a, null, -1), 0);
+        Asserts.assertEquals(WB.getMethodTrapCount(forward, "profile_predicate"), predicates);
+        Asserts.assertEquals(WB.getMethodTrapCount(pair, "profile_predicate"), pairPredicates);
+        Asserts.assertTrue(WB.isMethodCompiled(forward) && forwardId.equals(WB.getNMethod(forward, false)[3]));
+        Asserts.assertTrue(WB.isMethodCompiled(pair) && pairId.equals(WB.getNMethod(pair, false)[3]));
+        try {
+            testPair(new int[0], null, 1);
+            throw new AssertionError("missing bounds exception");
+        } catch (ArrayIndexOutOfBoundsException expected) {
+            // The first access fails before the second array is dereferenced.
+        }
         // Peeling can place ordinary access checks before the remaining loop,
         // leaving no profitable checkpoint candidate. The no-peeling runs
         // isolate checkpoint recovery from that independent transformation.
         if (args[0].equals("recover")) {
+            try {
+                testForward(null, 1);
+                throw new AssertionError("missing null exception");
+            } catch (NullPointerException expected) { }
             Asserts.assertTrue(WB.getMethodTrapCount(forward, "profile_predicate") > predicates,
-                    "unused null array must exercise the entry checkpoint recovery");
+                    "first null access must exercise the entry checkpoint recovery");
             WB.enqueueMethodForCompilation(forward, 4);
             Asserts.assertTrue(WB.isMethodCompiled(forward));
         }

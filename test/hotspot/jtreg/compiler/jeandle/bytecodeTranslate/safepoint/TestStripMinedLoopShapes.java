@@ -35,7 +35,6 @@
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.regex.Pattern;
 
 import compiler.jeandle.utils.IRDumpParser;
 import jdk.test.lib.Asserts;
@@ -385,14 +384,7 @@ public class TestStripMinedLoopShapes {
         assertMined(output, "decreasingArray");
         String down = IRDumpParser.extractNthSection(
             output, "After", "SafepointPollElimination", suffix("decreasingArray"), 1);
-        Asserts.assertEquals(IRDumpParser.countPolls(down), 2,
-            "decreasingArray should retain the outer and return polls");
-        // The post-tested outer latch polls before its conditional backedge.
-        String latch = "(?m)^([-\\w.]+)\\.outer\\.latch:.*\\R(?:^ +.*\\R)*?^ +"
-                + Pattern.quote(IRDumpParser.POLL_CALL)
-                + " #\\d+.*\\R^ +br i1 %outer.cond, label %\\1\\.outer,";
-        Asserts.assertTrue(Pattern.compile(latch).matcher(down).find(),
-            "decreasingArray should poll on the conditional outer backedge");
+        IRDumpParser.assertOuterPolls(down, "decreasingArray", false);
         IRDumpParser.assertNotContains(down, "batch.tick",
             "decreasingArray should reuse the decreasing induction");
         assertMined(output, "arrayLength");

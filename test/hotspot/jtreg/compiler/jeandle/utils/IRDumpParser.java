@@ -137,10 +137,20 @@ public class IRDumpParser {
 
     /** Require a marked outer backedge poll and a separate poll on return. */
     public static void assertOuterPolls(String ir, String method, boolean budget) {
-        String header = budget ? ".batch" : ".outer";
-        String latch = budget ? ".poll" : ".latch";
-        assertPollBlocks(ir, method, "([-\\w.]+)" + Pattern.quote(header + latch),
-                "br label %\\1" + Pattern.quote(header), true);
+        String header = "[-\\w.]+\\.batch";
+        if (!budget) {
+            // Only the continuing edge enters the poll block. Require the
+            // latch, poll and backedge target to belong to the same loop.
+            var latch = Pattern.compile("(?m)^([-\\w.]+\\.outer)\\.latch:.*\\R(?:^ +.*\\R)*?"
+                    + "^ +br i1 %outer\\.cond, label %\\1\\.poll, label %([-\\w.]+)").matcher(ir);
+            Asserts.assertTrue(latch.find(), method + ": missing poll on loop backedge");
+            String outer = latch.group(1);
+            Asserts.assertNotEquals(latch.group(2), outer, method + ": exit edge returns to the loop header");
+            Asserts.assertEquals(countOccurrences(ir, "label %" + outer + ".poll"), 1,
+                    method + ": only the continuing edge should enter the poll block");
+            header = Pattern.quote(outer);
+        }
+        assertPollBlocks(ir, method, "(" + header + ")\\.poll", "br label %\\1", true);
     }
 
     /** The wrapping branch must poll before branching back to its loop header. */

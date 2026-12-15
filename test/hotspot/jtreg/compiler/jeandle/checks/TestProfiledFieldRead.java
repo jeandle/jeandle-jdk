@@ -90,6 +90,15 @@ public class TestProfiledFieldRead {
         return field(cell);
     }
 
+    static int otherField(Cell cell) {
+        return cell.other;
+    }
+
+    static int directGetterPair(Cell cell) {
+        effects++;
+        return field(cell) + otherField(cell);
+    }
+
     static int handle(Cell cell) throws Throwable {
         effects++;
         return (int) READ.invokeExact(cell);
@@ -113,6 +122,7 @@ public class TestProfiledFieldRead {
         return switch (name) {
             case "direct" -> direct(cell);
             case "directPair" -> directPair(cell);
+            case "directGetterPair" -> directGetterPair(cell);
             case "handle" -> handle(cell);
             case "handlePair" -> handlePair(cell);
             default -> throw new AssertionError(name);
@@ -126,7 +136,7 @@ public class TestProfiledFieldRead {
             throw new AssertionError("missing NullPointerException");
         } catch (NullPointerException expected) {
             var trace = expected.getStackTrace();
-            Asserts.assertEquals(trace[0].getMethodName(), name.startsWith("handle") ? name : name.equals("direct") ? "field" : "fields");
+            Asserts.assertEquals(trace[0].getMethodName(), name.startsWith("handle") ? name : name.equals("directPair") ? "fields" : "field");
             Asserts.assertEquals(trace[1].getMethodName(), name.startsWith("handle") ? "invoke" : name);
             Asserts.assertEquals(effects, before + 1, "the store before the call must not be replayed");
         }
@@ -190,6 +200,10 @@ public class TestProfiledFieldRead {
         String before = section(dump, "IR Dump Before CheckPreparation on " + root, "\n}");
         Asserts.assertTrue(before.contains("@jeandle.argument.null.profile(ptr addrspace(1) %0, i1 true)"),
                 "inlined NeverNull profile on the field base");
+        if (name.equals("directGetterPair")) {
+            Asserts.assertEQ(before.lines().filter(line -> line.contains("@jeandle.argument.null.profile(")).count(),
+                    2L, "both inlined getters supplied an argument profile");
+        }
         Method method = TestProfiledFieldRead.class.getDeclaredMethod(name, Cell.class);
         FileCheck optimized = new FileCheck(dir.toString(), method, true, 0);
         optimized.selectFunction("define .*" + Pattern.quote(root));
@@ -266,6 +280,9 @@ public class TestProfiledFieldRead {
             run(args[0] + "Pair", true, false);
             if (args[0].equals("handle")) {
                 run(args[0], true, true);
+            } else {
+                run("directGetterPair", true, false);
+                run("directGetterPair", false, false);
             }
         }
     }

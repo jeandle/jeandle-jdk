@@ -338,26 +338,30 @@ public class TestLoopAnchorPEATransparency {
 
         static void recovery(boolean anchors) throws Exception {
             int[] array = {2, 3, 5, 7};
-            for (int i = 0; i < 1000; i++) require(testVirtualRecovery(array, 4, 11) == 40, "training semantics");
+            for (int i = 0; i < 1000; i++) require(testVirtualRecovery(array, 4, 11) == 38, "training semantics");
             Method method = Child.class.getDeclaredMethod(RECOVERY, int[].class, int.class, int.class);
             compile(method, 0);
-            require(testVirtualRecovery(array, 4, 11) == 40, "installed recovery semantics");
+            require(testVirtualRecovery(array, 4, 11) == 38, "installed recovery semantics");
             int before = WB.getMethodTrapCount(method, "profile_predicate");
             WB.fullGC();
-            require(testVirtualRecovery(null, 0, 11) == 23, "virtual object, array, and monitor recover before unused access");
+            require(testVirtualRecovery(null, 0, 11) == 23, "unused access preserves virtual state");
+            require(WB.getMethodTrapCount(method, "profile_predicate") == before, "zero trips skip entry checks");
+            // A conditional access can fail its speculative predicate without
+            // triggering a Java null exception and making the check hot.
+            require(testVirtualRecovery(null, 1, 11) == 23, "recover virtual object, array, and monitor");
             int recorded = WB.getMethodTrapCount(method, "profile_predicate");
             require(anchors ? recorded > before : recorded == before, "actual predicate feedback " + before + " -> " + recorded);
             compile(method, 1);
             for (int i = 0; i < 3; i++) {
                 require(testVirtualRecovery(null, 0, 11) == 23, "closed unused-null semantics");
-                require(testVirtualRecovery(array, 4, 11) == 40, "closed valid semantics");
+                require(testVirtualRecovery(array, 4, 11) == 38, "closed valid semantics");
             }
             require(WB.getMethodTrapCount(method, "profile_predicate") == recorded, "closed permission never repeats predicate");
             try {
-                testVirtualRecovery(null, 1, 11);
+                testVirtualRecovery(null, 2, 11);
                 throw new AssertionError("missing NPE for actual Java access");
             } catch (NullPointerException expected) { }
-            require(testVirtualRecovery(array, 4, 11) == 40, "monitor semantics after exception");
+            require(testVirtualRecovery(array, 4, 11) == 38, "monitor semantics after exception");
             require(WB.getMethodTrapCount(method, "profile_predicate") == recorded, "NPE does not reopen anchor");
             System.out.println("PEA_EXECUTED recovery");
         }
@@ -366,7 +370,9 @@ public class TestLoopAnchorPEATransparency {
             Cell cell = new Cell();
             int[] local = {seed, seed + 1};
             synchronized (cell) {
-                for (int i = 0; i < n; i++) cell.value += external[i];
+                for (int i = 0; i < n; i++) {
+                    if (i != 0) cell.value += external[i];
+                }
                 return cell.value + local[0] + local[1];
             }
         }

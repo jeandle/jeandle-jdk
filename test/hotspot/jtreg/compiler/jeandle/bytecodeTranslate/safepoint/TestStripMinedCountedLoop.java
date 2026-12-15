@@ -73,7 +73,7 @@ public class TestStripMinedCountedLoop {
     private static final String TRACE_OPTIONS =
         "--debug-only=safepoint-poll-elimination,safepoint-strip-mining";
 
-    // The relocated outer-latch poll carries the "jeandle.strip-mined-poll"
+    // The relocated outer backedge poll carries the "jeandle.strip-mined-poll"
     // call-site attribute. Function-scope IR dumps print call-site attribute
     // groups as "#N" (the group definition is module-level and not printed), so
     // the marked poll is recognizable as a "#"-suffixed poll call.
@@ -337,17 +337,25 @@ public class TestStripMinedCountedLoop {
         IRDumpParser.assertContains(wrapped, "llvm.smin",
             suffix + ": outer batch limit must be clamped with an SCEV-friendly min");
         IRDumpParser.assertContains(wrapped, MARKED_POLL,
-            suffix + ": poll relocated to the outer latch must carry the strip-mined-poll marker");
+            suffix + ": poll relocated to the outer backedge must carry the strip-mined-poll marker");
         String after = pollElimAfter(out, suffix, 1);
         IRDumpParser.assertOuterPolls(after, suffix, false);
         // Move the marked poll to the inner header without changing the count.
         String poll = after.lines().filter(line -> line.contains(MARKED_POLL)).findFirst().orElseThrow();
         String misplaced = after.replace(poll, "").replaceFirst(
                 "(?m)^(bci_\\d+:.*\\n)", "$1" + java.util.regex.Matcher.quoteReplacement(poll + "\n"));
-        Asserts.assertEquals(IRDumpParser.countPolls(misplaced), 2);
+        assertInvalidBackedge(misplaced, suffix);
+        // Keep the marked block intact but bypass it on the continuing edge.
+        String bypassed = after.replaceFirst(
+                "(br i1 %outer\\.cond, label %[-\\w.]+\\.outer)\\.poll,", "$1,");
+        assertInvalidBackedge(bypassed, suffix);
+    }
+
+    private static void assertInvalidBackedge(String ir, String suffix) {
+        Asserts.assertEquals(IRDumpParser.countPolls(ir), 2);
         try {
-            IRDumpParser.assertOuterPolls(misplaced, suffix, false);
-            throw new AssertionError("poll outside the outer latch accepted");
+            IRDumpParser.assertOuterPolls(ir, suffix, false);
+            throw new AssertionError("missing outer backedge poll accepted");
         } catch (RuntimeException expected) {
             Asserts.assertTrue(expected.getMessage().contains("missing poll on loop backedge"));
         }
@@ -401,7 +409,7 @@ public class TestStripMinedCountedLoop {
         Asserts.assertNotNull(wrapped,
             suffix + ": 1001 iterations must exceed the 1000-iteration budget");
         IRDumpParser.assertContains(wrapped, MARKED_POLL,
-            suffix + ": the over-budget loop must retain outer-latch coverage");
+            suffix + ": the over-budget loop must retain outer backedge coverage");
         IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
     }
 
@@ -438,7 +446,7 @@ public class TestStripMinedCountedLoop {
     // =========================================================================
     // countedDecreasing: scalar loop canonicalization proves the decrement
     // cannot wrap. Strip mining clamps the inclusive lower bound directly;
-    // only the outer-latch and return polls remain.
+    // only the outer backedge and return polls remain.
     // =========================================================================
 
     private static void checkCountedDecreasingStructural(String out) {
@@ -471,7 +479,7 @@ public class TestStripMinedCountedLoop {
         String wrapped = findStripMiningAfter(out, suffix, ".outer.latch");
         Asserts.assertNotNull(wrapped, suffix + ": expected a strip-mined (.outer.latch) loop nest");
         IRDumpParser.assertContains(wrapped, MARKED_POLL,
-            suffix + ": poll relocated to the outer latch must carry the strip-mined-poll marker");
+            suffix + ": poll relocated to the outer backedge must carry the strip-mined-poll marker");
         IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
     }
 

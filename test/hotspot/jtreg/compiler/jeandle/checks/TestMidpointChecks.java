@@ -58,6 +58,11 @@ public class TestMidpointChecks {
         return array[low + ((high - low) >>> 1)];
     }
 
+    public static int testExclusive(int[] array, int low, int high) {
+        if (low < 0 || low >= high || high > array.length) return SKIP;
+        return array[(low + high) >>> 1];
+    }
+
     public static int testBinary(int[] array, int key) {
         int low = 0;
         int high = array.length - 1;
@@ -117,6 +122,7 @@ public class TestMidpointChecks {
                 int high = a.length - 1;
                 testSingle(a, low, high);
                 testDifference(a, low, high);
+                testExclusive(a, low, a.length + (i & 1));
                 testBinary(a, i % (37 * 1010));
             }
         } finally {
@@ -125,7 +131,8 @@ public class TestMidpointChecks {
         Method[] methods = {
             TestMidpointChecks.class.getDeclaredMethod("testSingle", int[].class, int.class, int.class),
             TestMidpointChecks.class.getDeclaredMethod("testDifference", int[].class, int.class, int.class),
-            TestMidpointChecks.class.getDeclaredMethod("testBinary", int[].class, int.class)
+            TestMidpointChecks.class.getDeclaredMethod("testBinary", int[].class, int.class),
+            TestMidpointChecks.class.getDeclaredMethod("testExclusive", int[].class, int.class, int.class)
         };
         Object[][] initial = new Object[methods.length][];
         for (int i = 0; i < methods.length; ++i) {
@@ -141,6 +148,9 @@ public class TestMidpointChecks {
                         : a[(int) (((long) low + high) / 2)];
                 check(testSingle(a, low, high) == expected, "single " + a.length);
                 check(testDifference(a, low, high) == expected, "difference " + a.length);
+                int exclusive = low < 0 || low >= high || high > a.length ? SKIP
+                        : a[(int) (((long) low + high) / 2)];
+                check(testExclusive(a, low, high) == exclusive, "exclusive " + a.length);
                 ++cases;
             }
             for (int key : new int[] {Integer.MIN_VALUE, -1, 0, 11, 12, 48,
@@ -158,6 +168,8 @@ public class TestMidpointChecks {
         }
         assertGuardedBoundsEliminated(methods[0]);
         assertGuardedBoundsEliminated(methods[1]);
+        assertGuardedBoundsEliminated(methods[3]);
+        check(testExclusive(null, 1, 1) == SKIP, "empty interval");
         check(testSingle(null, -1, 1) == SKIP, "unused null");
         check(testDifference(null, 2, 1) == SKIP, "unused difference null");
         try { testSingle(null, 0, 0); throw new AssertionError("missing single null"); }
