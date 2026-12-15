@@ -182,7 +182,9 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
       llvm::jeandle::Attribute::JavaMethod,
       std::to_string(reinterpret_cast<uintptr_t>(method))));
 
-  if (!is_osr_entry) {
+  if (is_osr_entry) {
+    func->addFnAttr(llvm::jeandle::Attribute::OSREntry);
+  } else {
     // Java arguments contain concrete values, including nullable references.
     for (unsigned i = 0; i < func->arg_size(); i++) {
       func->addParamAttr(i, llvm::Attribute::NoUndef);

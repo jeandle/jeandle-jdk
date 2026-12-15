@@ -147,10 +147,10 @@ ProfilePtrKind JeandleProfile::argument_null_kind_at(int bci, const ciTypeStackS
       has_too_many_recompiles(bci, reason) ? ProfileMaybeNull : kind;
 }
 
-ciKlass* JeandleProfile::instanceof_klass_at(int bci) const {
+JeandleProfile::TypeCheckProfile JeandleProfile::type_check_at(int bci) const {
   if (!ProfileDynamicTypes || !UseTypeProfile || !TypeProfileCasts ||
       !ProfileTraps || !UseInterpreter || !is_mature()) {
-    return nullptr;
+    return {};
   }
 
   // Type checks use ReceiverTypeData too. A negative counter records
@@ -158,15 +158,22 @@ ciKlass* JeandleProfile::instanceof_klass_at(int bci) const {
   ciCallProfile profile = _method->call_profile_at_bci(bci);
   if (profile.morphism() != 1 || !profile.has_receiver(0) ||
       profile.count() <= 0 || profile.receiver_count(0) <= 0) {
-    return nullptr;
+    return {};
   }
   ciKlass* receiver = profile.receiver(0);
   const auto reason = Deoptimization::Reason_class_check;
   if (!receiver->is_loaded() || has_trap_at(bci, reason) ||
       has_too_many_traps(reason) || has_too_many_recompiles(bci, reason)) {
-    return nullptr;
+    return {};
   }
-  return receiver;
+
+  // A clear null bit is meaningful only after observing a receiver.
+  ciProfileData* data = _mdo->bci_to_data(bci);
+  const auto null_reason = Deoptimization::Reason_null_check;
+  bool never_null = UncommonNullCast && data != nullptr && data->is_BitData() &&
+                    !data->as_BitData()->null_seen() && !has_trap_at(bci, null_reason) &&
+                    !has_too_many_traps(null_reason) && !has_too_many_recompiles(bci, null_reason);
+  return {receiver, never_null};
 }
 
 static ciMethod* resolve_profile_virtual_target(ciMethod* caller,

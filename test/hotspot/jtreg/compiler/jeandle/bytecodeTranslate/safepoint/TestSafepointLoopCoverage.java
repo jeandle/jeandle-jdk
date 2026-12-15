@@ -53,7 +53,8 @@ public class TestSafepointLoopCoverage {
 
     private static final String[] SCENARIOS = {
         "unconditionalCall", "conditionalCall", "allocationOnly",
-        "callsOnBothBranches", "multipleBackedges", "nestedDoWhileCall"
+        "callsOnBothBranches", "multipleBackedges", "nestedDoWhileCall",
+        "fieldLimit", "volatileLimit", "aliasedLimit"
     };
 
     private static volatile int callSink;
@@ -132,6 +133,37 @@ public class TestSafepointLoopCoverage {
         return sum;
     }
 
+    static final class Scan {
+        int[] values = new int[N];
+        int limit = N;
+        volatile int orderedLimit = N;
+    }
+
+    static int fieldLimit(Scan scan) {
+        int sum = 0;
+        for (int i = 0; i < scan.limit; i++) {
+            sum += scan.values[i];
+        }
+        return sum;
+    }
+
+    static int volatileLimit(Scan scan) {
+        int sum = 0;
+        for (int i = 0; i < scan.orderedLimit; i++) {
+            sum += scan.values[i];
+        }
+        return sum;
+    }
+
+    static int aliasedLimit(Scan scan, Scan other) {
+        int sum = 0;
+        for (int i = 0; i < scan.limit; i++) {
+            sum += scan.values[i];
+            other.limit = N / 2;
+        }
+        return sum;
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length != 1) {
             throw new IllegalArgumentException("expected one mode argument");
@@ -151,6 +183,13 @@ public class TestSafepointLoopCoverage {
         System.out.println("RESULT callsOnBothBranches " + callsOnBothBranches(N, 1));
         System.out.println("RESULT multipleBackedges " + multipleBackedges(N, 1));
         System.out.println("RESULT nestedDoWhileCall " + nestedDoWhileCall(101, 3, 1));
+        Scan scan = new Scan();
+        for (int i = 0; i < N; i++) {
+            scan.values[i] = i;
+        }
+        System.out.println("RESULT fieldLimit " + fieldLimit(scan));
+        System.out.println("RESULT volatileLimit " + volatileLimit(scan));
+        System.out.println("RESULT aliasedLimit " + aliasedLimit(scan, scan));
     }
 
     private static OutputAnalyzer runChild(String llvmOptions) throws Exception {
@@ -193,6 +232,9 @@ public class TestSafepointLoopCoverage {
         expected.put("callsOnBothBranches", branchCalls);
         expected.put("multipleBackedges", arithmetic);
         expected.put("nestedDoWhileCall", nested);
+        expected.put("fieldLimit", arithmetic);
+        expected.put("volatileLimit", arithmetic);
+        expected.put("aliasedLimit", N / 2 * (N / 2 - 1) / 2);
         for (Map.Entry<String, Integer> entry : expected.entrySet()) {
             String prefix = "RESULT " + entry.getKey() + " ";
             Asserts.assertTrue(stdout.contains(prefix + entry.getValue()),
@@ -224,6 +266,9 @@ public class TestSafepointLoopCoverage {
         assertEarlyPolls(output, "callsOnBothBranches", 1);
         assertEarlyPolls(output, "multipleBackedges", 3);
         assertEarlyPolls(output, "nestedDoWhileCall", 1);
+        assertEarlyPolls(output, "fieldLimit", 1);
+        assertEarlyPolls(output, "volatileLimit", 2);
+        assertEarlyPolls(output, "aliasedLimit", 2);
     }
 
     private static void assertTrace(String output, String method, String needle) {
@@ -244,5 +289,8 @@ public class TestSafepointLoopCoverage {
         assertTrace(output, "callsOnBothBranches", "retained-poll-cut (kept 0 of 1)");
         assertTrace(output, "multipleBackedges", "retained-poll-cut (kept 2 of 2)");
         assertTrace(output, "nestedDoWhileCall", "retained-poll-cut (kept 0 of 1)");
+        assertTrace(output, "fieldLimit", "retained-poll-cut (kept 0 of 1)");
+        assertTrace(output, "volatileLimit", "retained-poll-cut (kept 1 of 1)");
+        assertTrace(output, "aliasedLimit", "retained-poll-cut (kept 1 of 1)");
     }
 }

@@ -80,7 +80,11 @@ class JeandleProfile : public StackObj {
   ProfilePtrKind argument_null_kind_at(int bci, const ciTypeStackSlotEntries* args, int index) const;
 
   // A unique observed type justifies an exact class guard, not a type fact.
-  ciKlass* instanceof_klass_at(int bci) const;
+  struct TypeCheckProfile {
+    ciKlass* receiver;
+    bool never_null;
+  };
+  TypeCheckProfile type_check_at(int bci) const;
 
   // Single JDK-side entry point for receiver profile maturity, morphism,
   // target resolution, and speculative trap gating.

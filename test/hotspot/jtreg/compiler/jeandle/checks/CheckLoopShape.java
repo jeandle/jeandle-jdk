@@ -162,11 +162,14 @@ final class CheckLoopShape {
         for (String guard : reachable(entry, null, edges)) {
             if (!guard.contains(".affine.check")) continue;
             List<String> successors = edges.get(guard);
-            if (successors.size() != 2 || !successors.get(1).contains(".affine.slow")) continue;
+            if (successors.size() != 2) continue;
+            // Simplifying the guard can invert the comparison and swap its successors.
+            boolean slowFirst = successors.get(0).contains(".affine.slow");
+            if (slowFirst == successors.get(1).contains(".affine.slow")) continue;
             // A surrounding loop can revisit the guard on its next iteration.
             // Compare the two regions only up to that next version decision.
-            Set<String> fast = reachable(successors.get(0), guard, edges);
-            Set<String> slow = reachable(successors.get(1), guard, edges);
+            Set<String> fast = reachable(successors.get(slowFirst ? 1 : 0), guard, edges);
+            Set<String> slow = reachable(successors.get(slowFirst ? 0 : 1), guard, edges);
             Set<String> fastOnly = new HashSet<>(fast);
             fastOnly.removeAll(slow);
             Set<String> slowOnly = new HashSet<>(slow);

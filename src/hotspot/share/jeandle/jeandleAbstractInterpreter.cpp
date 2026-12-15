@@ -51,6 +51,7 @@
 #include "ci/ciSymbols.hpp"
 #include "ci/ciTypeFlow.hpp"
 #include "oops/arrayOop.hpp"
+#include "oops/klass.hpp"
 #include "classfile/javaClasses.hpp"
 #include "code/oopRecorder.hpp"
 #include "compiler/compilerDirectives.hpp"
@@ -2653,6 +2654,56 @@ void JeandleAbstractInterpreter::shift_op(BasicType type, Bytecodes::Code code) 
   }
 }
 
+bool JeandleAbstractInterpreter::guard_profiled_type(llvm::Value* obj, ciKlass* target) {
+  if (llvm::isa<llvm::Constant>(obj) || _bytecodes.is_unresolved_klass() ||
+      target == ciEnv::current()->Object_klass() || is_effectively_final(target)) {
+    return false;
+  }
+
+  JeandleProfile::TypeCheckProfile profile = _profile.type_check_at(_bytecodes.cur_bci());
+  if (profile.receiver == nullptr) {
+    return false;
+  }
+  if (_bytecodes.cur_bc() == Bytecodes::_checkcast) {
+    // Primary supers already have a fixed-offset test. Replace a secondary
+    // lookup only if the exact class proves that the cast must succeed.
+    const juint secondary_offset = in_bytes(Klass::secondary_super_cache_offset());
+    if (target->super_check_offset() != secondary_offset || !profile.receiver->is_subtype_of(target)) {
+      return false;
+    }
+  }
+
+  // The profiled class may be loaded by an unrelated loader. Keep the
+  // embedded pointer visible to nmethod unloading even after folding.
+  Metadata* encoding = profile.receiver->constant_encoding();
+  ciEnv::current()->oop_recorder()->find_index(encoding);
+  auto* klass_type = llvm::PointerType::get(*_context, llvm::jeandle::AddrSpace::CHeapAddrSpace);
+  llvm::Value* expected = _ir_builder.CreateIntToPtr(_ir_builder.getInt64((intptr_t)encoding), klass_type);
+  auto* guard = llvm::BasicBlock::Create(*_context, "type_guard", _llvm_func);
+  auto* miss = llvm::BasicBlock::Create(*_context, "type_miss", _llvm_func);
+  auto* pass = llvm::BasicBlock::Create(*_context, "type_pass", _llvm_func);
+  if (profile.never_null) {
+    // Null is legal for both bytecodes. Keep this guard cold so it always
+    // deoptimizes to the original state and can never throw a fast NPE.
+    auto* unexpected_null = llvm::BasicBlock::Create(*_context, "type_null", _llvm_func);
+    create_check_branch(_ir_builder.CreateIsNotNull(obj), guard, unexpected_null,
+                        Deoptimization::Reason_null_check, false /* hot */, false /* allow_widen */);
+  } else {
+    _ir_builder.CreateCondBr(_ir_builder.CreateIsNull(obj), pass, guard);
+  }
+
+  _ir_builder.SetInsertPoint(guard);
+  auto* actual = call_java_op("jeandle.load_klass", {obj});
+  auto* exact = call_java_op("jeandle.check_exact_klass", {expected, actual});
+  _ir_builder.CreateCondBr(exact, pass, miss);
+  // A different class may still satisfy the target. Reexecute the bytecode
+  // with its original operand stack and let the interpreter decide.
+  uncommon_trap(Deoptimization::Reason_class_check, Deoptimization::Action_maybe_recompile, miss);
+  _ir_builder.SetInsertPoint(pass);
+  _block->set_tail_llvm_block(pass);
+  return true;
+}
+
 void JeandleAbstractInterpreter::checkcast() {
   llvm::Value* obj = _jvm->raw_peek().value();
 
@@ -2661,6 +2712,10 @@ void JeandleAbstractInterpreter::checkcast() {
 
   if (!will_link) {
     null_assert(obj);
+    return;
+  }
+
+  if (guard_profiled_type(obj, ci_super_klass)) {
     return;
   }
 
@@ -2702,30 +2757,7 @@ void JeandleAbstractInterpreter::instanceof(int klass_index) {
   }
 
   llvm::PointerType* klass_type = llvm::PointerType::get(*_context, llvm::jeandle::AddrSpace::CHeapAddrSpace);
-  if (!llvm::isa<llvm::Constant>(obj) && !_bytecodes.is_unresolved_klass() &&
-      ci_super_klass != ciEnv::current()->Object_klass() && !is_effectively_final(ci_super_klass)) {
-    ciKlass* receiver = _profile.instanceof_klass_at(_bytecodes.cur_bci());
-    if (receiver != nullptr) {
-      // The profiled class may be loaded by an unrelated loader. Keep the
-      // embedded pointer visible to nmethod unloading even after folding.
-      Metadata* encoding = receiver->constant_encoding();
-      ciEnv::current()->oop_recorder()->find_index(encoding);
-      llvm::Value* expected = _ir_builder.CreateIntToPtr(_ir_builder.getInt64((intptr_t)encoding), klass_type);
-      auto* guard = llvm::BasicBlock::Create(*_context, "instanceof_guard", _llvm_func);
-      auto* miss = llvm::BasicBlock::Create(*_context, "instanceof_miss", _llvm_func);
-      auto* check = llvm::BasicBlock::Create(*_context, "instanceof_check", _llvm_func);
-      _ir_builder.CreateCondBr(_ir_builder.CreateIsNull(obj), check, guard);
-      _ir_builder.SetInsertPoint(guard);
-      auto* actual = call_java_op("jeandle.load_klass", {obj});
-      auto* exact = call_java_op("jeandle.check_exact_klass", {expected, actual});
-      _ir_builder.CreateCondBr(exact, check, miss);
-
-      // Reexecute at the instanceof BCI with its original operand stack.
-      uncommon_trap(Deoptimization::Reason_class_check, Deoptimization::Action_maybe_recompile, miss);
-      _ir_builder.SetInsertPoint(check);
-      _block->set_tail_llvm_block(check);
-    }
-  }
+  guard_profiled_type(obj, ci_super_klass);
   _jvm->apop();
 
   Klass* super_klass = (Klass*)(ci_super_klass->constant_encoding());
