@@ -99,6 +99,9 @@ class JeandleProfile : public StackObj {
   };
   BranchCounts branch_at(int bci) const;
 
+  // Estimated visits to a loop anchor's branch or invoke resume bytecode.
+  uint64_t loop_check_count_at(int bci) const;
+
   // Per-case + default execution counts for a tableswitch/lookupswitch.
   // case_counts holds one count per case in bytecode order.
   struct SwitchCounts {

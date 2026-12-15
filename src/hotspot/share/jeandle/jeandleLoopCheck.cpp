@@ -273,11 +273,10 @@ void JeandleAbstractInterpreter::prepare_loop_check_entries() {
   log_debug(jeandle)("loop anchor candidates=%u selected=%u", unsigned(_loop_check_entries.size()),
                      MIN2(unsigned(_loop_check_entries.size()), max_entries));
   if (_loop_check_entries.size() > max_entries) {
-    // Only ranking needs branch counts. Trap eligibility is needed even for
+    // Only ranking needs execution counts. Trap eligibility is needed even for
     // discarded candidates because a closed region must block absorption.
     for (LoopCheckEntry& candidate : _loop_check_entries) {
-      auto counts = _profile.branch_at(candidate.resume_bci);
-      candidate.count = counts.valid ? uint64_t(counts.taken) + counts.not_taken : 0;
+      candidate.count = _profile.loop_check_count_at(candidate.resume_bci);
     }
     for (unsigned i = 0; i < max_entries; i++) {
       unsigned best = i;

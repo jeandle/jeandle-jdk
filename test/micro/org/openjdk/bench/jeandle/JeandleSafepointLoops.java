@@ -33,6 +33,7 @@ public class JeandleSafepointLoops {
     private int[] values;
     private int[] output;
     private int seed;
+    private int bias;
 
     @Setup
     public void setup() {
@@ -42,6 +43,18 @@ public class JeandleSafepointLoops {
         for (int i = 0; i < size; i++) {
             values[i] = (i * 17 + 3) | 1;
         }
+        bias = 0x5678abcd;
+        int paired = 0;
+        for (int i = 0; i < size; i += 2) {
+            paired ^= i;
+            if (i + 1 < size) paired += bias ^ (i + 1);
+        }
+        JeandleBenchmarkSupport.check(alternatingKernel(this, size) == paired, "alternating loop");
+        int strideSum = 0;
+        for (int i = 0; i < size; i++) {
+            if (i % 3 == 1) strideSum += values[i];
+        }
+        JeandleBenchmarkSupport.check(strideThreeKernel(values, size) == strideSum, "stride three");
         long sum = 0;
         long irregular = 0;
         long nested = 0;
@@ -78,6 +91,28 @@ public class JeandleSafepointLoops {
             JeandleBenchmarkSupport.check(output[i] == ((values[i] * 7) ^ (values[i] >>> 3)),
                                           "vector loop");
         }
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    static int alternatingKernel(JeandleSafepointLoops state, int limit) {
+        int sum = 0;
+        for (int i = 0; i < limit; i++) {
+            if ((i & 1) != 0) {
+                sum += state.bias ^ i;
+            } else {
+                sum ^= i;
+            }
+        }
+        return sum;
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    static int strideThreeKernel(int[] values, int limit) {
+        int sum = 0;
+        for (int i = 1; i < limit; i += 3) {
+            sum += values[i];
+        }
+        return sum;
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
@@ -179,6 +214,8 @@ public class JeandleSafepointLoops {
         return output[output.length - 1];
     }
 
+    @Benchmark public int alternating() { return alternatingKernel(this, size); }
+    @Benchmark public int strideThree() { return strideThreeKernel(values, size); }
     @Benchmark public long counted() { return countedKernel(values); }
     @Benchmark public int boundedStride() { return boundedStrideKernel(size, seed++); }
     @Benchmark public long widened() { return widenedKernel(values, size); }

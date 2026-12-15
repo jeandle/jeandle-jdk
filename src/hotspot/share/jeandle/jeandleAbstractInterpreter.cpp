@@ -2663,27 +2663,32 @@ void JeandleAbstractInterpreter::shift_op(BasicType type, Bytecodes::Code code) 
   }
 }
 
-static bool is_type_check_known(llvm::Value* obj, ciKlass* target) {
+enum class StaticTypeCheck { Unknown, Subtype, Incompatible };
+
+static StaticTypeCheck static_type_check(llvm::Value* obj, ciKlass* target) {
   // Loop PHIs may still lack backedges while parsing. Query only direct
   // producers, looking through the decoding cast on a compressed field load.
   // OSR locals and unverified interface declarations carry no class fact.
   if (auto* cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(obj)) {
     if (!llvm::jeandle::isOopCast(cast->getSrcTy(), cast->getDestTy())) {
-      return false;
+      return StaticTypeCheck::Unknown;
     }
     obj = cast->getOperand(0);
   }
   if (!llvm::isa<llvm::Argument, llvm::LoadInst, llvm::CallBase>(obj) ||
       llvm::jeandle::getJavaIdentityInput(obj) != nullptr) {
-    return false;
+    return StaticTypeCheck::Unknown;
   }
   auto type = llvm::jeandle::getJavaType(obj, nullptr, nullptr, nullptr);
   if (!type.isKnown()) {
-    return false;
+    return StaticTypeCheck::Unknown;
   }
   uintptr_t super = reinterpret_cast<uintptr_t>(target->constant_encoding());
-  return JeandleVMCallback::is_subtype(type.Klass, super) ||
-         llvm::jeandle::areKlassesIncompatible(type.Klass, type.Exact, super);
+  if (JeandleVMCallback::is_subtype(type.Klass, super)) {
+    return StaticTypeCheck::Subtype;
+  }
+  return llvm::jeandle::areKlassesIncompatible(type.Klass, type.Exact, super)
+      ? StaticTypeCheck::Incompatible : StaticTypeCheck::Unknown;
 }
 
 bool JeandleAbstractInterpreter::guard_profiled_type(llvm::Value* obj, ciKlass* target) {
@@ -2696,13 +2701,21 @@ bool JeandleAbstractInterpreter::guard_profiled_type(llvm::Value* obj, ciKlass* 
   if (profile.receiver == nullptr) {
     return false;
   }
-  if (_bytecodes.cur_bc() == Bytecodes::_checkcast) {
+  bool is_checkcast = _bytecodes.cur_bc() == Bytecodes::_checkcast;
+  if (is_checkcast) {
     // Primary supers already have a fixed-offset test. Replace a secondary
     // lookup only if the exact class proves that the cast must succeed.
     const juint secondary_offset = in_bytes(Klass::secondary_super_cache_offset());
     if (target->super_check_offset() != secondary_offset || !profile.receiver->is_subtype_of(target)) {
       return false;
     }
+  }
+
+  // Static types describe non-null values. A cast to a known supertype
+  // preserves the operand for both null and non-null inputs.
+  StaticTypeCheck result = static_type_check(obj, target);
+  if (is_checkcast && result == StaticTypeCheck::Subtype) {
+    return true;
   }
 
   if (profile.never_null) {
@@ -2716,9 +2729,9 @@ bool JeandleAbstractInterpreter::guard_profiled_type(llvm::Value* obj, ciKlass* 
     _block->set_tail_llvm_block(guard);
   }
 
-  // Static types describe non-null values. Leave the ordinary type check
-  // to LLVM when an exact receiver cannot improve its result.
-  if (is_type_check_known(obj, target)) {
+  // Leave the ordinary type check to LLVM when an exact receiver cannot
+  // improve its result.
+  if (result != StaticTypeCheck::Unknown) {
     return false;
   }
 

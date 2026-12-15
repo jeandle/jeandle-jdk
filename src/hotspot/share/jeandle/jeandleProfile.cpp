@@ -324,6 +324,9 @@ static bool count_overflowed(uint c) {
   return c > (uint) max_jint;
 }
 
+// Keep branch and invoke counts comparable when ranking loop entries.
+static constexpr int min_profile_visits = 40;
+
 JeandleProfile::BranchCounts JeandleProfile::branch_at(int bci) const {
   BranchCounts result = {0, 0, false};
   if (!has_profile()) {
@@ -340,8 +343,22 @@ JeandleProfile::BranchCounts JeandleProfile::branch_at(int bci) const {
   result.not_taken = branch->not_taken();
   result.valid     = !(count_overflowed(result.taken) ||
                       count_overflowed(result.not_taken) ||
-                      result.taken + result.not_taken < 40);
+                      result.taken + result.not_taken < min_profile_visits);
   return result;
+}
+
+uint64_t JeandleProfile::loop_check_count_at(int bci) const {
+  if (!has_profile()) {
+    return 0;
+  }
+  if (Bytecodes::is_invoke(_method->java_code_at_bci(bci))) {
+    // CI includes the receiver rows in a virtual call's total. The base
+    // counter alone can be zero even at a hot monomorphic call.
+    int count = _method->call_profile_at_bci(bci).count();
+    return count >= min_profile_visits ? count : 0;
+  }
+  BranchCounts counts = branch_at(bci);
+  return counts.valid ? uint64_t(counts.taken) + counts.not_taken : 0;
 }
 
 JeandleProfile::SwitchCounts JeandleProfile::switch_at(int bci) const {

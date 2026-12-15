@@ -93,7 +93,7 @@ public class TestStripMiningDisabled {
         "countedIntRuntimeBound", "countedIntBelowExclusiveLimit",
         "countedIntAtExclusiveLimit", "countedConst5000", "fixedRecurrence", "arraySum",
         "countedLongRuntimeBound", "runtimeInclusive", "wrappingStride",
-        "shortCountdown", "largeStride", "nested", "notEqual"
+        "shortCountdown", "largeStride", "nested", "dynamicNest", "notEqual"
     };
 
     // =========================================================================
@@ -171,6 +171,12 @@ public class TestStripMiningDisabled {
     static int nested(int x) {
         for (int i = 0; i < 64; ++i)
             for (int j = 0; j < 64; ++j) x = (x * 31) ^ (i + j);
+        return x;
+    }
+
+    static int dynamicNest(int n, int x) {
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j) x = (x * 31) ^ (i + j);
         return x;
     }
 
@@ -256,6 +262,7 @@ public class TestStripMiningDisabled {
         System.out.println("RESULT shortCountdown " + shortCountdown(NL, SEED));
         System.out.println("RESULT largeStride " + largeStride(1L << 45, SEED));
         System.out.println("RESULT nested " + nested(SEED));
+        System.out.println("RESULT dynamicNest " + dynamicNest(64, SEED));
         System.out.println("RESULT notEqual " + notEqual(-7, 10000));
         System.out.println("RESULT notEqualWrap " + notEqual(Integer.MAX_VALUE - 1, Integer.MIN_VALUE));
         int start = Integer.MAX_VALUE - 3;
@@ -353,6 +360,7 @@ public class TestStripMiningDisabled {
         expected.put("shortCountdown", Long.toString(shortCountdown(NL, SEED)));
         expected.put("largeStride", Long.toString(largeStride(1L << 45, SEED)));
         expected.put("nested", Integer.toString(nested(SEED)));
+        expected.put("dynamicNest", Integer.toString(nested(SEED)));
         expected.put("notEqual", Integer.toString(notEqual(-7, 10000)));
         expected.put("notEqualWrap", Integer.toString(notEqual(Integer.MAX_VALUE - 1, Integer.MIN_VALUE)));
         expected.put("runtimeInclusiveSafe", "3");
@@ -407,6 +415,10 @@ public class TestStripMiningDisabled {
             Asserts.assertEquals(pollsInEarlyAfter(out, suffix), 1,
                 variant + " " + method + " needs only a return poll");
         }
+        String nest = CLASS + "_dynamicNest";
+        checkPipelineShape(out, nest, variant);
+        Asserts.assertEquals(pollsInEarlyAfter(out, nest), 2,
+            variant + " dynamic nest needs only the outer and return polls");
         String ne = CLASS + "_notEqual";
         String neIR = IRDumpParser.extractNthSection(out, "After", "SafepointPollElimination", ne, 0);
         IRDumpParser.assertContains(neIR, "loop_limit.first_iteration",
@@ -425,12 +437,12 @@ public class TestStripMiningDisabled {
         Asserts.assertEquals(IRDumpParser.countPolls(afterDeletionPrep), 1,
             variant + ": " + constSuffix + ": deletion prep must leave only the return poll");
 
-        // The long inner loop runs an int-sized span between outer polls.
+        // A dynamic long loop still needs bounded batches.
         String longSuffix = CLASS + "_countedLongRuntimeBound";
         checkPipelineShape(out, longSuffix, variant);
         String longIR = IRDumpParser.extractNthSection(out, "After", "LongCountedLoop", longSuffix, 0);
         IRDumpParser.assertContains(longIR, ".outer.latch", variant + ": missing long outer loop");
-        IRDumpParser.assertContains(longIR, "2147483645", variant + ": wrong long batch span");
+        IRDumpParser.assertContains(longIR, "4096", variant + ": wrong long batch span");
         IRDumpParser.assertContains(longIR, IRDumpParser.POLL_CALL + " #",
             variant + ": missing marked outer poll");
         IRDumpParser.assertOuterPolls(IRDumpParser.extractNthSection(
@@ -461,8 +473,8 @@ public class TestStripMiningDisabled {
             variant + ": " + constSuffix + ": deletion prep must delete the constant loop");
 
         String longSuffix = CLASS + "_countedLongRuntimeBound";
-        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, longSuffix, "batch-stride=2147483645"),
-            variant + ": " + longSuffix + ": expected an int-sized outer poll span");
+        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, longSuffix, "batch-stride=4096"),
+            variant + ": " + longSuffix + ": expected a 4096-iteration outer poll span");
         Asserts.assertTrue(IRDumpParser.traceChunkContains(out, longSuffix, "retained-poll-cut (kept 1 of 1)"),
             variant + ": " + longSuffix + ": early mode must keep one poll for a runtime-bound loop");
     }

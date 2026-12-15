@@ -19,7 +19,7 @@
 
 /*
  * @test
- * @summary Verify safepoint coverage of a strip-mined loop after full inner-loop unrolling
+ * @summary Verify strip-mined coverage and periodic tests at batch boundaries
  * @requires vm.gc.G1
  * @library /test/lib
  * @build jdk.test.whitebox.WhiteBox
@@ -28,6 +28,7 @@
  *      -Xcomp -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+UseG1GC
  *      -XX:JeandleLLVMOptions=--jeandle-verify-safepoint-coverage=fatal
  *      -XX:CompileCommand=compileonly,compiler.jeandle.bytecodeTranslate.safepoint.TestPostTestedBatchCoverage::shortNest
+ *      -XX:CompileCommand=compileonly,compiler.jeandle.bytecodeTranslate.safepoint.TestPostTestedBatchCoverage::alternating
  *      compiler.jeandle.bytecodeTranslate.safepoint.TestPostTestedBatchCoverage
  */
 
@@ -47,6 +48,13 @@ public class TestPostTestedBatchCoverage {
         return x;
     }
 
+    private static int alternating(int n, int x) {
+        for (int i = 1; i < n; i++) {
+            x = (i & 1) == 0 ? x ^ i : x + (i ^ 17);
+        }
+        return x;
+    }
+
     private static void check(int n) {
         int expected = 17;
         for (int k = 0; k < n * 16; k++) {
@@ -55,6 +63,15 @@ public class TestPostTestedBatchCoverage {
         int actual = shortNest(n, 17);
         if (actual != expected) {
             throw new AssertionError("n=" + n + ", expected " + expected + ", got " + actual);
+        }
+        expected = 17;
+        for (int i = 1; i < n; i += 2) {
+            expected += i ^ 17;
+            if (i + 1 < n) expected ^= i + 1;
+        }
+        actual = alternating(n, 17);
+        if (actual != expected) {
+            throw new AssertionError("n=" + n + ", alternating expected " + expected + ", got " + actual);
         }
     }
 
@@ -68,12 +85,14 @@ public class TestPostTestedBatchCoverage {
 
     public static void main(String[] args) throws ReflectiveOperationException {
         Method method = TestPostTestedBatchCoverage.class.getDeclaredMethod("shortNest", int.class, int.class);
+        Method periodic = TestPostTestedBatchCoverage.class.getDeclaredMethod("alternating", int.class, int.class);
         check(2048);
+        int periodicId = compileId(periodic);
         int id = compileId(method);
-        for (int n : new int[] {0, 1, 999, 1000, 1001, 2000, 2001, 2048}) {
+        for (int n : new int[] {0, 1, 999, 1000, 1001, 1002, 2000, 2001, 2002, 2048}) {
             check(n);
         }
-        if (compileId(method) != id) {
+        if (compileId(method) != id || compileId(periodic) != periodicId) {
             throw new AssertionError("Compilation changed during checks");
         }
     }
