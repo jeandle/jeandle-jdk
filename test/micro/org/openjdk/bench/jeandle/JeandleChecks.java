@@ -96,6 +96,40 @@ public class JeandleChecks {
         return sum;
     }
 
+    @State(Scope.Thread)
+    public static class ShortTraining {
+        // Keep the training history out of the ordinary subrange benchmark.
+        @Setup
+        public void train(JeandleChecks input) {
+            int[] a = input.values;
+            for (int i = 0; i < 20000; i++) {
+                if (subrangeKernel(a, 1, 1) != 0) throw new AssertionError();
+            }
+            for (int i = 0; i < 20000; i++) {
+                if (subrangeKernel(a, 1, 3) != a[1] + a[2]) throw new AssertionError();
+            }
+        }
+    }
+
+    @Benchmark
+    public int shortThenLong(ShortTraining training) {
+        return subrangeKernel(values, 1, size - 1);
+    }
+
+    @Benchmark
+    public int shortNested() {
+        return nestedKernel(values, 4);
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int nestedKernel(int[] a, int end) {
+        int sum = 0;
+        for (int j = 0; j < 8; j++) {
+            for (int i = 0; i < end; i++) sum += a[i] ^ j;
+        }
+        return sum;
+    }
+
     @Benchmark
     public int shiftedStride() {
         int sample = sequence++;

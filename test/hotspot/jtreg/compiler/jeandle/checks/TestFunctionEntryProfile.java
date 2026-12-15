@@ -63,6 +63,42 @@ public class TestFunctionEntryProfile {
         return sum;
     }
 
+    public static int testSlice(int[] a, int start, int end) {
+        int sum = 0;
+        for (int i = start; i < end; i++) sum += a[i];
+        return sum;
+    }
+
+    private static void checkTrainingChange() throws Exception {
+        Method slice = TestFunctionEntryProfile.class.getDeclaredMethod("testSlice", int[].class, int.class, int.class);
+        int[] a = new int[4096];
+        java.util.Arrays.fill(a, 1);
+        for (int i = 0; i < 10000; i++) Asserts.assertEquals(testSlice(a, 1, 1), 0);
+        Asserts.assertTrue(WB.isMethodCompiled(slice));
+        int initialId = (int) WB.getNMethod(slice, false)[3];
+        for (int i = 0; i < 10000; i++) Asserts.assertEquals(testSlice(a, 1, 3), 2);
+        Asserts.assertGT(WB.getMethodTrapCount(slice, "unstable_if"), 0);
+        Asserts.assertTrue(WB.isMethodCompiled(slice));
+        int id = (int) WB.getNMethod(slice, false)[3];
+        Asserts.assertNE(id, initialId);
+        String ir = input(slice, false);
+        entryProfile(slice, false, ir, true);
+        Asserts.assertTrue(ir.startsWith("; jeandle compile_id=" + id + " entry_bci=-1 "));
+        String root = ir.substring(ir.indexOf("_testSlice([III)I."));
+        String branch = root.lines().filter(line -> line.stripLeading().startsWith("br i1 ")
+                && line.contains("label %bci_") && !line.contains("check")).findFirst().orElseThrow();
+        Asserts.assertFalse(branch.contains("!prof"), "mixed loop entry counts: " + branch);
+        Asserts.assertEquals(testSlice(a, 1, a.length - 1), a.length - 2);
+        Asserts.assertEquals(testSlice(null, 1, 0), 0);
+        Asserts.assertEQ((int) WB.getNMethod(slice, false)[3], id);
+        try {
+            testSlice(a, 1, a.length + 1);
+            throw new AssertionError("missing range exception");
+        } catch (ArrayIndexOutOfBoundsException expected) {
+            Asserts.assertEquals(expected.getStackTrace()[0].getMethodName(), "testSlice");
+        }
+    }
+
     public static int testOsr(int[] a, int end) {
         int sum = 0;
         for (int i = 0; i < end; i++) {
@@ -164,6 +200,7 @@ public class TestFunctionEntryProfile {
         entryProfile(cold, false, coldInput, false);
         if (profile) {
             checkCountLimits(cold);
+            checkTrainingChange();
         }
         Asserts.assertEquals(testCold(7), 22);
 

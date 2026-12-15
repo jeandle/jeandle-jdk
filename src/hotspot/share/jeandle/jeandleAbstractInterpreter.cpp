@@ -42,6 +42,7 @@
 #include "jeandle/jeandleRuntimeRoutine.hpp"
 #include "jeandle/jeandleType.hpp"
 #include "jeandle/jeandleUtils.hpp"
+#include "jeandle/jeandleVMCallback.hpp"
 
 #include "jeandle/__hotspotHeadersBegin__.hpp"
 #include "ci/ciInstance.hpp"
@@ -1755,6 +1756,14 @@ void JeandleAbstractInterpreter::attach_branch_weights(llvm::BranchInst* br, int
     return;
   }
 
+  // After an uncommon loop entry the counts combine zero-trip calls with
+  // the new distribution. Rotation would use that mixed average to peel
+  // the loop and can give the residual backedge zero weight.
+  if (_block->is_set(JeandleBasicBlock::is_loop_header) &&
+      _method->method_data()->has_trap_at(bci, nullptr, Deoptimization::Reason_unstable_if) > 0) {
+    return;
+  }
+
   // Clamp zero counts to 1: an unpruned branch must not advertise an impossible
   // edge to LLVM. A genuinely-never-observed strict-zero side is handled by the unstable-if prune
   // pruning; reaching here with a 0 count means immature profile, where 0 is
@@ -2654,6 +2663,29 @@ void JeandleAbstractInterpreter::shift_op(BasicType type, Bytecodes::Code code) 
   }
 }
 
+static bool is_type_check_known(llvm::Value* obj, ciKlass* target) {
+  // Loop PHIs may still lack backedges while parsing. Query only direct
+  // producers, looking through the decoding cast on a compressed field load.
+  // OSR locals and unverified interface declarations carry no class fact.
+  if (auto* cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(obj)) {
+    if (!llvm::jeandle::isOopCast(cast->getSrcTy(), cast->getDestTy())) {
+      return false;
+    }
+    obj = cast->getOperand(0);
+  }
+  if (!llvm::isa<llvm::Argument, llvm::LoadInst, llvm::CallBase>(obj) ||
+      llvm::jeandle::getJavaIdentityInput(obj) != nullptr) {
+    return false;
+  }
+  auto type = llvm::jeandle::getJavaType(obj, nullptr, nullptr, nullptr);
+  if (!type.isKnown()) {
+    return false;
+  }
+  uintptr_t super = reinterpret_cast<uintptr_t>(target->constant_encoding());
+  return JeandleVMCallback::is_subtype(type.Klass, super) ||
+         llvm::jeandle::areKlassesIncompatible(type.Klass, type.Exact, super);
+}
+
 bool JeandleAbstractInterpreter::guard_profiled_type(llvm::Value* obj, ciKlass* target) {
   if (llvm::isa<llvm::Constant>(obj) || _bytecodes.is_unresolved_klass() ||
       target == ciEnv::current()->Object_klass() || is_effectively_final(target)) {
@@ -2673,26 +2705,36 @@ bool JeandleAbstractInterpreter::guard_profiled_type(llvm::Value* obj, ciKlass* 
     }
   }
 
+  if (profile.never_null) {
+    // Null is legal for both bytecodes. Keep this guard cold so it always
+    // deoptimizes to the original state and can never throw a fast NPE.
+    auto* guard = llvm::BasicBlock::Create(*_context, "type_guard", _llvm_func);
+    auto* unexpected_null = llvm::BasicBlock::Create(*_context, "type_null", _llvm_func);
+    create_check_branch(_ir_builder.CreateIsNotNull(obj), guard, unexpected_null,
+                        Deoptimization::Reason_null_check, false /* hot */, false /* allow_widen */);
+    _ir_builder.SetInsertPoint(guard);
+    _block->set_tail_llvm_block(guard);
+  }
+
+  // Static types describe non-null values. Leave the ordinary type check
+  // to LLVM when an exact receiver cannot improve its result.
+  if (is_type_check_known(obj, target)) {
+    return false;
+  }
+
   // The profiled class may be loaded by an unrelated loader. Keep the
   // embedded pointer visible to nmethod unloading even after folding.
   Metadata* encoding = profile.receiver->constant_encoding();
   ciEnv::current()->oop_recorder()->find_index(encoding);
   auto* klass_type = llvm::PointerType::get(*_context, llvm::jeandle::AddrSpace::CHeapAddrSpace);
   llvm::Value* expected = _ir_builder.CreateIntToPtr(_ir_builder.getInt64((intptr_t)encoding), klass_type);
-  auto* guard = llvm::BasicBlock::Create(*_context, "type_guard", _llvm_func);
   auto* miss = llvm::BasicBlock::Create(*_context, "type_miss", _llvm_func);
   auto* pass = llvm::BasicBlock::Create(*_context, "type_pass", _llvm_func);
-  if (profile.never_null) {
-    // Null is legal for both bytecodes. Keep this guard cold so it always
-    // deoptimizes to the original state and can never throw a fast NPE.
-    auto* unexpected_null = llvm::BasicBlock::Create(*_context, "type_null", _llvm_func);
-    create_check_branch(_ir_builder.CreateIsNotNull(obj), guard, unexpected_null,
-                        Deoptimization::Reason_null_check, false /* hot */, false /* allow_widen */);
-  } else {
+  if (!profile.never_null) {
+    auto* guard = llvm::BasicBlock::Create(*_context, "type_guard", _llvm_func);
     _ir_builder.CreateCondBr(_ir_builder.CreateIsNull(obj), pass, guard);
+    _ir_builder.SetInsertPoint(guard);
   }
-
-  _ir_builder.SetInsertPoint(guard);
   auto* actual = call_java_op("jeandle.load_klass", {obj});
   auto* exact = call_java_op("jeandle.check_exact_klass", {expected, actual});
   _ir_builder.CreateCondBr(exact, pass, miss);

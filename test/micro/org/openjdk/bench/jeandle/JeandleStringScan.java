@@ -28,7 +28,7 @@ import org.openjdk.jmh.annotations.*;
 @Measurement(iterations = 5, time = 1)
 @Fork(3)
 public class JeandleStringScan {
-    @Param({"32", "1023", "1024", "1025", "8192"})
+    @Param({"32", "1023", "1024", "1025", "4093", "4096", "8192"})
     public int size;
 
     private String latin;
@@ -53,12 +53,18 @@ public class JeandleStringScan {
         JeandleBenchmarkSupport.check(latinSubstringTail() == start + size - pattern.length(), "Latin1 tail");
         JeandleBenchmarkSupport.check(latinSubstringMiss() == -1, "Latin1 miss");
         JeandleBenchmarkSupport.check(latinMiss() == -1 && utf16Miss() == -1, "nonzero start");
+        JeandleBenchmarkSupport.check(latinMissConstantStart() == -1, "constant start");
         JeandleBenchmarkSupport.check(latinEarly() == 0 && utf16Early() == 0, "first match");
     }
 
     @Benchmark
     public int latinMiss() {
         return latin.indexOf(needle, start);
+    }
+
+    @Benchmark
+    public int latinMissConstantStart() {
+        return latin.indexOf(needle, 3);
     }
 
     @Benchmark

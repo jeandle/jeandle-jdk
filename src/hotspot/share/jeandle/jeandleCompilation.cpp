@@ -1361,6 +1361,8 @@ void JeandleCompilation::setup_llvm_module(llvm::MemoryBuffer* template_buffer) 
   llvm::Constant* zero_base = llvm::ConstantInt::getBool(*_context, UseCompressedOops && CompressedOops::base() == nullptr);
   metadata_node->addOperand(llvm::MDNode::get(*_context, {llvm::ConstantAsMetadata::get(compressed),
                                                            llvm::ConstantAsMetadata::get(zero_base)}));
+  _llvm_module->addModuleFlag(llvm::Module::Error, llvm::jeandle::Metadata::NullCheckPageSize,
+                              static_cast<unsigned>(os::vm_page_size()));
 #ifdef AMD64
   if (ImplicitNullChecks && UseCompressedOops && CompressedOops::base() != nullptr &&
       CompressedOops::use_implicit_null_checks()) {

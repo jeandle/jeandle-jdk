@@ -32,6 +32,7 @@ public class JeandleSafepointLoops {
     public int size;
     private int[] values;
     private int[] output;
+    private int seed;
 
     @Setup
     public void setup() {
@@ -50,6 +51,11 @@ public class JeandleSafepointLoops {
             for (int value : values) nested += value ^ j;
         }
         JeandleBenchmarkSupport.check(countedKernel(values) == sum, "counted loop");
+        for (int step = 1; step <= 4; step++) {
+            int expected = 17;
+            for (int i = 0; i < size; i += step) expected = (expected * 31) ^ i;
+            JeandleBenchmarkSupport.check(boundedStrideKernel(size, step - 1) == expected, "bounded stride");
+        }
         JeandleBenchmarkSupport.check(widenedKernel(values, size) == sum, "widened loop");
         JeandleBenchmarkSupport.check(irregularKernel(values) == irregular, "irregular loop");
         JeandleBenchmarkSupport.check(currentIVKernel(values) == sum + values[0], "current IV");
@@ -80,6 +86,14 @@ public class JeandleSafepointLoops {
         for (int i = 0; i < values.length; i++) {
             sum += values[i];
         }
+        return sum;
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    static int boundedStrideKernel(int limit, int seed) {
+        int step = (seed & 3) + 1;
+        int sum = 17;
+        for (int i = 0; i < limit; i += step) sum = (sum * 31) ^ i;
         return sum;
     }
 
@@ -166,6 +180,7 @@ public class JeandleSafepointLoops {
     }
 
     @Benchmark public long counted() { return countedKernel(values); }
+    @Benchmark public int boundedStride() { return boundedStrideKernel(size, seed++); }
     @Benchmark public long widened() { return widenedKernel(values, size); }
     @Benchmark public long irregular() { return irregularKernel(values); }
     @Benchmark public long currentIV() { return currentIVKernel(values); }

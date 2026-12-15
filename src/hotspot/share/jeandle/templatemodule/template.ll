@@ -4924,6 +4924,8 @@ different:
   ret i1 false
 }
 
+declare i32 @llvm.smin.i32(i32, i32)
+
 define private hotspotcc i32 @jeandle.string_find_char(ptr addrspace(1) nocapture readonly %data, i32 %ch, i32 %from, i32 %max, i1 %utf16) noinline optnone "lower-phase"="1" #0 memory(argmem: read) {
 entry:
   %not.char = icmp ugt i32 %ch, 65535
@@ -4952,23 +4954,46 @@ vector.prepare:
   br i1 %utf16, label %vw32.check, label %latin.check
 latin.check:
   %latin.avx512 = load i1, ptr @VM_Version.string_vector_512bit
-  %last.full64 = sub i32 %max, 64
-  %latin.fits64 = icmp sle i32 %from, %last.full64
+  %latin.fits64 = icmp sge i32 %initial.left, 64
   %latin.use64 = and i1 %latin.avx512, %latin.fits64
-  %latin64.start = zext i32 %from to i64
-  %latin64.last = zext i32 %last.full64 to i64
-  br i1 %latin.use64, label %latin64.load, label %latin.check32
+  br i1 %latin.use64, label %latin64.prepare, label %latin.check32
 latin.check32:
-  %latin.pos = phi i32 [ %from, %latin.check ], [ %latin.next, %latin.next.block ], [ %latin64.end, %latin64.exit ]
+  %latin.pos = phi i32 [ %from, %latin.check ], [ %latin.next, %latin.next.block ], [ %latin64.end, %latin64.next.block ]
   %latin.wide = icmp sle i32 %latin.pos, %last.full32
-  br i1 %latin.wide, label %latin.load, label %vector.check
-; Once a full block fits, the inclusive last offset is non-negative.
-latin64.load:
-  %latin64.off = phi i64 [ %latin64.start, %latin.check ], [ %latin64.next, %latin64.next.block ]
-  %latin64.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin64.off
-  %latin64.v = load <64 x i8>, ptr addrspace(1) %latin64.ptr, align 1
+  br i1 %latin.wide, label %latin.load, label %latin16.check
+latin16.check:
+  ; The input had at least 16 bytes. Cover the last 1..31 bytes with
+  ; one or two in-bounds loads. Any overlap was already searched.
+  %latin16.pos = phi i32 [ %latin.pos, %latin.check32 ], [ %latin16.next, %latin16.load ]
+  %latin16.more = icmp slt i32 %latin16.pos, %max
+  br i1 %latin16.more, label %latin16.load, label %miss
+latin16.load:
+  %latin16.start = call i32 @llvm.smin.i32(i32 %latin16.pos, i32 %last.full16)
+  %latin16.offset = zext i32 %latin16.start to i64
+  %latin16.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin16.offset
+  %latin16.v = load <16 x i8>, ptr addrspace(1) %latin16.ptr, align 1
+  %latin16.eq = icmp eq <16 x i8> %latin16.v, %byte16.splat
+  %latin16.any = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %latin16.eq)
+  %latin16.next = add i32 %latin16.start, 16
+  br i1 %latin16.any, label %latin16.hit, label %latin16.check, !llvm.loop !5
+latin16.hit:
+  %latin16.lane = call hotspotcc i32 @jeandle.string_first_lane(<16 x i1> %latin16.eq)
+  %latin16.result = add i32 %latin16.start, %latin16.lane
+  ret i32 %latin16.result
+latin64.prepare:
+  ; Round the remaining length down to full blocks. The exact end is also
+  ; the start of the tail, so only the load offset advances in the loop.
+  %latin64.bytes = and i32 %initial.left, -64
+  %latin64.end = add i32 %from, %latin64.bytes
+  %latin64.start = zext i32 %from to i64
+  %latin64.stop = zext i32 %latin64.end to i64
   %latin64.splat.ins = insertelement <64 x i8> poison, i8 %byte.char, i32 0
   %latin64.splat = shufflevector <64 x i8> %latin64.splat.ins, <64 x i8> poison, <64 x i32> zeroinitializer
+  br label %latin64.load
+latin64.load:
+  %latin64.off = phi i64 [ %latin64.start, %latin64.prepare ], [ %latin64.next, %latin64.next.block ]
+  %latin64.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin64.off
+  %latin64.v = load <64 x i8>, ptr addrspace(1) %latin64.ptr, align 1
   %latin64.matches = icmp eq <64 x i8> %latin64.v, %latin64.splat
   %latin64.bits = bitcast <64 x i1> %latin64.matches to i64
   %latin64.any = icmp ne i64 %latin64.bits, 0
@@ -4980,11 +5005,8 @@ latin64.hit:
   ret i32 %latin64.result
 latin64.next.block:
   %latin64.next = add i64 %latin64.off, 64
-  %latin64.more = icmp ule i64 %latin64.next, %latin64.last
-  br i1 %latin64.more, label %latin64.load, label %latin64.exit, !llvm.loop !5
-latin64.exit:
-  %latin64.end = trunc i64 %latin64.next to i32
-  br label %latin.check32
+  %latin64.more = icmp ne i64 %latin64.next, %latin64.stop
+  br i1 %latin64.more, label %latin64.load, label %latin.check32, !llvm.loop !5
 latin.load:
   %latin.offset = zext i32 %latin.pos to i64
   %latin.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin.offset
@@ -5029,23 +5051,12 @@ vw32.next:
   %vw32.more = icmp sle i32 %vw32.pos.next, %last.full32
   br i1 %vw32.more, label %vw32.load, label %vector.check, !llvm.loop !5
 vector.check:
-  %pos = phi i32 [ %from, %vw32.check ], [ %latin.pos, %latin.check32 ], [ %next, %vector.next ], [ %vw32.pos.next, %vw32.next ]
+  %pos = phi i32 [ %from, %vw32.check ], [ %next, %vector.next ], [ %vw32.pos.next, %vw32.next ]
   %wide = icmp sle i32 %pos, %last.full16
-  br i1 %wide, label %vw16.dispatch, label %narrow.check
-vw16.dispatch:
-  br i1 %utf16, label %vector.load, label %latin16.load
-latin16.load:
-  %latin16.offset = zext i32 %pos to i64
-  %latin16.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin16.offset
-  %latin16.v = load <16 x i8>, ptr addrspace(1) %latin16.ptr, align 1
-  %latin16.eq = icmp eq <16 x i8> %latin16.v, %byte16.splat
-  br label %vector.matches
+  br i1 %wide, label %vector.load, label %narrow.check
 vector.load:
-  %v = call hotspotcc <16 x i16> @jeandle.string_load_vector(ptr addrspace(1) %data, i32 %pos, i1 %utf16)
-  %word.eq = icmp eq <16 x i16> %v, %splat
-  br label %vector.matches
-vector.matches:
-  %eq = phi <16 x i1> [ %latin16.eq, %latin16.load ], [ %word.eq, %vector.load ]
+  %v = call hotspotcc <16 x i16> @jeandle.string_load_vector(ptr addrspace(1) %data, i32 %pos, i1 true)
+  %eq = icmp eq <16 x i16> %v, %splat
   %any = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %eq)
   br i1 %any, label %vector.hit, label %vector.next
 vector.hit:
@@ -5059,8 +5070,7 @@ narrow.check:
   ; Only UTF16 may read eight words; Latin1 already has byte-vector tiers.
   %last.full8 = sub i32 %max, 8
   %fits8 = icmp sle i32 %pos, %last.full8
-  %use8 = and i1 %utf16, %fits8
-  br i1 %use8, label %narrow.load, label %tail.check
+  br i1 %fits8, label %narrow.load, label %tail.check
 narrow.load:
   %n8.offset = zext i32 %pos to i64
   %n8.ptr = getelementptr i16, ptr addrspace(1) %data, i64 %n8.offset
