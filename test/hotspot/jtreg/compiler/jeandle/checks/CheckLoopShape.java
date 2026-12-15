@@ -19,12 +19,12 @@
 
 package compiler.jeandle.checks;
 
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -34,6 +34,7 @@ import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
+import jdk.test.whitebox.WhiteBox;
 
 final class CheckLoopShape {
     private static final Pattern LABEL = Pattern.compile("^([a-zA-Z0-9_.$-]+):");
@@ -52,22 +53,60 @@ final class CheckLoopShape {
         return visited;
     }
 
-    static String ordinaryRoot(Method method) throws Exception {
-        String symbol = method.getDeclaringClass().getName().replace('.', '_') + "_" + method.getName();
-        Pattern definition = Pattern.compile("(?m)^define [^\\n]*?@\"" + Pattern.quote(symbol)
-                + "\\([^\"\\n]*\\.root\"\\([^\\n]*\\n");
+    private static String symbol(Method method) {
+        return method.getDeclaringClass().getName().replace('.', '_') + "_" + method.getName();
+    }
+
+    private static String root(Method method, boolean osr, boolean optimized) throws Exception {
+        String id = "\\d+";
+        String bci = osr ? "\\d+" : "-1";
+        // The -Xcomp tests run without the WhiteBox bootstrap classes.
+        if (WhiteBox.class.getClassLoader() == null) {
+            WhiteBox wb = WhiteBox.getWhiteBox();
+            Object[] code = wb.getNMethod(method, osr);
+            Asserts.assertNotNull(code, "installed entry for " + method);
+            id = code[3].toString();
+            if (osr) bci = Integer.toString(wb.getMethodEntryBci(method));
+        }
+        String name = symbol(method);
+        Pattern file = Pattern.compile(Pattern.quote(name) + "_[0-9]+" + (optimized ? "_optimized" : "") + "\\.ll");
+        Pattern header = Pattern.compile("^; jeandle compile_id=" + id + " entry_bci=" + bci
+                + " pid=" + ProcessHandle.current().pid() + "\\R");
+        String desc = MethodType.methodType(method.getReturnType(), method.getParameterTypes()).descriptorString();
+        String signature = (osr ? "__jeandle_osr." : "") + name + desc;
+        Pattern definition = Pattern.compile("(?m)^define [^\\n]*?@\"" + Pattern.quote(signature)
+                + "\\.\\d+\\.root\"\\([^\\n]*\\n");
+        String result = null;
         try (var paths = Files.list(Path.of(System.getProperty("user.dir")))) {
-            for (Path path : paths.filter(p -> p.getFileName().toString().startsWith(symbol + "_")
-                    && p.getFileName().toString().endsWith("_optimized.ll"))
-                    .sorted(Comparator.reverseOrder()).toList()) {
+            for (Path path : paths.filter(p -> file.matcher(p.getFileName().toString()).matches()).toList()) {
                 String text = Files.readString(path);
-                Matcher root = definition.matcher(text);
-                if (root.find()) {
-                    return text.substring(root.end(), text.indexOf("\n}", root.end()));
+                if (!header.matcher(text).find()) continue;
+                Matcher match = definition.matcher(text);
+                while (match.find()) {
+                    Asserts.assertNull(result, "ambiguous root for " + method);
+                    result = text.substring(match.end(), text.indexOf("\n}", match.end()));
                 }
             }
         }
-        throw new AssertionError("missing ordinary root for " + method);
+        Asserts.assertNotNull(result, "missing " + (osr ? "OSR" : "ordinary") + " root for " + method);
+        return result;
+    }
+
+    static String ordinaryRoot(Method method) throws Exception {
+        return root(method, false, true);
+    }
+
+    static String osrInput(Method method) throws Exception {
+        return root(method, true, false);
+    }
+
+    private static void addEdges(List<String> edges, String line) {
+        Matcher edge = EDGE.matcher(line);
+        if (line.startsWith("br i1 false,")) edge.find();
+        while (edge.find()) {
+            edges.add(edge.group(1));
+            if (line.startsWith("br i1 true,")) break;
+        }
     }
 
     static void assertElementLoop(Method method) throws Exception {
@@ -84,8 +123,7 @@ final class CheckLoopShape {
                 edges.put(block, new ArrayList<>());
             } else if (block != null) {
                 if (line.contains("load atomic i32") && line.contains("%array_element_address")) loads.add(block);
-                Matcher edge = EDGE.matcher(line);
-                while (edge.find()) edges.get(block).add(edge.group(1));
+                addEdges(edges.get(block), line.trim());
             }
         }
         Set<String> live = reachable(entry, null, edges);
@@ -104,22 +142,8 @@ final class CheckLoopShape {
 
     static void assertVersioned(Method method, boolean osr, String rangeHandler,
                                 int expectedHandlerEdges) throws Exception {
-        String prefix = method.getDeclaringClass().getName().replace('.', '_') + "_" + method.getName() + "_";
-        List<Path> candidates;
-        try (var paths = Files.list(Path.of(System.getProperty("user.dir")))) {
-            candidates = paths.filter(p -> p.getFileName().toString().startsWith(prefix)
-                    && p.getFileName().toString().endsWith("_optimized.ll"))
-                    .sorted(Comparator.reverseOrder()).toList();
-        }
-        String ir = null;
-        for (Path candidate : candidates) {
-            String text = Files.readString(candidate);
-            if (text.lines().anyMatch(line -> line.startsWith("define ") && line.contains(".root") && line.contains("__jeandle_osr") == osr)) {
-                ir = text;
-                break;
-            }
-        }
-        Asserts.assertNotNull(ir, (osr ? "OSR" : "ordinary-entry") + " optimized IR for " + method.getName());
+        String ir = root(method, osr, true);
+        String entry = null;
         Map<String, List<String>> blocks = new HashMap<>();
         Map<String, List<String>> edges = new HashMap<>();
         String block = null;
@@ -127,15 +151,15 @@ final class CheckLoopShape {
             Matcher label = LABEL.matcher(line);
             if (label.find()) {
                 block = label.group(1);
+                if (entry == null) entry = block;
                 blocks.put(block, new ArrayList<>());
                 edges.put(block, new ArrayList<>());
             } else if (block != null) {
                 blocks.get(block).add(line.trim());
-                Matcher edge = EDGE.matcher(line);
-                while (edge.find()) edges.get(block).add(edge.group(1));
+                addEdges(edges.get(block), line.trim());
             }
         }
-        for (String guard : blocks.keySet()) {
+        for (String guard : reachable(entry, null, edges)) {
             if (!guard.contains(".affine.check")) continue;
             List<String> successors = edges.get(guard);
             if (successors.size() != 2 || !successors.get(1).contains(".affine.slow")) continue;
@@ -147,8 +171,9 @@ final class CheckLoopShape {
             fastOnly.removeAll(slow);
             Set<String> slowOnly = new HashSet<>(slow);
             slowOnly.removeAll(fast);
-            Asserts.assertTrue(fastOnly.stream().flatMap(b -> blocks.get(b).stream())
-                    .anyMatch(line -> line.contains("!llvm.loop")), "fast region contains a loop");
+            Asserts.assertTrue(fastOnly.stream().anyMatch(b -> edges.get(b).stream()
+                    .anyMatch(next -> reachable(next, guard, edges).contains(b))),
+                    "fast region contains a reachable cycle");
             Predicate<String> entersHandler = line -> rangeHandler != null && line.startsWith("br i1 ")
                     && line.contains("!jeandle.range.check") && line.contains("label %" + rangeHandler + ",");
             Predicate<String> failure = line -> entersHandler.test(line) || (line.startsWith("br i1 ")

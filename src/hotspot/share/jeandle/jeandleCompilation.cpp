@@ -82,6 +82,7 @@
 #include "runtime/handles.inline.hpp"
 #include "runtime/globals.hpp"
 #include "runtime/interfaceSupport.inline.hpp"
+#include "runtime/os.hpp"
 #include "runtime/sharedRuntime.hpp"
 #include "runtime/thread.hpp"
 #include "runtime/timer.hpp"
@@ -1360,6 +1361,15 @@ void JeandleCompilation::setup_llvm_module(llvm::MemoryBuffer* template_buffer) 
   llvm::Constant* zero_base = llvm::ConstantInt::getBool(*_context, UseCompressedOops && CompressedOops::base() == nullptr);
   metadata_node->addOperand(llvm::MDNode::get(*_context, {llvm::ConstantAsMetadata::get(compressed),
                                                            llvm::ConstantAsMetadata::get(zero_base)}));
+#ifdef AMD64
+  if (ImplicitNullChecks && UseCompressedOops && CompressedOops::base() != nullptr &&
+      CompressedOops::use_implicit_null_checks()) {
+    _llvm_module->addModuleFlag(llvm::Module::Error, llvm::jeandle::Metadata::HeapGuardSize,
+                                static_cast<unsigned>(os::vm_page_size()));
+    _llvm_module->addModuleFlag(llvm::Module::Error, llvm::jeandle::Metadata::HeapGuardShift,
+                                static_cast<unsigned>(CompressedOops::shift()));
+  }
+#endif
 }
 
 static std::string construct_dump_path(const std::string& method_name,
@@ -1521,6 +1531,10 @@ void JeandleCompilation::dump_ir(bool optimized) {
     return;
   }
 
+  if (_method != nullptr && _env->task() != nullptr) {
+    dump_stream << "; jeandle compile_id=" << _env->task()->compile_id()
+                << " entry_bci=" << _entry_bci << " pid=" << os::current_process_id() << "\n";
+  }
   _llvm_module->print(dump_stream, nullptr);
 }
 

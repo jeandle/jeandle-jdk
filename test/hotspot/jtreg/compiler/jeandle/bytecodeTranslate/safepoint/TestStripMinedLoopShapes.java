@@ -54,7 +54,7 @@ public class TestStripMinedLoopShapes {
         "exclusiveLess", "decreasingArray", "notEqualIncreasing",
         "strideTwoConstant", "arrayLength", "twoRecurrences",
         "withContinue", "withBreak", "withEarlyReturn", "exactBudget",
-        "overBudget", "exclusiveDoWhile", "inclusiveDoWhile"
+        "overBudget", "storeOverBudget", "exclusiveDoWhile", "inclusiveDoWhile"
     };
 
     static long exclusiveLess(int limit) {
@@ -159,6 +159,17 @@ public class TestStripMinedLoopShapes {
         return sum;
     }
 
+    private static volatile long progress;
+
+    static long storeOverBudget(int seed) {
+        long sum = seed;
+        for (int i = 0; i < BUDGET + 1; i++) {
+            sum = sum * 31 + (i ^ seed);
+            progress = sum;
+        }
+        return sum;
+    }
+
     static long exclusiveDoWhile(int limit) {
         long sum = 0;
         int count = 0;
@@ -221,6 +232,8 @@ public class TestStripMinedLoopShapes {
               refWithEarlyReturn(80, 53));
         check("exactBudget", exactBudget(17), refExactBudget(17));
         check("overBudget", overBudget(17), refOverBudget(17));
+        check("storeOverBudget", storeOverBudget(17), refOverBudget(17));
+        check("progress", progress, refOverBudget(17));
         check("exclusiveDoWhile", exclusiveDoWhile(37),
               (666L << 32) ^ 37L);
         check("exclusiveDoWhileOneTrip", exclusiveDoWhile(-5), 1L);
@@ -397,7 +410,14 @@ public class TestStripMinedLoopShapes {
             output, "After", "SafepointPollElimination", suffix("exactBudget"), 1);
         Asserts.assertEquals(IRDumpParser.countPolls(afterShortLoop), 1,
             "exactBudget: short-loop elimination must leave only the return poll");
-        assertMined(output, "overBudget");
+        String afterOverBudget = IRDumpParser.extractNthSection(
+            output, "After", "SafepointPollElimination", suffix("overBudget"), 1);
+        IRDumpParser.assertNotContains(afterOverBudget, "br i1",
+            "overBudget: this small arithmetic loop should fully unroll");
+        Asserts.assertEquals(IRDumpParser.countPolls(afterOverBudget), 1,
+            "overBudget: the unrolled code needs only the return poll");
+        assertMined(output, "storeOverBudget");
+        assertOuterAndReturnPolls(output, "storeOverBudget", false);
         assertMined(output, "exclusiveDoWhile");
         assertMined(output, "inclusiveDoWhile");
     }
@@ -416,7 +436,7 @@ public class TestStripMinedLoopShapes {
         for (String method : List.of("exclusiveLess", "notEqualIncreasing",
                                      "strideTwoConstant", "twoRecurrences",
                                      "withContinue", "arrayLength",
-                                     "withBreak", "withEarlyReturn", "overBudget",
+                                     "withBreak", "withEarlyReturn", "overBudget", "storeOverBudget",
                                      "exclusiveDoWhile", "inclusiveDoWhile")) {
             assertTrace(output, method, "strip-mine: wrapped loop");
         }

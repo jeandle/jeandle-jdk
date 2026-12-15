@@ -147,6 +147,28 @@ ProfilePtrKind JeandleProfile::argument_null_kind_at(int bci, const ciTypeStackS
       has_too_many_recompiles(bci, reason) ? ProfileMaybeNull : kind;
 }
 
+ciKlass* JeandleProfile::instanceof_klass_at(int bci) const {
+  if (!ProfileDynamicTypes || !UseTypeProfile || !TypeProfileCasts ||
+      !ProfileTraps || !UseInterpreter || !is_mature()) {
+    return nullptr;
+  }
+
+  // Type checks use ReceiverTypeData too. A negative counter records
+  // failed checks and the receiver need not resolve any call target.
+  ciCallProfile profile = _method->call_profile_at_bci(bci);
+  if (profile.morphism() != 1 || !profile.has_receiver(0) ||
+      profile.count() <= 0 || profile.receiver_count(0) <= 0) {
+    return nullptr;
+  }
+  ciKlass* receiver = profile.receiver(0);
+  const auto reason = Deoptimization::Reason_class_check;
+  if (!receiver->is_loaded() || has_trap_at(bci, reason) ||
+      has_too_many_traps(reason) || has_too_many_recompiles(bci, reason)) {
+    return nullptr;
+  }
+  return receiver;
+}
+
 static ciMethod* resolve_profile_virtual_target(ciMethod* caller,
                                                 ciMethod* callee,
                                                 ciInstanceKlass* holder,

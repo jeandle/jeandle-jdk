@@ -31,7 +31,6 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
-import java.util.List;
 import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
 import jdk.test.lib.process.ProcessTools;
@@ -106,32 +105,13 @@ public class TestOSRCheckFacts {
         Method target = TestOSRCheckFacts.class.getDeclaredMethod("scaled", int[].class, int.class, int.class);
         WhiteBox wb = WhiteBox.getWhiteBox();
         Asserts.assertTrue(wb.isMethodCompiled(target, true), "OSR entry installed");
-        List<Path> dumps;
-        try (var files = Files.list(Path.of(System.getProperty("user.dir")))) {
-            dumps = files.filter(p -> p.getFileName().toString().startsWith(
-                    TestOSRCheckFacts.class.getName().replace('.', '_') + "_scaled_"))
-                    .filter(p -> p.toString().endsWith(".ll")).toList();
-        }
-        boolean inputSeen = false;
-        boolean optimizedSeen = false;
-        for (Path dump : dumps) {
-            String ir = Files.readString(dump);
-            if (!ir.lines().anyMatch(line -> line.startsWith("define ") && line.contains("__jeandle_osr"))) {
-                continue;
-            }
-            if (dump.toString().endsWith("_optimized.ll")) {
-                CheckLoopShape.assertVersioned(target, true);
-                optimizedSeen = true;
-            } else {
-                String migration = ir.substring(ir.indexOf("osr_migration:"), ir.indexOf("\nosr_entry_check", ir.indexOf("osr_migration:")));
-                long locals = migration.lines().filter(line -> line.contains("load atomic i32")).count();
-                Asserts.assertTrue(locals >= 4, "live integer locals migrated");
-                Asserts.assertEquals(migration.lines().filter(line -> line.contains("load atomic i32")
-                        && line.contains("!noundef")).count(), locals, "every live integer local is defined");
-                inputSeen = true;
-            }
-        }
-        Asserts.assertTrue(inputSeen && optimizedSeen, "input and optimized OSR dumps examined");
+        CheckLoopShape.assertVersioned(target, true);
+        String ir = CheckLoopShape.osrInput(target);
+        String migration = ir.substring(ir.indexOf("osr_migration:"), ir.indexOf("\nosr_entry_check", ir.indexOf("osr_migration:")));
+        long locals = migration.lines().filter(line -> line.contains("load atomic i32")).count();
+        Asserts.assertTrue(locals >= 4, "live integer locals migrated");
+        Asserts.assertEquals(migration.lines().filter(line -> line.contains("load atomic i32")
+                && line.contains("!noundef")).count(), locals, "every live integer local is defined");
         // Both inputs finish before a backedge, so exercise an ordinary nmethod.
         Asserts.assertTrue(wb.enqueueMethodForCompilation(target, 4), "compile ordinary entry");
         Asserts.assertTrue(wb.isMethodCompiled(target), "ordinary entry installed");

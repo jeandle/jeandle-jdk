@@ -729,7 +729,16 @@ public class TestVectorizedHashCode {
         }
         requireHashCall(dumpsA, "hashFreshDynamicLen", "byte");
         for (String type : new String[]{"Byte", "Short", "Char", "Int"}) {
-            requireHashCall(dumpsA, "hashArrays" + type, type.toLowerCase(java.util.Locale.ROOT));
+            if (type.equals("Int") && jdk.test.lib.Platform.isX64()) {
+                for (java.nio.file.Path dump : requireDumps(dumpsA, "hashArraysInt")) {
+                    String text = dumpText(dump);
+                    if (text.contains("@jeandle_hashcode_int") || !text.contains("mul <8 x i32>")) {
+                        throw new AssertionError("expected specialized whole-array hash in " + dump);
+                    }
+                }
+            } else {
+                requireHashCall(dumpsA, "hashArrays" + type, type.toLowerCase(java.util.Locale.ROOT));
+            }
         }
         requireDumps(dumpsA, "hashDynamicType");
         for (java.nio.file.Path dump : requireDumps(dumpsA, "hashFreshDynamicRange")) {

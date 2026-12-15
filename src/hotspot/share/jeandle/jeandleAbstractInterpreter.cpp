@@ -52,6 +52,7 @@
 #include "ci/ciTypeFlow.hpp"
 #include "oops/arrayOop.hpp"
 #include "classfile/javaClasses.hpp"
+#include "code/oopRecorder.hpp"
 #include "compiler/compilerDirectives.hpp"
 #include "compiler/compileTask.hpp"
 #include "gc/shared/gc_globals.hpp"
@@ -2700,11 +2701,34 @@ void JeandleAbstractInterpreter::instanceof(int klass_index) {
     return;
   }
 
-  _jvm->apop(); // Object was already get by raw_peek().
+  llvm::PointerType* klass_type = llvm::PointerType::get(*_context, llvm::jeandle::AddrSpace::CHeapAddrSpace);
+  if (!llvm::isa<llvm::Constant>(obj) && !_bytecodes.is_unresolved_klass() &&
+      ci_super_klass != ciEnv::current()->Object_klass() && !is_effectively_final(ci_super_klass)) {
+    ciKlass* receiver = _profile.instanceof_klass_at(_bytecodes.cur_bci());
+    if (receiver != nullptr) {
+      // The profiled class may be loaded by an unrelated loader. Keep the
+      // embedded pointer visible to nmethod unloading even after folding.
+      Metadata* encoding = receiver->constant_encoding();
+      ciEnv::current()->oop_recorder()->find_index(encoding);
+      llvm::Value* expected = _ir_builder.CreateIntToPtr(_ir_builder.getInt64((intptr_t)encoding), klass_type);
+      auto* guard = llvm::BasicBlock::Create(*_context, "instanceof_guard", _llvm_func);
+      auto* miss = llvm::BasicBlock::Create(*_context, "instanceof_miss", _llvm_func);
+      auto* check = llvm::BasicBlock::Create(*_context, "instanceof_check", _llvm_func);
+      _ir_builder.CreateCondBr(_ir_builder.CreateIsNull(obj), check, guard);
+      _ir_builder.SetInsertPoint(guard);
+      auto* actual = call_java_op("jeandle.load_klass", {obj});
+      auto* exact = call_java_op("jeandle.check_exact_klass", {expected, actual});
+      _ir_builder.CreateCondBr(exact, check, miss);
+
+      // Reexecute at the instanceof BCI with its original operand stack.
+      uncommon_trap(Deoptimization::Reason_class_check, Deoptimization::Action_maybe_recompile, miss);
+      _ir_builder.SetInsertPoint(check);
+      _block->set_tail_llvm_block(check);
+    }
+  }
+  _jvm->apop();
 
   Klass* super_klass = (Klass*)(ci_super_klass->constant_encoding());
-
-  llvm::PointerType* klass_type = llvm::PointerType::get(*_context, llvm::jeandle::AddrSpace::CHeapAddrSpace);
   llvm::Value* super_klass_addr = _ir_builder.getInt64((intptr_t)super_klass);
   llvm::Value* super_klass_ptr = _ir_builder.CreateIntToPtr(super_klass_addr, klass_type);
 

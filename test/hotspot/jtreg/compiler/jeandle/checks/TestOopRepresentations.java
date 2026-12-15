@@ -282,9 +282,8 @@ public class TestOopRepresentations {
         throw new AssertionError("compiled walk did not start");
     }
 
-    static void checkPolledWalk(Method method) throws Exception {
-        for (int round = 0; round < 5; round++) {
-            boolean deopt = round >= 3;
+    static void checkPolledWalk(Method method, boolean deopt) throws Exception {
+        for (int round = deopt ? 3 : 0; round < (deopt ? 5 : 3); round++) {
             WB.enqueueMethodForCompilation(method, 4);
             Asserts.assertTrue(WB.isMethodCompiled(method), method.toString());
             int id = (int) WB.getNMethod(method, false)[3];
@@ -493,47 +492,12 @@ public class TestOopRepresentations {
             checkIdentityDeopt(localIdentity, localShape, deopt);
             checkIdentityDeopt(localAfterCall, localAfterCallShape, deopt);
             checkIdentityDeopt(stackIdentity, stackShape, deopt);
-        }
-        for (boolean deopt : new boolean[] {false, true}) {
             checkWalk(walkNarrow, deopt);
             checkWalk(walkWide, deopt);
-        }
-        checkPolledWalk(walkPolled);
-        if (Boolean.getBoolean("checkNarrowScope")) {
-            // The left operand of == waits on the expression stack of the
-            // callee; references that are only compared after a call keep
-            // their narrow locals.
-            assertSlot(stackIdentity, "identityCheckpoint", true, 0, true);
-            assertSlot(localAfterCall, "emptyCheckpoint", false, 1, true);
-            assertSlot(localAfterCall, "emptyCheckpoint", false, 2, true);
-            // Arguments of the call are decoded for the wide ABI, and their
-            // slots keep that form.
-            assertSlot(localIdentity, "identityCheckpoint", false, 1, false);
-            assertSlot(localIdentity, "identityCheckpoint", false, 2, false);
-            // The walk variable is merged and compared in the narrow form.
-            // Its decode follows the tests of the inputs, so it needs no
-            // null-safe form. The next node crosses the call as a narrow
-            // root and slot; a loop variable read after the call stays wide.
-            String walk = CheckLoopShape.ordinaryRoot(walkNarrow);
-            Asserts.assertTrue(walk.contains("phi ptr addrspace(3)"), "narrow loop variable");
-            Asserts.assertTrue(loopTest.matcher(walk).find(), "narrow loop test");
-            Asserts.assertTrue(!walk.contains("select"), "no null-safe decode in the walk");
-            assertSlot(walkNarrow, "walkCheckpoint", false, 2, true);
-            assertSlot(walkWide, "walkCheckpoint", false, 1, false);
-            // The polled walk merges and tests its loop variable in the
-            // narrow form, whether the poll lies in the loop or behind a
-            // strip-mined one. At the poll the loop variable is a narrow
-            // root and a narrow local.
-            String polled = CheckLoopShape.ordinaryRoot(walkPolled);
-            Asserts.assertTrue(polled.contains("phi ptr addrspace(3)"), "narrow polled loop variable");
-            Asserts.assertTrue(loopTest.matcher(polled).find(), "narrow polled loop test");
-            Asserts.assertTrue(!polled.contains("select"), "no null-safe decode in the polled walk");
-            Asserts.assertEquals(polled.contains("batch.tick"), Boolean.getBoolean("stripMined"),
-                    "loop form of the polled walk");
-            // The poll of the walk is the statepoint that keeps a root.
-            String poll = "[ \"gc-live\"(";
-            Asserts.assertTrue(deoptState(walkPolled, poll).contains("i64 " + encoding(false, 1, 16) + ", ptr addrspace(3) "),
-                    "narrow polled loop slot");
+            checkPolledWalk(walkPolled, deopt);
+            if (!deopt && Boolean.getBoolean("checkNarrowScope")) {
+                checkSlots(stackIdentity, localAfterCall, localIdentity, walkNarrow, walkWide, walkPolled);
+            }
         }
         Asserts.assertTrue(testLocked(h) == null);
         Box fresh = new Box();
@@ -545,5 +509,43 @@ public class TestOopRepresentations {
         Asserts.assertEquals(recovered, 1);
         Asserts.assertTrue(WB.getObjectAddress(fresh) != before, "live reference moved");
         Asserts.assertFalse(WB.isMethodCompiled(lockedMethod), "activation deoptimized");
+    }
+
+    private static void checkSlots(Method stackIdentity, Method localAfterCall, Method localIdentity,
+                                   Method walkNarrow, Method walkWide, Method walkPolled) throws Exception {
+        // The left operand of == waits on the expression stack of the
+        // callee; references that are only compared after a call keep
+        // their narrow locals.
+        assertSlot(stackIdentity, "identityCheckpoint", true, 0, true);
+        assertSlot(localAfterCall, "emptyCheckpoint", false, 1, true);
+        assertSlot(localAfterCall, "emptyCheckpoint", false, 2, true);
+        // Arguments of the call are decoded for the wide ABI, and their
+        // slots keep that form.
+        assertSlot(localIdentity, "identityCheckpoint", false, 1, false);
+        assertSlot(localIdentity, "identityCheckpoint", false, 2, false);
+        // The walk variable is merged and compared in the narrow form.
+        // Its decode follows the tests of the inputs, so it needs no
+        // null-safe form. The next node crosses the call as a narrow
+        // root and slot; a loop variable read after the call stays wide.
+        String walk = CheckLoopShape.ordinaryRoot(walkNarrow);
+        Asserts.assertTrue(walk.contains("phi ptr addrspace(3)"), "narrow loop variable");
+        Asserts.assertTrue(loopTest.matcher(walk).find(), "narrow loop test");
+        Asserts.assertTrue(!walk.contains("select"), "no null-safe decode in the walk");
+        assertSlot(walkNarrow, "walkCheckpoint", false, 2, true);
+        assertSlot(walkWide, "walkCheckpoint", false, 1, false);
+        // The polled walk merges and tests its loop variable in the
+        // narrow form, whether the poll lies in the loop or behind a
+        // strip-mined one. At the poll the loop variable is a narrow
+        // root and a narrow local.
+        String polled = CheckLoopShape.ordinaryRoot(walkPolled);
+        Asserts.assertTrue(polled.contains("phi ptr addrspace(3)"), "narrow polled loop variable");
+        Asserts.assertTrue(loopTest.matcher(polled).find(), "narrow polled loop test");
+        Asserts.assertTrue(!polled.contains("select"), "no null-safe decode in the polled walk");
+        Asserts.assertEquals(polled.contains("batch.tick"), Boolean.getBoolean("stripMined"),
+                "loop form of the polled walk");
+        // The poll of the walk is the statepoint that keeps a root.
+        String poll = "[ \"gc-live\"(";
+        Asserts.assertTrue(deoptState(walkPolled, poll).contains("i64 " + encoding(false, 1, 16) + ", ptr addrspace(3) "),
+                "narrow polled loop slot");
     }
 }

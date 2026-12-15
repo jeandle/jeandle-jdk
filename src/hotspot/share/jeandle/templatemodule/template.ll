@@ -98,7 +98,6 @@ declare noundef i1 @jeandle.argument.null.profile(ptr addrspace(1) nocapture, i1
 @java_lang_Class.klass = external global i64
 @Klass.secondary_super_cache_offset = external global i32
 @Klass.secondary_supers_offset = external global i32
-@JeandleRuntimeRoutine.check_secondary_supers = external global i64
 @Klass.super_check_offset_offset = external global i32
 @ObjArrayKlass.element_klass_offset = external global i32
 
@@ -505,36 +504,58 @@ entry:
   %base_offset = load i32, ptr @KlassArray.base_offset_in_bytes
   %base_addr = getelementptr inbounds i8, ptr addrspace(0) %secondary_supers, i32 %base_offset
 
-  ; Keep the common short scan inline. For larger class hierarchies use
-  ; HotSpot's allocation-free metadata lookup, including its cache update.
-  %short = icmp ule i32 %length, 8
-  br i1 %short, label %scan_loop, label %lookup
+  ; Test complete groups before the short tail. The immutable length
+  ; bounds this leaf scan even when the class has many interfaces.
+  br label %scan_groups
 
-lookup:
-  %lookup_address = load i64, ptr @JeandleRuntimeRoutine.check_secondary_supers
-  %callee = inttoptr i64 %lookup_address to ptr
-  %found = call i32 %callee(ptr %sub_klass, ptr %super_klass) #0
-  %match = icmp ne i32 %found, 0
-  ret i1 %match
+scan_groups:
+  %current = phi ptr [%base_addr, %entry], [%next, %advance]
+  %remaining = phi i32 [%length, %entry], [%rest, %advance]
+  %short = icmp ult i32 %remaining, 4
+  br i1 %short, label %scan_loop, label %test0
+
+test0:
+  %slot0 = load atomic ptr, ptr %current unordered, align 8, !nonnull !3, !noundef !3
+  %match0 = icmp eq ptr %slot0, %super_klass
+  br i1 %match0, label %return_true, label %test1
+
+test1:
+  %ptr1 = getelementptr inbounds ptr, ptr %current, i32 1
+  %slot1 = load atomic ptr, ptr %ptr1 unordered, align 8, !nonnull !3, !noundef !3
+  %match1 = icmp eq ptr %slot1, %super_klass
+  br i1 %match1, label %return_true, label %test2
+
+test2:
+  %ptr2 = getelementptr inbounds ptr, ptr %current, i32 2
+  %slot2 = load atomic ptr, ptr %ptr2 unordered, align 8, !nonnull !3, !noundef !3
+  %match2 = icmp eq ptr %slot2, %super_klass
+  br i1 %match2, label %return_true, label %test3
+
+test3:
+  %ptr3 = getelementptr inbounds ptr, ptr %current, i32 3
+  %slot3 = load atomic ptr, ptr %ptr3 unordered, align 8, !nonnull !3, !noundef !3
+  %match3 = icmp eq ptr %slot3, %super_klass
+  br i1 %match3, label %return_true, label %advance
+
+advance:
+  %next = getelementptr inbounds ptr, ptr %current, i32 4
+  %rest = sub nuw i32 %remaining, 4
+  br label %scan_groups, !llvm.loop !7
 
 scan_loop:
-  ; Scan the secondary_supers until the super_klass is found, if not found, then return false.
-  %index = phi i32 [0, %entry], [%next_index, %continue_loop]
-  %current_ptr = phi ptr [%base_addr, %entry], [%next_ptr, %continue_loop]
-
-  ; Check loop end
-  %scan_done = icmp eq i32 %index, %length
+  %index = phi i32 [0, %scan_groups], [%next_index, %continue_loop]
+  %scan_done = icmp eq i32 %index, %remaining
   br i1 %scan_done, label %return_false, label %loop_body
 
 loop_body:
-  %current_klass = load atomic ptr addrspace(0), ptr addrspace(0) %current_ptr unordered, align 8, !nonnull !3, !noundef !3
-  %is_match = icmp eq ptr addrspace(0) %super_klass, %current_klass
+  %current_ptr = getelementptr inbounds ptr, ptr %current, i32 %index
+  %current_klass = load atomic ptr, ptr %current_ptr unordered, align 8, !nonnull !3, !noundef !3
+  %is_match = icmp eq ptr %super_klass, %current_klass
   br i1 %is_match, label %return_true, label %continue_loop
 
 continue_loop:
-  %next_index = add i32 %index, 1
-  %next_ptr = getelementptr ptr, ptr addrspace(0) %base_addr, i32 %next_index
-  br label %scan_loop
+  %next_index = add nuw i32 %index, 1
+  br label %scan_loop, !llvm.loop !5
 
 return_true:
   ; Success, cache the super klass we found.
@@ -4154,14 +4175,16 @@ short.last.body:
   %short.last.h = add i32 %short.last.mul, %short.last.w
   br label %done
 int.entry:
+  ; Each full block advances a nonnegative i64 index by 64, 32, 8 or 2.
+  ; The index never exceeds the positive i32 length. Only these native
+  ; backedges belong to the leaf hash operation.
   %int.base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.int
   %int.data = getelementptr i8, ptr addrspace(1) %array, i32 %int.base
   %int.start = zext i32 %fromIndex to i64
   %int.count = sext i32 %length to i64
   ; Four independent chains cover 64 elements on AVX-512 and 32 on AVX2.
-  %int.avx512 = load i1, ptr @VM_Version.hashcode_vector_512bit
   %int.ge64 = icmp sge i64 %int.count, 64
-  %int.use.w16 = and i1 %int.avx512, %int.ge64
+  %int.use.w16 = and i1 %delayed.reduction, %int.ge64
   br i1 %int.use.w16, label %int.w16.entry, label %int.w8.select
 int.w8.select:
   %int.k.begin = phi i64 [ 0, %int.entry ], [ %int.w16.k, %int.w16.reduce ]
@@ -4171,28 +4194,84 @@ int.w8.select:
   br i1 %int.ge32, label %int.w8.check, label %int.mid.select
 int.mid.select:
   %int.ge8 = icmp sge i64 %int.remaining, 8
-  br i1 %int.ge8, label %int.mid.arch, label %int.tail
+  br i1 %int.ge8, label %int.mid.arch, label %int.small
+  ; For fewer than eight elements the pairwise tail needs up to three
+  ; dependent updates. Consume 4, 2 and 1 elements directly instead.
+int.small:
+  %int.offset = add i64 %int.start, %int.k.begin
+  %int.short.len = trunc i64 %int.remaining to i32
+  %int.p = getelementptr i32, ptr addrspace(1) %int.data, i64 %int.offset
+  %int.ge4 = icmp uge i32 %int.short.len, 4
+  br i1 %int.ge4, label %int.four, label %int.pair.check
+int.four:
+  %int.p1 = getelementptr i32, ptr addrspace(1) %int.p, i64 1
+  %int.p2 = getelementptr i32, ptr addrspace(1) %int.p, i64 2
+  %int.p3 = getelementptr i32, ptr addrspace(1) %int.p, i64 3
+  %int.a = load i32, ptr addrspace(1) %int.p, align 4
+  %int.b = load i32, ptr addrspace(1) %int.p1, align 4
+  %int.c = load i32, ptr addrspace(1) %int.p2, align 4
+  %int.d = load i32, ptr addrspace(1) %int.p3, align 4
+  %int.a.mul = mul i32 %int.a, 29791
+  %int.b.mul = mul i32 %int.b, 961
+  %int.c.mul = mul i32 %int.c, 31
+  %int.ab = add i32 %int.a.mul, %int.b.mul
+  %int.cd = add i32 %int.c.mul, %int.d
+  %int.abcd = add i32 %int.ab, %int.cd
+  %int.seed4 = mul i32 %int.h.begin, 923521
+  %int.h4 = add i32 %int.seed4, %int.abcd
+  br label %int.pair.check
+int.pair.check:
+  %int.idx = phi i64 [ 0, %int.small ], [ 4, %int.four ]
+  %int.seed2 = phi i32 [ %int.h.begin, %int.small ], [ %int.h4, %int.four ]
+  %int.bit2 = and i32 %int.short.len, 2
+  %int.has2 = icmp ne i32 %int.bit2, 0
+  br i1 %int.has2, label %int.two, label %int.one.check
+int.two:
+  %int.x.ptr = getelementptr i32, ptr addrspace(1) %int.p, i64 %int.idx
+  %int.y.ptr = getelementptr i32, ptr addrspace(1) %int.x.ptr, i64 1
+  %int.x = load i32, ptr addrspace(1) %int.x.ptr, align 4
+  %int.y = load i32, ptr addrspace(1) %int.y.ptr, align 4
+  %int.x.mul = mul i32 %int.x, 31
+  %int.xy = add i32 %int.x.mul, %int.y
+  %int.seed2.mul = mul i32 %int.seed2, 961
+  %int.h2 = add i32 %int.seed2.mul, %int.xy
+  br label %int.one.check
+int.one.check:
+  %int.seed1 = phi i32 [ %int.seed2, %int.pair.check ], [ %int.h2, %int.two ]
+  %int.bit1 = and i32 %int.short.len, 1
+  %int.has1 = icmp ne i32 %int.bit1, 0
+  br i1 %int.has1, label %int.one, label %int.small.done
+int.one:
+  %int.last.idx = add i64 %int.remaining, -1
+  %int.z.ptr = getelementptr i32, ptr addrspace(1) %int.p, i64 %int.last.idx
+  %int.z = load i32, ptr addrspace(1) %int.z.ptr, align 4
+  %int.seed1.mul = mul i32 %int.seed1, 31
+  %int.h1 = add i32 %int.seed1.mul, %int.z
+  br label %int.small.done
+int.small.done:
+  %int.small.h = phi i32 [ %int.seed1, %int.one.check ], [ %int.h1, %int.one ]
+  ret i32 %int.small.h
 int.mid.arch:
   br i1 %delayed.reduction, label %int.x86.mid.entry, label %int.mid.check
 
 int.w16.entry:
-  br i1 %delayed.reduction, label %int.w16.load, label %int.w16.check
+  br label %int.w16.load
 int.w16.first:
   ; The guarded first group initializes raw chains directly from its loads.
   %int.w16.first.h = mul i32 %initialValue, 1304393729
   br label %int.w16.check
 int.w16.check:
-  %int.w16.k = phi i64 [ 0, %int.w16.entry ], [ 64, %int.w16.first ], [ %int.w16.k.next, %int.w16.accumulate ]
-  %int.w16.h = phi i32 [ %initialValue, %int.w16.entry ], [ %int.w16.first.h, %int.w16.first ], [ %int.w16.h.next, %int.w16.accumulate ]
-  %int.w16.a0 = phi <16 x i32> [ zeroinitializer, %int.w16.entry ], [ %int.w16.b0.wide, %int.w16.first ], [ %int.w16.a0.next, %int.w16.accumulate ]
-  %int.w16.a1 = phi <16 x i32> [ zeroinitializer, %int.w16.entry ], [ %int.w16.b1.wide, %int.w16.first ], [ %int.w16.a1.next, %int.w16.accumulate ]
-  %int.w16.a2 = phi <16 x i32> [ zeroinitializer, %int.w16.entry ], [ %int.w16.b2.wide, %int.w16.first ], [ %int.w16.a2.next, %int.w16.accumulate ]
-  %int.w16.a3 = phi <16 x i32> [ zeroinitializer, %int.w16.entry ], [ %int.w16.b3.wide, %int.w16.first ], [ %int.w16.a3.next, %int.w16.accumulate ]
+  %int.w16.k = phi i64 [ 64, %int.w16.first ], [ %int.w16.k.next, %int.w16.accumulate ]
+  %int.w16.h = phi i32 [ %int.w16.first.h, %int.w16.first ], [ %int.w16.h.next, %int.w16.accumulate ]
+  %int.w16.a0 = phi <16 x i32> [ %int.w16.b0.wide, %int.w16.first ], [ %int.w16.a0.next, %int.w16.accumulate ]
+  %int.w16.a1 = phi <16 x i32> [ %int.w16.b1.wide, %int.w16.first ], [ %int.w16.a1.next, %int.w16.accumulate ]
+  %int.w16.a2 = phi <16 x i32> [ %int.w16.b2.wide, %int.w16.first ], [ %int.w16.a2.next, %int.w16.accumulate ]
+  %int.w16.a3 = phi <16 x i32> [ %int.w16.b3.wide, %int.w16.first ], [ %int.w16.a3.next, %int.w16.accumulate ]
   %int.w16.end = add i64 %int.count, -63
   %int.w16.more = icmp slt i64 %int.w16.k, %int.w16.end
   br i1 %int.w16.more, label %int.w16.body, label %int.w16.done
 int.w16.body:
-  br label %int.w16.load
+  br label %int.w16.load, !llvm.loop !5
 int.w16.load:
   %int.w16.load.k = phi i64 [ 0, %int.w16.entry ], [ %int.w16.k, %int.w16.body ]
   %int.w16.load.h = phi i32 [ poison, %int.w16.entry ], [ %int.w16.h, %int.w16.body ]
@@ -4256,30 +4335,24 @@ int.x86.w16.fold:
   %int.x86.w16.hi = shufflevector <16 x i32> %int.w16.sum, <16 x i32> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
   %int.x86.w16.u = add <8 x i32> %int.x86.w16.lo, %int.x86.w16.hi
   %int.x86.w16.ge32 = icmp sge i64 %int.x86.w16.remaining, 32
-  br i1 %int.x86.w16.ge32, label %int.w8.load, label %int.x86.vector.select
+  br i1 %int.x86.w16.ge32, label %int.w8.check, label %int.x86.vector.select
 
 int.w8.check:
-  %int.k = phi i64 [ %int.k.begin, %int.w8.select ], [ %int.k.next, %int.w8.accumulate ]
-  %int.h = phi i32 [ %int.h.begin, %int.w8.select ], [ %int.h.next, %int.w8.accumulate ]
-  %int.a0 = phi <8 x i32> [ zeroinitializer, %int.w8.select ], [ %int.a0.next, %int.w8.accumulate ]
-  %int.a1 = phi <8 x i32> [ zeroinitializer, %int.w8.select ], [ %int.a1.next, %int.w8.accumulate ]
-  %int.a2 = phi <8 x i32> [ zeroinitializer, %int.w8.select ], [ %int.a2.next, %int.w8.accumulate ]
-  %int.a3 = phi <8 x i32> [ zeroinitializer, %int.w8.select ], [ %int.a3.next, %int.w8.accumulate ]
+  ; A 32-element remainder from the wide loop shares the vector loads.
+  ; Enter through the header so the grouped loop has a single entry.
+  %int.k = phi i64 [ %int.w16.k, %int.x86.w16.fold ], [ %int.k.begin, %int.w8.select ], [ %int.k.next, %int.w8.accumulate ]
+  %int.h = phi i32 [ %int.w16.h, %int.x86.w16.fold ], [ %int.h.begin, %int.w8.select ], [ %int.h.next, %int.w8.accumulate ]
+  %int.a0 = phi <8 x i32> [ zeroinitializer, %int.x86.w16.fold ], [ zeroinitializer, %int.w8.select ], [ %int.a0.next, %int.w8.accumulate ]
+  %int.a1 = phi <8 x i32> [ zeroinitializer, %int.x86.w16.fold ], [ zeroinitializer, %int.w8.select ], [ %int.a1.next, %int.w8.accumulate ]
+  %int.a2 = phi <8 x i32> [ zeroinitializer, %int.x86.w16.fold ], [ zeroinitializer, %int.w8.select ], [ %int.a2.next, %int.w8.accumulate ]
+  %int.a3 = phi <8 x i32> [ zeroinitializer, %int.x86.w16.fold ], [ zeroinitializer, %int.w8.select ], [ %int.a3.next, %int.w8.accumulate ]
+  %int.load.r32 = phi i1 [ false, %int.w8.select ], [ true, %int.x86.w16.fold ], [ false, %int.w8.accumulate ]
+  %int.load.u = phi <8 x i32> [ poison, %int.w8.select ], [ %int.x86.w16.u, %int.x86.w16.fold ], [ poison, %int.w8.accumulate ]
   %int.end = add i64 %int.count, -31
   %int.more = icmp slt i64 %int.k, %int.end
   br i1 %int.more, label %int.w8.body, label %int.w8.done
 int.w8.body:
-  br label %int.w8.load
-int.w8.load:
-  %int.load.k = phi i64 [ %int.k, %int.w8.body ], [ %int.w16.k, %int.x86.w16.fold ]
-  %int.load.h = phi i32 [ %int.h, %int.w8.body ], [ %int.w16.h, %int.x86.w16.fold ]
-  %int.load.u = phi <8 x i32> [ zeroinitializer, %int.w8.body ], [ %int.x86.w16.u, %int.x86.w16.fold ]
-  %int.load.r32 = phi i1 [ false, %int.w8.body ], [ true, %int.x86.w16.fold ]
-  %int.load.a0 = phi <8 x i32> [ %int.a0, %int.w8.body ], [ poison, %int.x86.w16.fold ]
-  %int.load.a1 = phi <8 x i32> [ %int.a1, %int.w8.body ], [ poison, %int.x86.w16.fold ]
-  %int.load.a2 = phi <8 x i32> [ %int.a2, %int.w8.body ], [ poison, %int.x86.w16.fold ]
-  %int.load.a3 = phi <8 x i32> [ %int.a3, %int.w8.body ], [ poison, %int.x86.w16.fold ]
-  %int.kbase = add i64 %int.start, %int.load.k
+  %int.kbase = add i64 %int.start, %int.k
   %int.b0.off = add i64 %int.kbase, 0
   %int.b0.p = getelementptr i32, ptr addrspace(1) %int.data, i64 %int.b0.off
   %int.b0.wide = load <8 x i32>, ptr addrspace(1) %int.b0.p, align 4
@@ -4294,17 +4367,17 @@ int.w8.load:
   %int.b3.wide = load <8 x i32>, ptr addrspace(1) %int.b3.p, align 4
   br i1 %int.load.r32, label %int.x86.r32.dot, label %int.w8.accumulate
 int.w8.accumulate:
-  %int.a0.mul = mul <8 x i32> %int.load.a0, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
+  %int.a0.mul = mul <8 x i32> %int.a0, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
   %int.a0.next = add <8 x i32> %int.a0.mul, %int.b0.wide
-  %int.a1.mul = mul <8 x i32> %int.load.a1, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
+  %int.a1.mul = mul <8 x i32> %int.a1, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
   %int.a1.next = add <8 x i32> %int.a1.mul, %int.b1.wide
-  %int.a2.mul = mul <8 x i32> %int.load.a2, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
+  %int.a2.mul = mul <8 x i32> %int.a2, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
   %int.a2.next = add <8 x i32> %int.a2.mul, %int.b2.wide
-  %int.a3.mul = mul <8 x i32> %int.load.a3, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
+  %int.a3.mul = mul <8 x i32> %int.a3, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
   %int.a3.next = add <8 x i32> %int.a3.mul, %int.b3.wide
-  %int.h.next = mul i32 %int.load.h, 2111290369
-  %int.k.next = add i64 %int.load.k, 32
-  br label %int.w8.check
+  %int.h.next = mul i32 %int.h, 2111290369
+  %int.k.next = add i64 %int.k, 32
+  br label %int.w8.check, !llvm.loop !5
 int.w8.done:
   %int.a0.coef = mul <8 x i32> %int.a0, <i32 2284863455, i32 350799937, i32 11316127, i32 693101697, i32 4040230751, i32 961614017, i32 31019807, i32 2217757953>
   %int.a1.coef = mul <8 x i32> %int.a1, <i32 4227960543, i32 1244764481, i32 2256911007, i32 211350913, i32 3886143071, i32 3450495425, i32 3297894943, i32 1353309697>
@@ -4329,8 +4402,8 @@ int.x86.r32.dot:
   %int.x86.r32.sum = add <8 x i32> %int.x86.r32.sum01, %int.x86.r32.sum23
   %int.x86.r32.scaled = mul <8 x i32> %int.load.u, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
   %int.x86.r32.u = add <8 x i32> %int.x86.r32.scaled, %int.x86.r32.sum
-  %int.x86.r32.s = mul i32 %int.load.h, 2111290369
-  %int.x86.r32.k = add i64 %int.load.k, 32
+  %int.x86.r32.s = mul i32 %int.h, 2111290369
+  %int.x86.r32.k = add i64 %int.k, 32
   br label %int.x86.vector.select
 int.x86.vector.select:
   %int.x86.k = phi i64 [ %int.k, %int.w8.done ], [ %int.w16.k, %int.x86.w16.fold ], [ %int.x86.r32.k, %int.x86.r32.dot ]
@@ -4411,15 +4484,15 @@ int.mid.body:
   %int.mid.acc.next = add <8 x i32> %int.mid.acc.mul, %int.mid.wide
   %int.mid.k.next = add i64 %int.mid.k, 8
   %int.mid.h.next = mul i32 %int.mid.h, 2487512833
-  br label %int.mid.check
+  br label %int.mid.check, !llvm.loop !5
 int.mid.done:
   %int.mid.acc.coef = mul <8 x i32> %int.mid.acc, <i32 1742810335, i32 887503681, i32 28629151, i32 923521, i32 29791, i32 961, i32 31, i32 1>
   %int.mid.sum = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %int.mid.acc.coef)
   %int.mid.h.final = add i32 %int.mid.h, %int.mid.sum
   br label %int.tail
 int.tail:
-  %int.t = phi i64 [ %int.k.begin, %int.mid.select ], [ %int.mid.k, %int.mid.done ], [ %int.x86.final.k, %int.x86.reduce ], [ %int.w16.k, %int.x86.w16.reduce ], [ %int.t.next, %int.tail.body ]
-  %int.t.h = phi i32 [ %int.h.begin, %int.mid.select ], [ %int.mid.h.final, %int.mid.done ], [ %int.x86.final.h, %int.x86.reduce ], [ %int.x86.w16.final, %int.x86.w16.reduce ], [ %int.t.h.next, %int.tail.body ]
+  %int.t = phi i64 [ %int.mid.k, %int.mid.done ], [ %int.x86.final.k, %int.x86.reduce ], [ %int.w16.k, %int.x86.w16.reduce ], [ %int.t.next, %int.tail.body ]
+  %int.t.h = phi i32 [ %int.mid.h.final, %int.mid.done ], [ %int.x86.final.h, %int.x86.reduce ], [ %int.x86.w16.final, %int.x86.w16.reduce ], [ %int.t.h.next, %int.tail.body ]
   %int.pair.end = add i64 %int.count, -1
   %int.pair.more = icmp slt i64 %int.t, %int.pair.end
   br i1 %int.pair.more, label %int.tail.body, label %int.tail.last
@@ -4438,7 +4511,7 @@ int.tail.body:
   %int.pair.sum = add i32 %int.pair.h, %int.pair.x
   %int.t.h.next = add i32 %int.pair.sum, %int.pair1.w
   %int.t.next = add i64 %int.t, 2
-  br label %int.tail
+  br label %int.tail, !llvm.loop !5
 int.tail.last:
   %int.tail.more = icmp slt i64 %int.t, %int.count
   br i1 %int.tail.more, label %int.last.body, label %done
@@ -5357,7 +5430,9 @@ attributes #0 = { nounwind "gc-leaf-function" }
 !3 = !{}
 !4 = !{i32 -1}
 
-; The string scans and memcmp advance within validated input ranges.
+; String, memcmp, hash and secondary super scans advance within validated ranges.
 ; Only their own backedges are internal to a leaf operation.
 !5 = distinct !{!5, !6}
 !6 = !{!"jeandle.native.intrinsic.loop", i32 1}
+!7 = distinct !{!7, !6, !8}
+!8 = !{!"llvm.loop.unroll.disable"}

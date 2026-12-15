@@ -24,6 +24,7 @@
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Jeandle/Attributes.h"
+#include "llvm/IR/Jeandle/HashCodeIntrinsics.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/GCStrategy.h"
 #include "llvm/IR/Jeandle/JavaType.h"
@@ -6087,7 +6088,9 @@ bool JeandleIntrinsicLowering::lower_vectorized_hashcode() {
     return false;
   }
   // The Java constants (ArraysSupport.T_*) share the BasicType numbering.
-  if (!JeandleRuntimeRoutine::supports_hashcode(basic_type_const->getSExtValue())) {
+  llvm::Value* length = _interp->_jvm->peek_value(2).value();
+  if (!JeandleRuntimeRoutine::supports_hashcode(basic_type_const->getSExtValue(),
+                                                llvm::jeandle::isInlineHashCodeLength(length))) {
     return false;
   }
 

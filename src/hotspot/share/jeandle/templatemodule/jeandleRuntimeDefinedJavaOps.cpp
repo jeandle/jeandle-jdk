@@ -1483,7 +1483,6 @@ void RuntimeDefinedJavaOps::define_global_variables(llvm::Module& template_modul
   define_global("G1BarrierSetRuntime.write_ref_field_post_entry",   int64_type, static_cast<uint64_t>(p2i(CAST_FROM_FN_PTR(address, G1BarrierSetRuntime::write_ref_field_post_entry))));
   define_global("SharedRuntime.complete_monitor_unlocking_C",       int64_type, static_cast<uint64_t>(p2i(CAST_FROM_FN_PTR(address, SharedRuntime::complete_monitor_unlocking_C))));
   // Allocation-free helpers called through absolute addresses in template.ll.
-  define_global("JeandleRuntimeRoutine.check_secondary_supers",     int64_type, static_cast<uint64_t>(p2i(CAST_FROM_FN_PTR(address, JeandleRuntimeRoutine::check_secondary_supers))));
   define_global("JeandleRuntimeRoutine.string_indexof_linear",      int64_type, static_cast<uint64_t>(p2i(CAST_FROM_FN_PTR(address, JeandleRuntimeRoutine::string_indexof_linear))));
 
   define_global("VMOptions.UseTLAB",                                int1_type, static_cast<uint64_t>(UseTLAB));

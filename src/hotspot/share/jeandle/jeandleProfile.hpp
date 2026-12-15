@@ -42,8 +42,7 @@ class JeandleProfile : public StackObj {
   ciMethod*     _method;
   ciMethodData* _mdo;
 
-  // C2-compatible speculation failure gates. Keep them private so callers use
-  // devirtualization_at() as the single receiver-profile policy entry point.
+  // C2-compatible speculation failure gates shared by profile consumers.
   bool has_trap_at(int bci, Deoptimization::DeoptReason reason) const;
   bool has_too_many_traps(Deoptimization::DeoptReason reason) const;
   bool has_too_many_recompiles(int bci,
@@ -79,6 +78,9 @@ class JeandleProfile : public StackObj {
   // The entries belong to the CI snapshot for this call site.
   const ciTypeStackSlotEntries* argument_profile_at(int bci) const;
   ProfilePtrKind argument_null_kind_at(int bci, const ciTypeStackSlotEntries* args, int index) const;
+
+  // A unique observed type justifies an exact class guard, not a type fact.
+  ciKlass* instanceof_klass_at(int bci) const;
 
   // Single JDK-side entry point for receiver profile maturity, morphism,
   // target resolution, and speculative trap gating.

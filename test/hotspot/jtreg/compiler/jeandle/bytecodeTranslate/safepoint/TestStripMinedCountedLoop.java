@@ -405,12 +405,16 @@ public class TestStripMinedCountedLoop {
     private static void checkCountedOverBudgetConstantStructural(String out) {
         String suffix = CLASS + "_countedOverBudgetConstant";
         checkPipelineShape(out, suffix);
-        String wrapped = findStripMiningAfter(out, suffix, ".outer.latch");
-        Asserts.assertNotNull(wrapped,
-            suffix + ": 1001 iterations must exceed the 1000-iteration budget");
-        IRDumpParser.assertContains(wrapped, MARKED_POLL,
-            suffix + ": the over-budget loop must retain outer backedge coverage");
-        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
+        String after = pollElimAfter(out, suffix, 1);
+        Asserts.assertTrue(after.lines().anyMatch(line ->
+                line.contains("icmp eq i32") && line.endsWith(", 1000")),
+            suffix + ": the first batch must stop after 1000 iterations");
+        IRDumpParser.assertContains(after, "xor i32 1000,",
+            suffix + ": the final iteration should be straight-line arithmetic");
+        Asserts.assertEquals(IRDumpParser.countPolls(after), 1,
+            suffix + ": the final iteration needs only the return poll");
+        Asserts.assertTrue(after.matches("(?s).*@jeandle\\.safepoint_poll\\(\\)[^\\n]*\\n\\s*ret i32 .*"),
+            suffix + ": the remaining poll must precede the return");
     }
 
     private static void checkCountedOverBudgetConstantTrace(String out) {

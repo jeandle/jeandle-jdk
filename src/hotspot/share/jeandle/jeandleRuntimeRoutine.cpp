@@ -231,11 +231,12 @@ bool JeandleRuntimeRoutine::ensure_hashcode_stubs(llvm::Module& module, llvm::Me
   return true;
 }
 
-bool JeandleRuntimeRoutine::supports_hashcode(int kind) {
-  // A failed installation leaves the kind on the ordinary Java path.
+bool JeandleRuntimeRoutine::supports_hashcode(int kind, bool inline_length) {
+  // Known short ranges do not use the shared stub. Other callers keep
+  // the Java fallback if its installation failed.
   for (const auto& stub : hashcode_stubs) {
     if (stub.kind == kind) {
-      return !Atomic::load_acquire(&stub.failed);
+      return inline_length || !Atomic::load_acquire(&stub.failed);
     }
   }
   return false;
@@ -277,10 +278,6 @@ static bool check_jeandle_compiled_frame(JavaThread* thread) {
   return true;
 }
 #endif // ASSERT
-
-JRT_LEAF(jint, JeandleRuntimeRoutine::check_secondary_supers(Klass* sub, Klass* super))
-  return sub->is_subtype_of(super) ? 1 : 0;
-JRT_END
 
 JRT_LEAF(jint, JeandleRuntimeRoutine::string_indexof_linear(const uint8_t* src, jint src_count,
                                                             const uint8_t* tgt, jint tgt_count,

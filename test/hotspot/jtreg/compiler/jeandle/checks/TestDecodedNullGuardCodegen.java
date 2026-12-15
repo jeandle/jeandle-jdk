@@ -53,9 +53,9 @@ import sun.jvm.hotspot.debugger.posix.elf.ELFFileParser;
 /**
  * A field load can carry its null check in a zero-base mode, even
  * when the machine instruction compares only the low 32 bits of the address.
- * With a heap base register the machine pass cannot fold the access, and the
- * wide form pays the null-safe decode on every path: the guard then compares
- * the narrow value. The loop variable of a list walk is merged from decoded
+ * With a protected heap base, an indexed field load can carry the guard
+ * of a narrow value. Explicit branches still compare the narrow value.
+ * The loop variable of a list walk is merged from decoded
  * values and is compared in the narrow form with a heap base register only.
  */
 public class TestDecodedNullGuardCodegen {
@@ -74,8 +74,8 @@ public class TestDecodedNullGuardCodegen {
 
     // Both the receiver and the decoded field are dereferenced right after
     // their guard: the access is the faulting check of the receiver's guard
-    // in every heap mode, and of the decoded field's guard with a zero
-    // heap base only.
+    // in every heap mode. A protected heap base also permits an indexed
+    // faulting load for the decoded field.
     static int chain(Box holder) {
         return holder.first.value;
     }
@@ -151,6 +151,16 @@ public class TestDecodedNullGuardCodegen {
         Asserts.assertEquals(optional(holder), 7);
         Asserts.assertEquals(optional(new Box()), -1);
         Asserts.assertEquals(deep(holder), 13);
+        wb.fullGC();
+        Asserts.assertTrue(wb.isMethodCompiled(deep), "deep compiled after GC");
+        Asserts.assertEquals(deep(holder), 13);
+        try {
+            deep(holder.first);
+            throw new AssertionError("missing NullPointerException");
+        } catch (NullPointerException expected) {
+            Asserts.assertEquals(expected.getStackTrace()[0].getMethodName(), "deep");
+            Asserts.assertTrue(expected.getMessage().contains("\"value\""), expected.getMessage());
+        }
         Asserts.assertEquals(shared(holder), 20);
         Asserts.assertEquals(walk(), 20);
         Asserts.assertEquals(fields(holder, holder.first), 7);
@@ -237,19 +247,17 @@ public class TestDecodedNullGuardCodegen {
         return code.lines().filter(line -> line.contains("TEST32rr ")).count();
     }
 
-    private static int checkChain(String code, int accesses, boolean disjoint, boolean shift4) {
+    private static int checkChain(String code, int accesses, boolean shift4) {
         // The receiver is a wide argument: its guard takes the faulting form
         // in every mode. A shift by four does not fit the address scale.
         // The selector can use its flags directly for the null branch.
-        int expected = disjoint ? 1 : accesses - (shift4 ? explicitGuards(code, "SHL64ri") : 0);
+        int expected = accesses - (shift4 ? explicitGuards(code, "SHL64ri") : 0);
         Asserts.assertTrue(expected >= 1, "the receiver has a faulting load");
         Asserts.assertEQ(faultingAccesses(code), (long) expected, "faulting accesses in chain");
         Asserts.assertEquals(code.contains("CMOV"), false, "no null-safe decode");
-        // With a heap base register the decoded field is compared in the
-        // narrow form: its guard is an explicit test.
-        Asserts.assertEquals(explicitGuards(code, "TEST32rr"), disjoint ? accesses - 1 : 0,
+        Asserts.assertEquals(explicitGuards(code, "TEST32rr"), 0,
                 "explicit guard of the decoded field");
-        Asserts.assertEQ(narrowTests(code), disjoint ? accesses - 1L : 0L, "narrow tests in chain");
+        Asserts.assertEQ(narrowTests(code), 0L, "narrow tests in chain");
         Asserts.assertEquals(DECODE_SHIFT.matcher(code).find(), shift4,
                 "the scale of a field address is limited to eight");
         return expected;
@@ -341,11 +349,11 @@ public class TestDecodedNullGuardCodegen {
         builder.directory(dir.toFile());
         String output = ProcessTools.executeProcess(builder).shouldHaveExitValue(0).getOutput();
         String chain = machineCode(output, "chain");
-        int chainFaults = checkChain(chain, 2, disjoint, shift4);
+        int chainFaults = checkChain(chain, 2, shift4);
         checkWalk(machineCode(output, "walk"), disjoint, unscaled);
         String optional = machineCode(output, "optional");
         String deep = machineCode(output, "deep");
-        int deepFaults = checkChain(deep, 3, disjoint, shift4);
+        int deepFaults = checkChain(deep, 3, shift4);
         if (!shift4) {
             Asserts.assertTrue(narrowTests(optional) >= 1, "explicit null check uses a narrow comparison");
         }
