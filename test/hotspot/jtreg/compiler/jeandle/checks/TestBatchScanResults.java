@@ -87,7 +87,12 @@ public class TestBatchScanResults {
             String ir = CheckLoopShape.ordinaryRoot(compiled(name));
             long loads = ir.lines().filter(line -> line.contains("load atomic i32")
                     && line.contains("%array_element_address")).count();
-            Asserts.assertTrue(loads >= 4, "Missing unrolled loads in " + name);
+            // A strided vector reduction can replace the unrolled scalar loads.
+            boolean vectorSum = ir.contains("vector.body:") && ir.contains("@llvm.vector.reduce.add.")
+                    && (ir.contains("load <") || ir.contains("@llvm.masked.load.")
+                        || ir.contains("@llvm.masked.gather.") || ir.contains("@llvm.vp.load.")
+                        || ir.contains("@llvm.vp.gather."));
+            Asserts.assertTrue(loads >= 4 || vectorSum, "Missing batched loads in " + name);
         }
 
         // The first new exit may deoptimize. Later calls must recover the
