@@ -54,7 +54,7 @@ public class TestLibmConstantEval {
 
         for (String name : List.of("sinConstant", "powConstant", "log10Constant")) {
             Method method = Kernel.class.getMethod(name, double.class);
-            String definition = "define hotspotcc double .*_" + name + "\\(D\\)D.*";
+            String definition = "define hotspotcc (?:noundef )?double .*_" + name + "\\(D\\)D.*";
             // The raw dump still carries the runtime call before optimization
             // (stub entry or SharedRuntime inttoptr, platform dependent).
             FileCheck raw = new FileCheck(dump, method, false);

@@ -589,6 +589,19 @@ define SetupRunMicroTestBody
   # Current tests needs to open java.io
   $1_MICRO_JAVA_OPTIONS += --add-opens=java.base/java.io=ALL-UNNAMED
 
+  # The filter is a Java regular expression, often just a method name.
+  # Let JMH resolve it, including exclusions, before choosing controller flags.
+  $1_MICRO_BENCHMARKS_JAR := $$(abspath $$($1_MICRO_BENCHMARKS_JAR))
+  $1_MICRO_TEST_JDK := $$(abspath $$($1_MICRO_TEST_JDK))
+  $1_MICRO_WHITEBOX := $$(dir $$($1_MICRO_BENCHMARKS_JAR))whitebox.jar
+  $1_MICRO_LIST := $$($1_TEST_SUPPORT_DIR)/benchmarks.txt
+  ifeq ($$(filter -Djmh.blackhole.mode=%, $$($1_MICRO_JAVA_OPTIONS)), )
+    $1_JEANDLE_BLACKHOLE := -Djmh.blackhole.mode=FULL_DONTINLINE
+  endif
+  ifeq ($$(filter -foe -foe=%, $$(MICRO_OPTIONS)), )
+    $1_JEANDLE_FAIL := -foe true
+  endif
+
   # Save output as JSON or CSV file
   ifneq ($$(MICRO_RESULTS_FORMAT), )
     $1_MICRO_BASIC_OPTIONS += -rf $$(MICRO_RESULTS_FORMAT)
@@ -596,7 +609,7 @@ define SetupRunMicroTestBody
   endif
 
   # Set library path for native dependencies
-  $1_JMH_JVM_ARGS := -Djava.library.path=$$(TEST_IMAGE_DIR)/micro/native
+  $1_JMH_JVM_ARGS := -Djava.library.path=$$(abspath $$(TEST_IMAGE_DIR)/micro/native)
 
   ifneq ($$(MICRO_VM_OPTIONS)$$(MICRO_JAVA_OPTIONS), )
     $1_JMH_JVM_ARGS += $$(MICRO_VM_OPTIONS) $$(MICRO_JAVA_OPTIONS)
@@ -625,13 +638,27 @@ define SetupRunMicroTestBody
 	$$(call LogWarn, Running test '$$($1_TEST)')
 	$$(call MakeDir, $$($1_TEST_RESULTS_DIR) $$($1_TEST_SUPPORT_DIR))
 	$$(call ExecuteWithLog, $$($1_TEST_SUPPORT_DIR)/micro, ( \
-	    $$(FIXPATH) $$($1_MICRO_TEST_JDK)/bin/java $$($1_MICRO_JAVA_OPTIONS) \
-	        -jar $$($1_MICRO_BENCHMARKS_JAR) \
-	        $$($1_MICRO_ITER) $$($1_MICRO_FORK) $$($1_MICRO_TIME) \
-	        $$($1_MICRO_WARMUP_ITER) $$($1_MICRO_WARMUP_TIME) \
-	        $$($1_MICRO_VM_OPTIONS) $$($1_MICRO_BASIC_OPTIONS) $$(MICRO_OPTIONS) \
-	        $$($1_TEST_NAME) \
-	        > >($(TEE) $$($1_TEST_RESULTS_DIR)/micro.txt) \
+	    ( $$(FIXPATH) $$($1_MICRO_TEST_JDK)/bin/java $$($1_MICRO_JAVA_OPTIONS) \
+	        -jar $$($1_MICRO_BENCHMARKS_JAR) -l $$(MICRO_OPTIONS) \
+	        $$(call ShellQuote,$$($1_TEST_NAME)) > $$($1_MICRO_LIST) || exit 1; \
+	      blackhole=; foe=; \
+	      if $$(GREP) -q '^org\.openjdk\.bench\.jeandle\.' $$($1_MICRO_LIST); then \
+	        blackhole='$$($1_JEANDLE_BLACKHOLE)'; foe='$$($1_JEANDLE_FAIL)'; \
+	        if [ -n "$$$$blackhole" ]; then \
+	          $$(ECHO) "Jeandle selection uses Java Blackholes for all selected benchmarks"; \
+	        fi; \
+	      fi; \
+	      if $$(GREP) -q '^org\.openjdk\.bench\.jeandle\.shortosr\.' $$($1_MICRO_LIST); then \
+	        $$(CP) $$($1_MICRO_WHITEBOX) $$($1_TEST_SUPPORT_DIR)/ && \
+	            $$(CD) $$($1_TEST_SUPPORT_DIR) || exit 1; \
+	      fi; \
+	      $$(FIXPATH) $$($1_MICRO_TEST_JDK)/bin/java $$($1_MICRO_JAVA_OPTIONS) $$$$blackhole \
+	          -jar $$($1_MICRO_BENCHMARKS_JAR) \
+	          $$($1_MICRO_ITER) $$($1_MICRO_FORK) $$($1_MICRO_TIME) \
+	          $$($1_MICRO_WARMUP_ITER) $$($1_MICRO_WARMUP_TIME) \
+	          $$($1_MICRO_VM_OPTIONS) $$($1_MICRO_BASIC_OPTIONS) $$$$foe $$(MICRO_OPTIONS) \
+	          $$(call ShellQuote,$$($1_TEST_NAME)) \
+	    ) > >($(TEE) $$($1_TEST_RESULTS_DIR)/micro.txt) \
 	    && $$(ECHO) $$$$? > $$($1_EXITCODE) \
 	    || $$(ECHO) $$$$? > $$($1_EXITCODE) \
 	))

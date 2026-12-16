@@ -19,7 +19,7 @@ import subprocess
 def extract(template):
     source = template.read_text()
     begin = source.index("define private hotspotcc i32 @jeandle.vectorized_hashcode(")
-    end = source.index("\n; Helpers use data pointers only within the leaf kernel.", begin)
+    end = source.index("\n}", begin) + 2
     body = source[begin:end]
     return (body.replace("define private hotspotcc", "define")
             .replace(" addrspace(1)", "")

@@ -668,10 +668,8 @@ public class TestVectorizedHashCode {
         java.nio.file.Path dirA = java.nio.file.Files.createTempDirectory("jeandle_vhc_avx2");
         jdk.test.lib.process.OutputAnalyzer outA = runForensicsFork(dirA, "-XX:UseAVX=2");
         java.util.List<java.nio.file.Path> dumpsA = optimizedDumps(dirA);
-        // The op call is visible in the pre-optimization dump; phase-1
-        // lowering has inlined (and deleted) it by the optimized dump. Match
-        // a call line, not the bare symbol: every module dump carries the
-        // op's definition even where the intrinsic was declined.
+        // Match a call in the pre-optimization dump. Each module carries
+        // the op definition even if the intrinsic was declined.
         try (java.util.stream.Stream<java.nio.file.Path> all =
                      java.nio.file.Files.walk(dirA)) {
             boolean foundOpCall = all.filter(p -> p.getFileName().toString().endsWith(".ll"))
@@ -680,11 +678,13 @@ public class TestVectorizedHashCode {
                 throw new AssertionError("compiled IR does not call jeandle.vectorized_hashcode");
             }
         }
-        if (!dynDumpContains(dumpsA, "mul <8 x i32>")) {
-            throw new AssertionError("UseAVX=2 IR has no 8-lane hash vector multiply");
-        }
-        if (dynDumpContains(dumpsA, "<16 x i32>")) {
-            throw new AssertionError("UseAVX=2 IR unexpectedly retains 16-lane hash IR");
+        for (String type : new String[]{"Byte", "Boolean", "Short", "Char", "Utf16", "Int"}) {
+            String kind = type.equals("Utf16") ? "char" : type.toLowerCase(java.util.Locale.ROOT);
+            requireHashCall(dumpsA, "hash" + type + "Dyn", kind);
+            String stub = hashStub(dumpsA, kind);
+            if (!stub.contains("mul <8 x i32>") || stub.contains("<16 x i32>")) {
+                throw new AssertionError("unexpected UseAVX=2 vector width for " + kind);
+            }
         }
         for (String method : new String[]{"hashShortConst8", "hashCharConst8", "hashUtf16Const8"}) {
             for (java.nio.file.Path dump : requireDumps(dumpsA, method)) {
@@ -720,24 +720,24 @@ public class TestVectorizedHashCode {
         // PEA shapes, judged on the expanded (optimized) IR: a constant-length
         // hash over a fresh allocation folds on the virtual array to the
         // exact constant (31*(31*(31*(31*1+1)+2)+3)+4 = 955331); a dynamic
-        // length keeps the op, whose expanded 8-lane loop survives.
+        // length requires a real array for the leaf call.
         boolean freshFolded = dumpsA.stream()
                 .filter(p -> p.getFileName().toString().contains("hashFreshConstant_"))
                 .anyMatch(p -> dumpText(p).contains("ret i32 955331"));
         if (!freshFolded) {
             throw new AssertionError("constant-length fresh-array hash did not fold to 955331");
         }
-        boolean dynamicMaterialized = dumpsA.stream()
-                .filter(p -> p.getFileName().toString().contains("hashFreshDynamicLen_"))
-                .anyMatch(p -> dumpText(p).contains("mul <8 x i32>"));
-        if (!dynamicMaterialized) {
-            throw new AssertionError("dynamic-length fresh-array hash lost the vector body");
-        }
-
+        requireHashCall(dumpsA, "hashFreshDynamicLen", "byte");
         for (String type : new String[]{"Byte", "Short", "Char", "Int"}) {
-            if (requireDumps(dumpsA, "hashArrays" + type).stream()
-                    .noneMatch(p -> dumpText(p).contains("mul <8 x i32>"))) {
-                throw new AssertionError("public " + type + " hash wrapper has no vector body");
+            if (type.equals("Int") && jdk.test.lib.Platform.isX64()) {
+                for (java.nio.file.Path dump : requireDumps(dumpsA, "hashArraysInt")) {
+                    String text = dumpText(dump);
+                    if (text.contains("@jeandle_hashcode_int") || !text.contains("mul <8 x i32>")) {
+                        throw new AssertionError("expected specialized whole-array hash in " + dump);
+                    }
+                }
+            } else {
+                requireHashCall(dumpsA, "hashArrays" + type, type.toLowerCase(java.util.Locale.ROOT));
             }
         }
         requireDumps(dumpsA, "hashDynamicType");
@@ -761,7 +761,7 @@ public class TestVectorizedHashCode {
                                           "hashFreshUtf16", "hashFreshNegative"}) {
             for (java.nio.file.Path dump : requireDumps(dumpsA, method)) {
                 String text = dumpText(dump);
-                if (allocates(text) || dumpCallsOp(dump)) {
+                if (allocates(text) || dumpCallsOp(dump) || text.contains("@jeandle_hashcode_")) {
                     throw new AssertionError(method + " did not eliminate its hash and allocation: " + dump);
                 }
             }
@@ -784,7 +784,8 @@ public class TestVectorizedHashCode {
             java.nio.file.Path dirB = java.nio.file.Files.createTempDirectory("jeandle_vhc_avx512");
             runForensicsFork(dirB, "-XX:UseAVX=3");
             java.util.List<java.nio.file.Path> dumpsB = optimizedDumps(dirB);
-            if (!dynDumpContains(dumpsB, "mul <16 x i32>")) {
+            requireHashCall(dumpsB, "hashByteDyn", "byte");
+            if (!hashStub(dumpsB, "byte").contains("mul <16 x i32>")) {
                 throw new AssertionError("UseAVX=3 IR has no 16-lane hash vector multiply");
             }
             // AVX-512 groups start at 64 elements. The grouped 8-lane tier
@@ -795,17 +796,19 @@ public class TestVectorizedHashCode {
 
     private static boolean stringHashLowered(java.util.List<java.nio.file.Path> dumps, String coder) {
         String widening = coder.equals("StringLatin1") ? "zext <8 x i8>" : "zext <8 x i16>";
-        java.util.function.Predicate<java.nio.file.Path> vectorBody = p -> {
-            String text = dumpText(p);
-            return text.contains(widening) && text.contains("mul <8 x i32>");
-        };
+        String kind = coder.equals("StringLatin1") ? "boolean" : "char";
+        String stub = hashStub(dumps, kind);
+        if (!stub.contains(widening) || !stub.contains("mul <8 x i32>")) {
+            throw new AssertionError("missing unsigned hash vector body for " + coder);
+        }
+        java.util.function.Predicate<java.nio.file.Path> callsStub = p -> callsHashStub(dumpText(p), kind);
         return dumps.stream()
                 .filter(p -> p.getFileName().toString().contains("hashStringDyn_"))
-                .anyMatch(p -> vectorBody.test(p)
+                .anyMatch(p -> callsStub.test(p)
                         || (dumpText(p).contains("java_lang_" + coder + "_hashCode")
                             && dumps.stream()
                                 .filter(q -> q.getFileName().toString().contains("java_lang_" + coder + "_hashCode_"))
-                                .anyMatch(vectorBody)));
+                                .anyMatch(callsStub)));
     }
 
     private static boolean allocates(String text) {
@@ -820,7 +823,7 @@ public class TestVectorizedHashCode {
                     String text = dumpText(p);
                     // At this phase retained allocations use TLAB IR and a
                     // statepoint whose runtime target is new_array.
-                    return !allocates(text)
+                    return !allocates(text) && !text.contains("@jeandle_hashcode_")
                             && text.matches("(?s).*\\bmul i32 [^\\n]*, 1353309697(?:\\n|, !).*")
                             && !text.contains("mul <8 x i32>");
                 });
@@ -835,7 +838,7 @@ public class TestVectorizedHashCode {
                 "-Xbatch", "-XX:-TieredCompilation", "-XX:CompileThreshold=1000",
                 "-XX:+IgnoreUnrecognizedVMOptions",
                 "-XX:+UseJeandleCompiler", avxFlag,
-                "-Xlog:jeandle=debug", "-XX:+JeandleDumpIR",
+                "-Xlog:jeandle=debug", "-XX:+JeandleDumpIR", "-XX:+JeandleDumpRuntimeStubs",
                 "-XX:JeandleDumpDirectory=" + dumpDirectory,
                 "-XX:CompileCommand=quiet",
                 "-XX:CompileCommand=compileonly,compiler.jeandle.intrinsic.TestVectorizedHashCode::hash*",
@@ -871,10 +874,29 @@ public class TestVectorizedHashCode {
         return matches;
     }
 
-    private static boolean dynDumpContains(java.util.List<java.nio.file.Path> dumps, String needle) {
-        return dumps.stream()
-                .filter(p -> p.getFileName().toString().contains("hashByteDyn"))
-                .anyMatch(p -> dumpText(p).contains(needle));
+    private static boolean callsHashStub(String text, String kind) {
+        return text.contains("call hotspotcc i32 @jeandle_hashcode_" + kind + "(");
+    }
+
+    private static void requireHashCall(java.util.List<java.nio.file.Path> dumps, String method, String kind) {
+        for (java.nio.file.Path dump : requireDumps(dumps, method)) {
+            if (!callsHashStub(dumpText(dump), kind)) {
+                throw new AssertionError("missing " + kind + " hash stub call in " + dump);
+            }
+        }
+    }
+
+    private static String hashStub(java.util.List<java.nio.file.Path> dumps, String kind) {
+        java.util.List<java.nio.file.Path> matches = dumps.stream()
+                .filter(p -> p.getFileName().toString().startsWith("jeandle_hashcode_" + kind + "_")).toList();
+        if (matches.size() != 1) {
+            throw new AssertionError("expected one shared " + kind + " hash stub, found " + matches);
+        }
+        String text = dumpText(matches.get(0));
+        if (text.contains("@safepoint_handler") || text.contains("@llvm.experimental.gc.statepoint")) {
+            throw new AssertionError("unexpected safepoint in " + matches.get(0));
+        }
+        return text;
     }
 
     private static boolean hostHasAvx512() {

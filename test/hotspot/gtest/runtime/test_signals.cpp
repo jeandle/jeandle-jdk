@@ -24,6 +24,7 @@
 #include "precompiled.hpp"
 #ifndef _WIN32
 #include "runtime/os.hpp"
+#include "signals_posix.hpp"
 #include "utilities/ostream.hpp"
 #include "unittest.hpp"
 
@@ -32,6 +33,25 @@
 #include <stdio.h>
 #include <sys/ucontext.h>
 #include <string.h>
+
+TEST(PosixSignals, fault_address) {
+  siginfo_t info = {};
+  EXPECT_EQ(nullptr, PosixSignals::fault_address(&info));
+  info.si_addr = reinterpret_cast<void*>(128);
+  EXPECT_EQ(info.si_addr, PosixSignals::fault_address(&info));
+#ifdef _LP64
+  info.si_addr = reinterpret_cast<void*>(UINT64_C(0xffffffffffffff80));
+  EXPECT_EQ(info.si_addr, PosixSignals::fault_address(&info));
+  info.si_addr = reinterpret_cast<void*>(UINT64_C(0x00ffffffffffff80));
+#ifdef AARCH64
+  EXPECT_EQ(reinterpret_cast<void*>(UINT64_C(0xffffffffffffff80)), PosixSignals::fault_address(&info));
+#else
+  EXPECT_EQ(info.si_addr, PosixSignals::fault_address(&info));
+#endif
+  info.si_addr = reinterpret_cast<void*>(UINT64_C(0x007fffffffffffff));
+  EXPECT_EQ(info.si_addr, PosixSignals::fault_address(&info));
+#endif
+}
 
 extern "C" {
   static void sig_handler(int sig) {

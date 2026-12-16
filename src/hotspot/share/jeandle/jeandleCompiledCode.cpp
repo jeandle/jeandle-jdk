@@ -569,7 +569,10 @@ void JeandleCompiledCode::fill_one_scope_value(const StackMapParser& stackmaps,
     }
     break;
   }
+  case T_NARROWOOP:
   case T_OBJECT: {
+    bool narrow = static_cast<BasicType>(encode.basicType()) == T_NARROWOOP;
+    assert(!narrow || UseCompressedOops, "compressed reference in scope");
     if (is_constant) {
       uint64_t v = StackMapUtil::getConstantUlong(stackmaps, location);
       if (v == 0L) {
@@ -579,7 +582,7 @@ void JeandleCompiledCode::fill_one_scope_value(const StackMapParser& stackmaps,
         ShouldNotReachHere();
       }
     } else {
-      array->append(new_location_value(location, Location::oop));
+      array->append(new_location_value(location, narrow ? Location::narrowoop : Location::oop));
     }
     break;
   }

@@ -105,9 +105,12 @@ public class TestAllocateUninitializedArray {
             }
             Asserts.assertTrue(privateIR.lines().anyMatch(line ->
                     line.matches(".*invoke hotspotcc .*@jeandle\\.new_array.*i1 true, i1 false.*")));
-            Asserts.assertTrue(privateIR.lines().anyMatch(line ->
-                    line.contains("invoke hotspotcc") && line.contains("jdk_internal_misc_Unsafe_allocateUninitializedArray0")
-                            && !line.contains("nonnull")), "private fallback must permit null");
+            // Return attributes precede the callee; receiver arguments may be nonnull.
+            Asserts.assertTrue(privateIR.lines()
+                    .filter(line -> line.contains("invoke hotspotcc")
+                            && line.contains("jdk_internal_misc_Unsafe_allocateUninitializedArray0"))
+                    .anyMatch(line -> !line.substring(0, line.indexOf('@')).contains("nonnull")),
+                    "private fallback must permit null");
             FileCheck folded = new FileCheck(dump.toString(),
                     Workload.class.getMethod("allocateBytes", int.class), true);
             folded.checkPattern("(call|invoke) hotspotcc token .*@llvm\\.experimental\\.gc\\.statepoint.*@new_array");

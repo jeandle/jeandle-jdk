@@ -9,12 +9,17 @@
 
 package compiler.jeandle.intrinsic;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -23,6 +28,7 @@ import jdk.test.lib.Platform;
 import jdk.test.lib.process.OutputAnalyzer;
 import jdk.test.lib.process.ProcessTools;
 import jdk.test.whitebox.WhiteBox;
+import jdk.test.whitebox.code.NMethod;
 
 final class ChecksumBase64TestSupport {
     record Entry(String id, String flag, String owner, String method,
@@ -104,35 +110,33 @@ final class ChecksumBase64TestSupport {
                     && output.getOutput().contains("FLAG " + entry.flag() + " true");
             Pattern log = Pattern.compile("Method `[^\\n]*" + Pattern.quote(entry.owner() + "."
                     + entry.method() + "(") + "[^\\n]* is parsed as intrinsic");
-            Asserts.assertEQ(log.matcher(output.getOutput()).find(), enabled,
-                    entry.id() + " intrinsic recognition in " + mode);
-            StringBuilder ir = new StringBuilder();
-            boolean memoryEffects = false;
-            try (var paths = Files.list(dump)) {
-                for (Path path : paths.filter(p -> p.getFileName().toString()
-                        .startsWith(entry.irOwner().split("\\(", 2)[0])).filter(p -> p.toString().endsWith(".ll"))
-                        .toList()) {
-                    String module = Files.readString(path);
-                    if (!module.contains("@\"" + entry.irOwner() + ".")) {
-                        continue;
-                    }
-                    ir.append(module);
-                    // Attribute group numbers are per module, so check memory
-                    // effects inside each module before concatenating.
-                    if (enabled && !entry.id().equals("_updateCRC32")) {
-                        memoryEffects |= callHasMemoryEffects(module, entry.id());
-                    }
-                }
+            String stdout = output.getStdout().replace("\r\n", "\n");
+            String marker = "EXECUTED " + entry.irOwner() + " ";
+            String id = stdout.lines().filter(line -> line.startsWith(marker))
+                    .findFirst().orElseThrow().substring(marker.length());
+            String compilation = compilationLog(stdout, entry.irOwner(), id);
+            Asserts.assertEQ(log.matcher(compilation).find(), enabled,
+                    entry.id() + " intrinsic recognition in " + mode + " compile_id=" + id);
+            Path file = dump.resolve(id + ".ll");
+            String ir = Files.readString(file);
+            Asserts.assertTrue(Pattern.compile("(?m)^define [^\\n]*@\"" + Pattern.quote(entry.irOwner())
+                    + "\\.[0-9]+\\.root\"\\(").matcher(ir).find(), "ordinary root for " + file);
+            // Lowering can consume invariant.load and split a heap offset into two GEPs.
+            String input = Files.readString(dump.resolve(id + "-input.ll"));
+            boolean byteCrc = entry.id().equals("_updateCRC32");
+            if (byteCrc) {
+                Asserts.assertEQ(Pattern.compile(entry.irPattern()).matcher(input).find(), enabled,
+                        "byte CRC invariant table load in " + mode);
             }
-            Asserts.assertTrue(ir.length() > 0, "no caller IR for " + entry.id());
-            Asserts.assertEQ(Pattern.compile(entry.irPattern()).matcher(ir).find(), enabled,
-                    entry.id() + " emitted implementation in " + mode + " at " + dump);
-            if (enabled && !entry.id().equals("_updateCRC32")) {
-                checkStubAbi(ir.toString(), entry.id(), mode);
-                Asserts.assertTrue(memoryEffects,
-                        entry.id() + " argmem-only stub memory effects in " + mode + " at " + dump);
+            Asserts.assertEQ(byteCrc ? ir.contains("%crc32.byte.value = load i32")
+                    : Pattern.compile(entry.irPattern()).matcher(ir).find(), enabled,
+                    entry.id() + " emitted implementation in " + mode + " at " + file);
+            if (enabled && !byteCrc) {
+                checkStubAbi(ir, input, entry.id(), mode);
+                Asserts.assertTrue(callHasMemoryEffects(ir, entry.id()),
+                        entry.id() + " argmem-only stub memory effects in " + mode + " at " + file);
             }
-            System.out.println("PATH " + mode + " " + entry.id() + " " + enabled + " " + dump);
+            System.out.println("PATH " + mode + " " + entry.id() + " " + enabled + " compile_id=" + id);
         }
         // Keep the dump only when a check above failed.
         deleteRecursively(dump);
@@ -160,7 +164,7 @@ final class ChecksumBase64TestSupport {
                 ? List.of("base64_decode_stub", "StubRoutines_" + stub) : List.of("StubRoutines_" + stub);
     }
 
-    private static void checkStubAbi(String ir, String id, String mode) {
+    private static void checkStubAbi(String ir, String input, String id, String mode) {
         boolean base64 = id.startsWith("_base64_");
         boolean direct = id.contains("ByteBuffer");
         String heap = "ptr addrspace(1)";
@@ -190,7 +194,7 @@ final class ChecksumBase64TestSupport {
                     + "\\s*(%[a-zA-Z0-9_.]+) = add i64 [0-9]+, \\1\\n"
                     + "\\s*%[a-zA-Z0-9_.]+ = getelementptr inbounds i8, ptr addrspace\\(1\\) "
                     + "%[a-zA-Z0-9_.]+, i64 \\2");
-            Asserts.assertTrue(address.matcher(ir).find(), "native-width array offset for " + id);
+            Asserts.assertTrue(address.matcher(input).find(), "native-width array offset for " + id);
         }
     }
 
@@ -220,21 +224,63 @@ final class ChecksumBase64TestSupport {
                 .findFirst().orElseThrow();
     }
 
+    static String compilationLog(String stdout, String owner, String id) {
+        int end = stdout.indexOf("COMPILED " + owner + " " + id + "\n");
+        int start = stdout.lastIndexOf("ENQUEUE " + owner + "\n", end);
+        Asserts.assertTrue(start >= 0, "missing compilation of " + owner + " " + id);
+        String compilation = stdout.substring(start, end);
+        Asserts.assertTrue(compilation.contains("Optimizing " + owner.substring(0, owner.indexOf('('))
+                + " compile_id=" + id + " entry_bci=-1"), "missing ordinary compilation " + id);
+        return compilation;
+    }
+
+    private static final Map<Method, Integer> installed = new HashMap<>();
+
+    private static String signature(Method method) {
+        return method.getDeclaringClass().getName().replace('.', '_') + "_" + method.getName()
+                + MethodType.methodType(method.getReturnType(), method.getParameterTypes()).descriptorString();
+    }
+
+    private static int compileId(Method method) {
+        NMethod code = NMethod.get(method, false);
+        Asserts.assertNotNull(code, "ordinary entry for " + method);
+        Asserts.assertEQ(code.compiler, "jeandle", "compiler for " + method);
+        Asserts.assertEQ(code.comp_level, 4, "compiler level for " + method);
+        return code.compile_id;
+    }
+
     static void compile(List<Method> methods) {
         WhiteBox wb = WhiteBox.getWhiteBox();
-        Asserts.assertTrue(Boolean.TRUE.equals(wb.getBooleanVMFlag("UseJeandleCompiler")));
+        Path dump = Path.of(wb.getStringVMFlag("JeandleDumpDirectory"));
         for (Method method : methods) {
+            String owner = signature(method);
+            System.out.println("ENQUEUE " + owner);
             Asserts.assertTrue(wb.enqueueMethodForCompilation(method, 4), "enqueue " + method);
-            Asserts.assertTrue(wb.isMethodCompiled(method), "install " + method);
-            Asserts.assertEQ(wb.getMethodCompilationLevel(method), 4, "compiler level " + method);
-            System.out.println("COMPILED " + method);
+            int id = compileId(method);
+            System.out.println("COMPILED " + owner + " " + id);
+            // -Xbatch serializes the explicit enqueues. Claim the optimized
+            // dump immediately, before any later deoptimization or retry.
+            String stem = owner.substring(0, owner.indexOf('(')) + "_";
+            try (var files = Files.list(dump)) {
+                List<Path> created = files.filter(p -> p.getFileName().toString().startsWith(stem)
+                        && p.toString().endsWith("_optimized.ll")).toList();
+                Asserts.assertEQ(created.size(), 1, "one optimized dump for " + method);
+                Path optimized = created.getFirst();
+                Path input = dump.resolve(optimized.getFileName().toString().replace("_optimized.ll", ".ll"));
+                Files.move(input, dump.resolve(id + "-input.ll"));
+                Files.move(optimized, dump.resolve(id + ".ll"));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            installed.put(method, id);
         }
     }
 
     static void executed(List<Method> methods) {
-        WhiteBox wb = WhiteBox.getWhiteBox();
         for (Method method : methods) {
-            Asserts.assertTrue(wb.isMethodCompiled(method), "caller remained installed: " + method);
+            int id = compileId(method);
+            Asserts.assertEQ(installed.get(method), Integer.valueOf(id), "stable caller " + method);
+            System.out.println("EXECUTED " + signature(method) + " " + id);
         }
         System.out.println("EXECUTED compiled callers");
     }

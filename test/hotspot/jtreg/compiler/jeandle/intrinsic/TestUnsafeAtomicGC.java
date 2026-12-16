@@ -96,6 +96,15 @@ public class TestUnsafeAtomicGC {
         public static void clearXchg(Cell cell) {
             U.getAndSetReference(cell, REF, null);
         }
+        public static boolean exchangeWasNull(Cell cell) {
+            return U.getAndSetReference(cell, REF, null) == null;
+        }
+        public static boolean compareWitnessWasNull(Cell cell) {
+            return U.compareAndExchangeReference(cell, REF, null, null) == null;
+        }
+        public static Object compareNullWithNull(Cell cell) {
+            return U.compareAndExchangeReference(cell, REF, null, null);
+        }
         public static Object branchAcrossGC(boolean branch, Cell cell, Object expected, Object value) {
             Object old = branch ? U.compareAndExchangeReference(cell, REF, expected, null)
                                 : U.compareAndExchangeReferenceAcquire(cell, REF, expected, value);
@@ -134,11 +143,25 @@ public class TestUnsafeAtomicGC {
         System.out.println("ATOMIC-SATB-SNAPSHOT-RETAINED:" + retained);
     }
 
+    private static void checkNullWitnesses(Cell cell) {
+        cell.ref = cell;
+        Asserts.assertFalse(Ops.compareWitnessWasNull(cell));
+        Asserts.assertSame(cell.ref, cell);
+        Asserts.assertFalse(Ops.exchangeWasNull(cell));
+        Asserts.assertTrue(Ops.compareWitnessWasNull(cell));
+        Asserts.assertTrue(Ops.exchangeWasNull(cell));
+    }
+
     public static void main(String[] args) throws Exception {
         holder = new Cell();
         for (int i = 0; i < 4; i++) {
+            checkNullWitnesses(holder);
             Ops.installCAS(holder, i);
+            Object observed = holder.ref;
+            Asserts.assertSame(Ops.compareNullWithNull(holder), observed);
+            Asserts.assertSame(holder.ref, observed);
             Ops.clearCAS(holder);
+            Asserts.assertNull(Ops.compareNullWithNull(holder));
             Ops.installXchg(holder, i);
             Ops.clearXchg(holder);
             Object branchOld = new Payload(i);
@@ -158,6 +181,12 @@ public class TestUnsafeAtomicGC {
             Asserts.assertTrue(WB.enqueueMethodForCompilation(method, 4), method.toString());
             Asserts.assertTrue(WB.isMethodCompiled(method), "compiled " + method);
         }
+        checkNullWitnesses(holder);
+        Asserts.assertNull(Ops.compareNullWithNull(holder), "null/null CAS success witness");
+        Object mismatch = new Payload(42);
+        holder.ref = mismatch;
+        Asserts.assertSame(Ops.compareNullWithNull(holder), mismatch, "null/null CAS failure witness");
+        Asserts.assertSame(holder.ref, mismatch, "failed CAS preserves slot");
         WB.fullGC();
         Asserts.assertTrue(WB.isObjectInOldGen(holder), "old base for remembered-set updates");
         for (int i = 0; i < 20; i++) {
@@ -213,8 +242,10 @@ public class TestUnsafeAtomicGC {
                 }
                 for (int i = 0; i < snapshotCells.length; i++) {
                     if (i % 3 == 0) Ops.clearCAS(snapshotCells[i]);
-                    else if (i % 3 == 1) Ops.clearXchg(snapshotCells[i]);
-                    else {
+                    else if (i % 3 == 1) {
+                        if (i % 2 == 0) Ops.clearXchg(snapshotCells[i]);
+                        else Asserts.assertFalse(Ops.exchangeWasNull(snapshotCells[i]));
+                    } else {
                         // Negative control deliberately bypasses the reference
                         // pre-barrier, so the snapshot-only payload is unmarked.
                         if (WB.getBooleanVMFlag("UseCompressedOops")) U.putInt(snapshotCells[i], REF, 0);

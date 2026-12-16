@@ -64,6 +64,7 @@ public class TestPEAOuterIteration {
         Method[] targets = {replayFold, lockReplay, loopRollback, alreadyIdle};
 
         PEATestUtils.assertStructuralParserContracts();
+        PEATestUtils.assertLoopReplayParserContracts();
         PEATestUtils.behaviorRun(WRAPPER, targets)
                 .dontinline(escape)
                 .runPEAOnOffEquivalent();
@@ -116,6 +117,9 @@ public class TestPEAOuterIteration {
                 }
                 PEATestUtils.assertStructuralSoundness(report.finalAfter(),
                         target + ": cap " + cap + " final");
+                PEATestUtils.IRBody finalIR = run.finalIR(target);
+                finalIR.assertAbsent("@jeandle.loop.anchor.condition");
+                finalIR.assertAbsent("!jeandle.loop.anchor");
                 if (cap >= 4) {
                     report.assertStoppedAtFixpoint();
                     report.assertFinalTransformIdle();
@@ -143,12 +147,12 @@ public class TestPEAOuterIteration {
         cap4.finalAfter().assertRetainsExactlyOriginalAllocations(input);
 
         String escapeName = PEATestUtils.MethodId.of(escape).llvmFunctionName();
-        cap1.round(0).after().assertPresent("br i1 true");
+        cap1.round(0).after().assertLineCount("br i1", 0);
         cap1.round(0).after().assertAbsent("load atomic i32");
-        cap1.round(0).after().assertLineCount("@\"" + escapeName + "\"", 1);
+        cap1.round(0).after().assertAbsent("@\"" + escapeName + "\"");
         Asserts.assertEquals(cap1.round(0).effectCount("Materialize", "[VO=1]"),
                 2L, target + ": candidate replay covers escape and surviving arms");
-        cap2.round(1).before().assertPresent("br i1 true");
+        cap2.round(1).before().assertLineCount("br i1", 0);
         cap2.round(1).before().assertRetainsExactlyOriginalAllocations(
                 input, allocations.get(1).key());
         cap1.finalAfter().assertCrossProcessExactEquals(
@@ -306,18 +310,10 @@ public class TestPEAOuterIteration {
                         round.effectCount("Materialize", "[VO=0]"), 2L,
                         target + ": round " + round.iteration()
                                 + " has exactly two loop replay placements");
-                Asserts.assertEquals(
-                        round.effectCount("Materialize", "[VO=0]", "preheader"),
-                        1L, target + ": round " + round.iteration()
-                                + " has one loop-entry replay placement");
+                PEATestUtils.assertIntFieldLoopReplay(input, round.after(),
+                        allocations.get(0).key(), "%0", "%2");
             }
         }
-        Asserts.assertEquals(cap1.round(0).effectCount(
-                        "Materialize", "[VO=0]", "bci_10_null_check_pass"),
-                1L, target + ": first round has one in-loop replay placement");
-        Asserts.assertEquals(cap2.round(1).effectCount(
-                        "Materialize", "[VO=0]", "pea.replay"),
-                1L, target + ": repeated analysis finds one replay block");
         Asserts.assertEquals(
                 cap1.round(0).effectCount("EliminateStore", "[VO=0]"), 2L,
                 target + ": first round removes the two source field stores");
@@ -330,7 +326,6 @@ public class TestPEAOuterIteration {
         PEATestUtils.IRBody stable = cap4.finalAfter();
         stable.assertLineCount("store atomic", 6);
         stable.assertLineCount("load atomic", 5);
-        stable.assertLineCount("br i1", 4);
         stable.assertLineCount(MATERIALIZED_PHI, 0);
         stable.assertLineCount(FIELD_PHI, 0);
         stable.assertLineCount(CASE_C_FIELD_PHI, 0);

@@ -18,10 +18,10 @@
  */
 package org.openjdk.bench.jeandle;
 
-final class JeandleBenchmarkSupport {
+public final class JeandleBenchmarkSupport {
     private JeandleBenchmarkSupport() {}
 
-    static void requireJavaBlackhole() {
+    public static void requireJavaBlackhole() {
         // Jeandle needs the Java consumer to keep benchmark results alive.
         // Use the same consumer for C2 so the measurements remain comparable.
         if (Boolean.getBoolean("compilerBlackholesEnabled")) {

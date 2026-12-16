@@ -29,6 +29,12 @@
 ; We use a null personality function for exception handlers.
 @jeandle.personality = global ptr null
 
+; Kept opaque until scoped loop-check optimization consumes the checkpoint.
+declare noundef i1 @jeandle.loop.anchor.condition() nounwind willreturn memory(inaccessiblemem: readwrite)
+
+; Resolved after inlining when the consumers of the profiled argument are known.
+declare noundef i1 @jeandle.argument.null.profile(ptr addrspace(1) nocapture, i1) nounwind willreturn memory(inaccessiblemem: readwrite)
+
 ; Debug mode
 @DEBUG_MODE = external global i1
 
@@ -200,16 +206,23 @@ declare hotspotcc void @jeandle.membar_allocation_init(ptr addrspace(1) captures
 
 declare hotspotcc void @jeandle.clone_payload(ptr addrspace(1), i64, ptr addrspace(1), i64, i64, i1)
 
-; Keep use to lately-used java operations, until it is lowered.
-@llvm.used = appending addrspace(1) global [8 x ptr] [
+; Helpers marked "jeandle.template-helper" have only IR callers. The inline
+; parser can look up other JavaOps by name while materializing a callee.
+; After inlining, LLVM can prune private JavaOps with no live IR users.
+; Keep private entry points that acquire callers from later passes until lowering.
+@llvm.used = appending addrspace(1) global [12 x ptr] [
   ptr @jeandle.card_table_barrier,
   ptr @jeandle.g1_pre_barrier,
   ptr @jeandle.g1_post_barrier,
   ptr @jeandle.pre_barrier,
+  ptr @jeandle.pre_barrier_loaded,
+  ptr @jeandle.g1_pre_barrier_loaded_narrow,
   ptr @jeandle.post_barrier,
   ptr @jeandle.encode_heap_oop,
   ptr @jeandle.decode_heap_oop,
-  ptr @jeandle.clone_payload
+  ptr @jeandle.clone_payload,
+  ptr @jeandle.new_array,
+  ptr @jeandle.zero_heap_words
 ], section "llvm.metadata"
 
 declare hotspotcc ptr addrspace(0) @jeandle.decode_klass(i32)
@@ -228,7 +241,9 @@ declare hotspotcc ptr addrspace(3) @jeandle.encode_heap_oop(ptr addrspace(1))
 ; load_klass inside instanceof's expansion on a virtual receiver). Non-virtual
 ; receivers are unaffected: the call survives to JavaOperationLower(1) and the
 ; same body is inlined there.
-define hotspotcc ptr addrspace(0) @jeandle.load_klass(ptr addrspace(1) nocapture %oop) noinline "lower-phase"="1" #0 {
+; Receiver operations consume checked oops. Their parameter attributes express
+; that contract; callers still perform the Java null check before the call.
+define hotspotcc noundef nonnull ptr addrspace(0) @jeandle.load_klass(ptr addrspace(1) noundef nonnull nocapture %oop) noinline "lower-phase"="1" #0 {
   %klass_offset = load i32, ptr @oopDesc.klass_offset_in_bytes
   %klass_addr = getelementptr inbounds i8, ptr addrspace(1) %oop, i32 %klass_offset
 
@@ -241,7 +256,7 @@ compressed:
   ret ptr addrspace(0) %decoded
 
 uncompressed:
-  %wide = load atomic ptr addrspace(0), ptr addrspace(1) %klass_addr unordered, align 8
+  %wide = load atomic ptr addrspace(0), ptr addrspace(1) %klass_addr unordered, align 8, !nonnull !3, !noundef !3
   ret ptr addrspace(0) %wide
 }
 
@@ -249,7 +264,7 @@ uncompressed:
 ; Profile devirtualization shares one phase-1 load across all exact checks for
 ; a receiver. JavaType traces actual_klass back to that load for path-sensitive
 ; type propagation before JavaOperationLower(1) expands both operations.
-define hotspotcc i1 @jeandle.check_exact_klass(ptr addrspace(0) nocapture %expected_klass, ptr addrspace(0) nocapture %actual_klass) noinline "lower-phase"="1" #0 {
+define hotspotcc i1 @jeandle.check_exact_klass(ptr addrspace(0) noundef nonnull nocapture %expected_klass, ptr addrspace(0) noundef nonnull nocapture %actual_klass) noinline "lower-phase"="1" #0 {
   %is_exact = icmp eq ptr addrspace(0) %actual_klass, %expected_klass
   ret i1 %is_exact
 }
@@ -258,7 +273,7 @@ define hotspotcc i1 @jeandle.check_exact_klass(ptr addrspace(0) nocapture %expec
 ; mirrors contain a null Klass*. Keeping this as a phase-1 JavaOp lets
 ; ConstantFieldFolding answer the query from a constant mirror before exposing
 ; the VM-injected field load.
-define hotspotcc ptr addrspace(0) @jeandle.load_mirror_klass(ptr addrspace(1) nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
+define hotspotcc ptr addrspace(0) @jeandle.load_mirror_klass(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass_offset = load i32, ptr @java_lang_Class.klass_offset
   %klass_addr = getelementptr inbounds i8, ptr addrspace(1) %mirror, i32 %klass_offset
@@ -267,7 +282,7 @@ entry:
 }
 
 ; Semantic Klass queries remain visible to constant folding until phase 1.
-define hotspotcc i32 @jeandle.klass_modifiers(ptr nocapture nonnull readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
+define hotspotcc i32 @jeandle.klass_modifiers(ptr noundef nonnull nocapture readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
 entry:
   %offset = load i32, ptr @Klass.modifier_flags_offset
   %address = getelementptr inbounds i8, ptr %klass, i32 %offset
@@ -275,7 +290,7 @@ entry:
   ret i32 %flags
 }
 
-define hotspotcc i32 @jeandle.klass_access_flags(ptr nocapture nonnull readonly %klass, i32 %mask) noinline memory(read) "lower-phase"="1" #0 {
+define hotspotcc i32 @jeandle.klass_access_flags(ptr noundef nonnull nocapture readonly %klass, i32 %mask) noinline memory(read) "lower-phase"="1" #0 {
 entry:
   %offset = load i32, ptr @Klass.access_flags_offset
   %address = getelementptr inbounds i8, ptr %klass, i32 %offset
@@ -284,7 +299,7 @@ entry:
   ret i32 %masked
 }
 
-define hotspotcc ptr @jeandle.klass_super(ptr nocapture nonnull readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
+define private hotspotcc ptr @jeandle.klass_super(ptr noundef nonnull nocapture readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
 entry:
   %offset = load i32, ptr @Klass.super_offset
   %address = getelementptr inbounds i8, ptr %klass, i32 %offset
@@ -292,19 +307,19 @@ entry:
   ret ptr %super
 }
 
-define hotspotcc nonnull ptr addrspace(1) @jeandle.klass_mirror(ptr nocapture nonnull readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
+define private hotspotcc noundef nonnull ptr addrspace(1) @jeandle.klass_mirror(ptr noundef nonnull nocapture readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
 entry:
   %offset = load i32, ptr @Klass.java_mirror_offset
   %address = getelementptr inbounds i8, ptr %klass, i32 %offset
-  %handle = load atomic ptr, ptr %address unordered, align 8
-  %mirror = load atomic ptr addrspace(1), ptr %handle unordered, align 8
+  %handle = load atomic ptr, ptr %address unordered, align 8, !nonnull !3, !noundef !3
+  %mirror = load atomic ptr addrspace(1), ptr %handle unordered, align 8, !nonnull !3, !noundef !3
   ret ptr addrspace(1) %mirror
 }
 
 ; Load Klass::layout_helper from a Klass pointer. Keeping this as a phase-1
 ; JavaOp lets ConstantFieldFolding answer the query while the Klass is still a
 ; compile-time constant; unresolved queries lower to the ordinary VM load.
-define hotspotcc i32 @jeandle.layout_helper(ptr addrspace(0) nocapture readonly %klass) noinline "lower-phase"="1" #0 {
+define hotspotcc i32 @jeandle.layout_helper(ptr addrspace(0) noundef nonnull nocapture readonly %klass) noinline "lower-phase"="1" #0 {
 entry:
   %layout_helper_offset = load i32, ptr @Klass.layout_helper_offset
   %layout_helper_addr = getelementptr inbounds i8, ptr addrspace(0) %klass, i32 %layout_helper_offset
@@ -315,7 +330,7 @@ entry:
 ; Resolve the array Klass for a nonnull component mirror. A constant mirror
 ; can use the compiler's ciArrayKlass query; dynamic mirrors use the acquire
 ; load of the cache, with null requesting the Java allocation fallback.
-define hotspotcc ptr @jeandle.load_mirror_array_klass(ptr addrspace(1) nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc ptr @jeandle.load_mirror_array_klass(ptr addrspace(1) nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %offset = load i32, ptr @java_lang_Class.array_klass_offset
   %addr = getelementptr inbounds i8, ptr addrspace(1) %mirror, i32 %offset
@@ -324,7 +339,7 @@ entry:
 }
 
 ; Keep complete Class properties visible until mirror merges are simplified.
-define hotspotcc i32 @jeandle.class_is_array(ptr addrspace(1) nocapture nonnull readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_is_array(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -338,7 +353,7 @@ reference:
   ret i32 %result
 }
 
-define hotspotcc i32 @jeandle.class_is_interface(ptr addrspace(1) nocapture nonnull readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_is_interface(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -353,7 +368,7 @@ reference:
   ret i32 %result
 }
 
-define hotspotcc i32 @jeandle.class_is_primitive(ptr addrspace(1) nocapture nonnull readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_is_primitive(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -361,7 +376,7 @@ entry:
   ret i32 %result
 }
 
-define hotspotcc i32 @jeandle.class_is_hidden(ptr addrspace(1) nocapture nonnull readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_is_hidden(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -376,7 +391,7 @@ reference:
   ret i32 %result
 }
 
-define hotspotcc i32 @jeandle.class_get_modifiers(ptr addrspace(1) nocapture nonnull readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_get_modifiers(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -393,7 +408,7 @@ reference:
   ret i32 %result
 }
 
-define hotspotcc i32 @jeandle.class_get_access_flags(ptr addrspace(1) nocapture nonnull readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc i32 @jeandle.class_get_access_flags(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -412,7 +427,7 @@ reference:
 }
 
 ; Java superclass semantics remain visible through mirror merges and loops.
-define hotspotcc ptr addrspace(1) @jeandle.class_get_superclass(ptr addrspace(1) nocapture nonnull readonly %mirror) noinline "lower-phase"="1" #0 {
+define private hotspotcc ptr addrspace(1) @jeandle.class_get_superclass(ptr addrspace(1) noundef nonnull nocapture readonly %mirror) noinline "lower-phase"="1" #0 {
 entry:
   %klass = call hotspotcc ptr @jeandle.load_mirror_klass(ptr addrspace(1) %mirror)
   %primitive = icmp eq ptr %klass, null
@@ -431,7 +446,7 @@ null_result:
 
 ; Java superclass of a concrete object Klass, which cannot be an interface or
 ; primitive. Arrays return Object independently of their internal super chain.
-define hotspotcc ptr addrspace(1) @jeandle.klass_get_superclass(ptr nocapture nonnull readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
+define hotspotcc ptr addrspace(1) @jeandle.klass_get_superclass(ptr noundef nonnull nocapture readonly %klass) noinline memory(read) "lower-phase"="1" #0 {
 entry:
   %layout = call hotspotcc i32 @jeandle.layout_helper(ptr %klass)
   %array = icmp slt i32 %layout, 0
@@ -456,7 +471,7 @@ null_result:
 ; phase 0 lets ConstantFieldFolding replace the query with true for a constant
 ; Klass already known by the VM to be initialized. Otherwise phase 1 lowers it
 ; to the runtime state load, preserving later class initialization.
-define hotspotcc i1 @jeandle.klass_is_initialized(ptr addrspace(0) nocapture readonly %klass) noinline "lower-phase"="1" #0 {
+define private hotspotcc i1 @jeandle.klass_is_initialized(ptr addrspace(0) noundef nonnull nocapture readonly %klass) noinline "lower-phase"="1" #0 {
 entry:
   %init_state_offset = load i32, ptr @InstanceKlass.init_state_offset
   %init_state_addr = getelementptr inbounds i8, ptr addrspace(0) %klass, i32 %init_state_offset
@@ -467,20 +482,20 @@ entry:
 }
 
 ; Load the element Klass from an ObjArrayKlass.
-define hotspotcc ptr addrspace(0) @jeandle.load_array_element_klass(ptr addrspace(0) nocapture %array_klass) noinline "lower-phase"="1" #0 {
+define hotspotcc noundef nonnull ptr addrspace(0) @jeandle.load_array_element_klass(ptr addrspace(0) noundef nonnull nocapture %array_klass) noinline "lower-phase"="1" #0 {
   %element_klass_offset = load i32, ptr @ObjArrayKlass.element_klass_offset
   %element_klass_addr = getelementptr inbounds i8, ptr addrspace(0) %array_klass, i32 %element_klass_offset
-  %element_klass = load atomic ptr addrspace(0), ptr addrspace(0) %element_klass_addr unordered, align 8
+  %element_klass = load atomic ptr addrspace(0), ptr addrspace(0) %element_klass_addr unordered, align 8, !nonnull !3, !noundef !3
   ret ptr addrspace(0) %element_klass
 }
 
 ; This is the slow path for subtype checking when the fast path fails.
-define hotspotcc i1 @jeandle.check_klass_subtype_slow_path(ptr addrspace(0) nocapture %sub_klass, ptr addrspace(0) nocapture %super_klass) noinline "lower-phase"="1" #0 {
+define private hotspotcc i1 @jeandle.check_klass_subtype_slow_path(ptr addrspace(0) noundef nonnull nocapture %sub_klass, ptr addrspace(0) noundef nonnull nocapture %super_klass) noinline "lower-phase"="1" #0 {
 entry:
   ; Load secondary_supers array and secondary_super_cache.
   %secondary_supers_offset = load i32, ptr @Klass.secondary_supers_offset
   %secondary_supers_addr = getelementptr inbounds i8, ptr addrspace(0) %sub_klass, i32 %secondary_supers_offset
-  %secondary_supers = load atomic ptr addrspace(0), ptr addrspace(0) %secondary_supers_addr unordered, align 8
+  %secondary_supers = load atomic ptr addrspace(0), ptr addrspace(0) %secondary_supers_addr unordered, align 8, !nonnull !3, !noundef !3
 
   ; Load length and base address of secondary_supers array.
   %length_offset = load i32, ptr @KlassArray.length_offset_in_bytes
@@ -489,25 +504,57 @@ entry:
   %base_offset = load i32, ptr @KlassArray.base_offset_in_bytes
   %base_addr = getelementptr inbounds i8, ptr addrspace(0) %secondary_supers, i32 %base_offset
 
-  br label %scan_loop
+  ; Test complete groups before the short tail. The immutable length
+  ; bounds this leaf scan even when the class has many interfaces.
+  br label %scan_groups
+
+scan_groups:
+  %current = phi ptr [%base_addr, %entry], [%next, %advance]
+  %remaining = phi i32 [%length, %entry], [%rest, %advance]
+  %short = icmp ult i32 %remaining, 4
+  br i1 %short, label %scan_loop, label %test0
+
+test0:
+  %slot0 = load atomic ptr, ptr %current unordered, align 8, !nonnull !3, !noundef !3
+  %match0 = icmp eq ptr %slot0, %super_klass
+  br i1 %match0, label %return_true, label %test1
+
+test1:
+  %ptr1 = getelementptr inbounds ptr, ptr %current, i32 1
+  %slot1 = load atomic ptr, ptr %ptr1 unordered, align 8, !nonnull !3, !noundef !3
+  %match1 = icmp eq ptr %slot1, %super_klass
+  br i1 %match1, label %return_true, label %test2
+
+test2:
+  %ptr2 = getelementptr inbounds ptr, ptr %current, i32 2
+  %slot2 = load atomic ptr, ptr %ptr2 unordered, align 8, !nonnull !3, !noundef !3
+  %match2 = icmp eq ptr %slot2, %super_klass
+  br i1 %match2, label %return_true, label %test3
+
+test3:
+  %ptr3 = getelementptr inbounds ptr, ptr %current, i32 3
+  %slot3 = load atomic ptr, ptr %ptr3 unordered, align 8, !nonnull !3, !noundef !3
+  %match3 = icmp eq ptr %slot3, %super_klass
+  br i1 %match3, label %return_true, label %advance
+
+advance:
+  %next = getelementptr inbounds ptr, ptr %current, i32 4
+  %rest = sub nuw i32 %remaining, 4
+  br label %scan_groups, !llvm.loop !5
 
 scan_loop:
-  ; Scan the secondary_supers until the super_klass is found, if not found, then return false.
-  %index = phi i32 [0, %entry], [%next_index, %continue_loop]
-  %current_ptr = phi ptr [%base_addr, %entry], [%next_ptr, %continue_loop]
-
-  ; Check loop end
-  %scan_done = icmp eq i32 %index, %length
+  %index = phi i32 [0, %scan_groups], [%next_index, %continue_loop]
+  %scan_done = icmp eq i32 %index, %remaining
   br i1 %scan_done, label %return_false, label %loop_body
 
 loop_body:
-  %current_klass = load atomic ptr addrspace(0), ptr addrspace(0) %current_ptr unordered, align 8
-  %is_match = icmp eq ptr addrspace(0) %super_klass, %current_klass
+  %current_ptr = getelementptr inbounds ptr, ptr %current, i32 %index
+  %current_klass = load atomic ptr, ptr %current_ptr unordered, align 8, !nonnull !3, !noundef !3
+  %is_match = icmp eq ptr %super_klass, %current_klass
   br i1 %is_match, label %return_true, label %continue_loop
 
 continue_loop:
-  %next_index = add i32 %index, 1
-  %next_ptr = getelementptr ptr, ptr addrspace(0) %base_addr, i32 %next_index
+  %next_index = add nuw i32 %index, 1
   br label %scan_loop
 
 return_true:
@@ -524,7 +571,7 @@ return_false:
 
 ; The supplied offset must be Klass::super_check_offset() for %super_klass.
 ; ConstantFieldFolding selects this form only after proving the target Klass.
-define hotspotcc i1 @jeandle.check_klass_subtype_with_offset(ptr addrspace(0) nocapture %sub_klass, ptr addrspace(0) nocapture %super_klass, i32 %super_check_offset) "lower-phase"="1" #0 {
+define hotspotcc i1 @jeandle.check_klass_subtype_with_offset(ptr addrspace(0) noundef nonnull nocapture %sub_klass, ptr addrspace(0) noundef nonnull nocapture %super_klass, i32 %super_check_offset) "lower-phase"="1" #0 {
 entry:
   ; Load super_check klass from _primary_supers of the sub_klass.
   %super_check_addr = getelementptr inbounds i8, ptr addrspace(0) %sub_klass, i32 %super_check_offset
@@ -558,7 +605,7 @@ return_false:
   ret i1 false
 }
 
-define hotspotcc i1 @jeandle.checkcast_nonnull_with_offset(ptr addrspace(0) nocapture %super_klass, ptr addrspace(1) nocapture nonnull %oop, i32 %super_check_offset) noinline "lower-phase"="1" #0 {
+define hotspotcc i1 @jeandle.checkcast_nonnull_with_offset(ptr addrspace(0) noundef nonnull nocapture %super_klass, ptr addrspace(1) noundef nonnull nocapture %oop, i32 %super_check_offset) noinline "lower-phase"="1" #0 {
 entry:
   %sub_klass = call hotspotcc ptr addrspace(0) @jeandle.load_klass(ptr addrspace(1) nonnull %oop)
   %is_subtype = call hotspotcc i1 @jeandle.check_klass_subtype_with_offset(ptr addrspace(0) %sub_klass, ptr addrspace(0) %super_klass, i32 %super_check_offset)
@@ -568,7 +615,7 @@ entry:
 ; Check if the sub_klass extends from the super_klass using both primary and secondary supers.
 ; Fast path: checks primary super chain.
 ; Slow path: scans secondary supers array if needed.
-define hotspotcc i1 @jeandle.check_klass_subtype(ptr addrspace(0) nocapture %sub_klass, ptr addrspace(0) nocapture %super_klass) "lower-phase"="1" #0 {
+define hotspotcc i1 @jeandle.check_klass_subtype(ptr addrspace(0) noundef nonnull nocapture %sub_klass, ptr addrspace(0) noundef nonnull nocapture %super_klass) "lower-phase"="1" #0 {
 entry:
   %is_same_klass = icmp eq ptr addrspace(0) %sub_klass, %super_klass
   br i1 %is_same_klass, label %return_true, label %check_primary_supers
@@ -606,7 +653,7 @@ return_false:
   ret i1 false
 }
 
-define hotspotcc i1 @jeandle.check_instanceof(ptr addrspace(0) nocapture %super_klass, ptr addrspace(1) nocapture nonnull %oop) noinline "lower-phase"="1" #0 {
+define hotspotcc i1 @jeandle.check_instanceof(ptr addrspace(0) noundef nonnull nocapture %super_klass, ptr addrspace(1) noundef nonnull nocapture %oop) noinline "lower-phase"="1" #0 {
 entry:
   %sub_klass = call hotspotcc ptr addrspace(0) @jeandle.load_klass(ptr addrspace(1) nonnull %oop)
   %is_subtype = call hotspotcc i1 @jeandle.check_klass_subtype(ptr addrspace(0) %sub_klass, ptr addrspace(0) %super_klass)
@@ -614,7 +661,7 @@ entry:
 }
 
 ; Implementation of Java instanceof operation.
-define hotspotcc i32 @jeandle.instanceof(ptr addrspace(0) nocapture %super_klass, ptr addrspace(1) nocapture %oop) noinline "lower-phase"="0" #0 {
+define hotspotcc i32 @jeandle.instanceof(ptr addrspace(0) noundef nonnull nocapture %super_klass, ptr addrspace(1) nocapture %oop) noinline "lower-phase"="0" #0 {
 entry:
   %is_null = icmp eq ptr addrspace(1) %oop, null
   br i1 %is_null, label %return_false, label %check_subtype
@@ -628,13 +675,15 @@ check_subtype:
   ret i32 %is_subtype_ext
 }
 
+; Runtime exception stubs may return null. Non-null allocation results are
+; expressed on the frontend invoke's normal result, not on these raw returns.
 declare hotspotcc ptr addrspace(1) @new_instance(ptr, ptr)
 declare hotspotcc void @jeandle.zero_half_heap_word(ptr addrspace(1) align 4)
 declare hotspotcc void @jeandle.zero_heap_words(ptr addrspace(1) align 8, i32)
 declare hotspotcc void @jeandle.allocation_prefetch(ptr addrspace(1), ptr addrspace(1), i32)
 
 ; Implementation of Java new object
-define private hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr %klass, i32 %size_in_bytes, i1 %initial_slow_test) noinline "lower-phase"="1" "jeandle.not-guaranteed-safepoint" {
+define private hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr noundef nonnull %klass, i32 %size_in_bytes, i1 %initial_slow_test) noinline "lower-phase"="1" "jeandle.not-guaranteed-safepoint" {
 entry:
   ; The caller may already know that this allocation requires the runtime.
   ; Share that path with a TLAB exhaustion instead of creating another call.
@@ -737,11 +786,11 @@ return_block:
 ; length-header load (e.g. produced by hand-written IR). Non-virtual receivers
 ; are unaffected: the call survives to JavaOperationLower(1) and the same body
 ; is inlined there.
-define hotspotcc i32 @jeandle.arraylength(ptr addrspace(1) nocapture readonly %array_oop) noinline "lower-phase"="1" #0 {
+define private hotspotcc noundef range(i32 0, -2147483648) i32 @jeandle.arraylength(ptr addrspace(1) noundef nonnull nocapture readonly %array_oop) noinline willreturn memory(read) "lower-phase"="1" #0 {
 entry:
   %length_offset = load i32, ptr @arrayOopDesc.length_offset_in_bytes
   %length_addr = getelementptr inbounds i8, ptr addrspace(1) %array_oop, i32 %length_offset
-  %length = load atomic i32, ptr addrspace(1) %length_addr unordered, align 4, !range !0
+  %length = load atomic i32, ptr addrspace(1) %length_addr unordered, align 4, !range !0, !noundef !3, !jeandle.array.length !4
   ret i32 %length
 }
 
@@ -894,7 +943,7 @@ declare void @StubRoutines_arrayof_jlong_disjoint_arraycopy(
 ; caller overwrites every byte before the array can escape, and
 ; %defer_initialization_membar moves the fast path's publication barrier to
 ; that initializer, which re-issues it once the payload is complete.
-define private hotspotcc nonnull ptr addrspace(1) @jeandle.new_array(ptr %array_klass, i32 %length, i32 %size_in_bytes, i32 %zero_start, i32 %length_limit, i1 %uninitialized, i1 %defer_initialization_membar) noinline "lower-phase"="1" "jeandle.not-guaranteed-safepoint" {
+define private hotspotcc nonnull ptr addrspace(1) @jeandle.new_array(ptr noundef nonnull %array_klass, i32 %length, i32 %size_in_bytes, i32 %zero_start, i32 %length_limit, i1 %uninitialized, i1 %defer_initialization_membar) noinline "lower-phase"="1" "jeandle.not-guaranteed-safepoint" {
 entry:
   ; Fast-path length cap. %length_limit is a size-derived bound (FastAllocateSizeLimit, scaled
   ; by element size on the caller side) chosen so %size_in_bytes cannot overflow i32 -- it is
@@ -1009,7 +1058,7 @@ array_return:
 ; raw derived addresses across safepoints.
 declare hotspotcc void @jeandle.card_table_barrier(ptr addrspace(1) %addr)
 
-define private hotspotcc void @jeandle.g1_satb_enqueue(ptr addrspace(1) %pre_val) "lower-phase"="1" "jeandle-java-heap-write"="none" #0 {
+define private hotspotcc void @jeandle.g1_satb_enqueue(ptr addrspace(1) noundef nonnull %pre_val) "lower-phase"="1" "jeandle-java-heap-write"="none" #0 {
 entry:
   %index_offset = load i32, ptr @G1ThreadLocalData.satb_mark_queue_index_offset
   %buffer_offset = load i32, ptr @G1ThreadLocalData.satb_mark_queue_buffer_offset
@@ -1092,6 +1141,27 @@ check_null:
   br i1 %is_null, label %done, label %enqueue
 
 enqueue:
+  call hotspotcc void @jeandle.g1_satb_enqueue(ptr addrspace(1) %pre_val)
+  ret void
+}
+
+define private hotspotcc void @jeandle.g1_pre_barrier_loaded_narrow(ptr addrspace(3) %narrow_val) noinline "lower-phase"="9" "jeandle-java-heap-write"="none" #0 {
+entry:
+  %marking_offset = load i32, ptr @G1ThreadLocalData.satb_mark_queue_active_offset
+  %marking_adr = inttoptr i32 %marking_offset to ptr addrspace(2)
+  %marking = load i8, ptr addrspace(2) %marking_adr
+  %is_not_marking = icmp eq i8 %marking, 0
+  br i1 %is_not_marking, label %done, label %check_null
+
+done:
+  ret void
+
+check_null:
+  %is_null = icmp eq ptr addrspace(3) %narrow_val, null
+  br i1 %is_null, label %done, label %enqueue
+
+enqueue:
+  %pre_val = addrspacecast ptr addrspace(3) %narrow_val to ptr addrspace(1)
   call hotspotcc void @jeandle.g1_satb_enqueue(ptr addrspace(1) %pre_val)
   ret void
 }
@@ -1179,7 +1249,7 @@ entry:
 }
 
 ; Implementation of Java checkcast operation
-define hotspotcc i1 @jeandle.checkcast(ptr addrspace(0) nocapture %super_klass, ptr addrspace(1) nocapture %oop) noinline "lower-phase"="0" #0 {
+define hotspotcc i1 @jeandle.checkcast(ptr addrspace(0) noundef nonnull nocapture %super_klass, ptr addrspace(1) nocapture %oop) noinline "lower-phase"="0" #0 {
 entry:
   %is_null = icmp eq ptr addrspace(1) %oop, null
   br i1 %is_null, label %return_true, label %check_subtype
@@ -1201,7 +1271,7 @@ check_subtype:
 ; nullopt for header offsets and processLoad marks the array ineligible —
 ; defeating array virtualization for EVERY aastore into an Object[] (the
 ; frontend emits this check for every reference array store).
-define hotspotcc i1 @jeandle.array_store_check(ptr addrspace(1) nocapture %oop, ptr addrspace(1) nocapture %array_oop) noinline "lower-phase"="1" #0 {
+define private hotspotcc i1 @jeandle.array_store_check(ptr addrspace(1) nocapture %oop, ptr addrspace(1) noundef nonnull nocapture %array_oop) noinline "lower-phase"="1" #0 {
 entry:
   %is_null = icmp eq ptr addrspace(1) %oop, null
   br i1 %is_null, label %return_true, label %check_subtype
@@ -1222,7 +1292,7 @@ check_subtype:
 ; Preserve the semantic call through high-tier optimization, then expand before
 ; O3. The shift is evaluated only in its valid LLVM range.
 declare i32 @llvm.fptosi.sat.i32.f32(float)
-define hotspotcc i32 @jeandle.round.float(float %a) noinline nounwind willreturn memory(none) "gc-leaf-function" "lower-phase"="1" {
+define private hotspotcc i32 @jeandle.round.float(float %a) noinline nounwind willreturn memory(none) "gc-leaf-function" "lower-phase"="1" {
 entry:
   %bits = bitcast float %a to i32
   %raw_exp = lshr i32 %bits, 23
@@ -1246,7 +1316,7 @@ round_cast:
 }
 
 declare i64 @llvm.fptosi.sat.i64.f64(double)
-define hotspotcc i64 @jeandle.round.double(double %a) noinline nounwind willreturn memory(none) "gc-leaf-function" "lower-phase"="1" {
+define private hotspotcc i64 @jeandle.round.double(double %a) noinline nounwind willreturn memory(none) "gc-leaf-function" "lower-phase"="1" {
 entry:
   %bits = bitcast double %a to i64
   %raw_exp = lshr i64 %bits, 52
@@ -1351,7 +1421,7 @@ normal_lrem:
 ; At lower-phase=0 the body's raw klass-header load marks the receiver
 ; ineligible, defeating monitor elision for every value-based-candidate
 ; receiver.
-define hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) nocapture %obj) "lower-phase"="1" #0 {
+define private hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) noundef nonnull nocapture %obj) "lower-phase"="1" #0 {
 entry:
   %obj_klass = call hotspotcc ptr addrspace(0) @jeandle.load_klass(ptr addrspace(1) %obj)
   %access_flags_offset = load i32, ptr @Klass.access_flags_offset
@@ -1370,7 +1440,7 @@ entry:
 ; load of the object's klass header; resolveAccess returns nullopt for header
 ; offsets and processLoad markIneligible's the object — defeating virtualization
 ; for EVERY allocation (every alloc has this finalizer check).
-define hotspotcc void @jeandle.register_finalizer_if_needed(ptr addrspace(1) %obj) noinline "lower-phase"="1" {
+define private hotspotcc void @jeandle.register_finalizer_if_needed(ptr addrspace(1) noundef nonnull %obj) noinline "lower-phase"="1" {
 entry:
   %obj_klass = call hotspotcc ptr addrspace(0) @jeandle.load_klass(ptr addrspace(1) %obj)
   %access_flags_offset = load i32, ptr @Klass.access_flags_offset
@@ -1391,7 +1461,7 @@ return:
 }
 
 ; Check if the lock is inflated
-define hotspotcc i1 @jeandle.check_inflated(i64 %mark_word) "lower-phase"="0" #0 {
+define hotspotcc i1 @jeandle.check_inflated(i64 %mark_word) "jeandle.template-helper" "lower-phase"="0" #0 {
 entry:
   %markWord_monitor_value = load i64, ptr @markWord.monitor_value
   %masked_value = and i64 %mark_word, %markWord_monitor_value
@@ -1400,7 +1470,7 @@ entry:
 }
 
 ; Try to acquire the monitor lock when the lock is inflated
-define hotspotcc i1 @jeandle.try_acquire_monitor_lock(i64 %mark_word, ptr addrspace(0) nocapture %lock) "lower-phase"="0" #0 {
+define hotspotcc i1 @jeandle.try_acquire_monitor_lock(i64 %mark_word, ptr addrspace(0) noundef nonnull nocapture %lock) "jeandle.template-helper" "lower-phase"="0" #0 {
 entry:
   %monitor_ptr = inttoptr i64 %mark_word to ptr
   %owner_offset_no_monitor_value = load i32, ptr @ObjectMonitor.owner_offset_no_monitor_value
@@ -1436,7 +1506,7 @@ return_false:
 }
 
 ; Increment held_monitor_count in JavaThread
-define hotspotcc void @jeandle.increment_lock_count() "lower-phase"="0" #0 {
+define hotspotcc void @jeandle.increment_lock_count() "jeandle.template-helper" "lower-phase"="0" #0 {
 entry:
   %held_monitor_count_offset = load i32, ptr @JavaThread.held_monitor_count_offset
   %held_monitor_count_offset_zext = zext i32 %held_monitor_count_offset to i64
@@ -1448,7 +1518,7 @@ entry:
 }
 
 ; Decrement held_monitor_count in JavaThread
-define hotspotcc void @jeandle.decrement_lock_count() "lower-phase"="0" #0 {
+define hotspotcc void @jeandle.decrement_lock_count() "jeandle.template-helper" "lower-phase"="0" #0 {
 entry:
   %held_monitor_count_offset = load i32, ptr @JavaThread.held_monitor_count_offset
   %held_monitor_count_offset_zext = zext i32 %held_monitor_count_offset to i64
@@ -1460,7 +1530,7 @@ entry:
 }
 
 ; clear the lock stack top oop in debug mode
-define hotspotcc void @jeandle.clear_oop_in_lock_stack_top(i32 %lock_stack_top) "lower-phase"="0" #0 {
+define hotspotcc void @jeandle.clear_oop_in_lock_stack_top(i32 %lock_stack_top) "jeandle.template-helper" "lower-phase"="0" #0 {
 entry:
   %is_debug = load i1, ptr @DEBUG_MODE
   br i1 %is_debug, label %debug_path, label %release_path
@@ -1491,7 +1561,7 @@ release_path:
 ; increments held_monitor_count on success; the slow path does NOT (the runtime
 ; routine manages its own counter), preserving the pre-refactor semantics.
 ; Fast path implementation of monitorenter when LockingMode == 0
-define hotspotcc void @jeandle.monitorenter_with_monitor_lock(ptr addrspace(1) nocapture %obj, ptr addrspace(0) nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorenter_with_monitor_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1516,7 +1586,7 @@ slow_path:
 ; Implementation of monitorenter when LockingMode == 1. Complete JavaOp:
 ; thin-lock fast path (with recursive-owner check); all failures go to slow_path.
 ; Fast path implementation of monitorenter when LockingMode == 1
-define hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) nocapture %obj, ptr addrspace(0) nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1561,7 +1631,7 @@ slow_path:
 ; lightweight-lock fast path (CAS + lock-stack push); all failures (stack full,
 ; CAS lost, inflated-monitor acquire fail) go to slow_path.
 ; Fast path implementation of monitorenter when LockingMode == 2
-define hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) nocapture %obj, ptr addrspace(0) nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1616,7 +1686,7 @@ slow_path:
 ; decrement_lock_count (the pre-refactor user-IR slow path did not either);
 ; the runtime routine handles release on its own.
 ; Fast path implementation of monitorexit when LockingMode == 0
-define hotspotcc void @jeandle.monitorexit_with_monitor_lock(ptr addrspace(1) nocapture %obj, ptr addrspace(0) nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorexit_with_monitor_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1640,7 +1710,7 @@ slow_path:
 ; recursive-unlock fast path, else inflated release, else thin-unlock CAS;
 ; all failures fall through to slow_path.
 ; Fast path implementation of monitorexit when LockingMode == 1
-define hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1) nocapture %obj, ptr addrspace(0) nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %displaced_header_offset = load i32, ptr @BasicLock.displaced_header_offset_in_bytes
   %displaced_header_addr = getelementptr inbounds i8, ptr %lock, i32 %displaced_header_offset
@@ -1681,7 +1751,7 @@ slow_path:
 ; lightweight-unlock fast path (CAS + lock-stack pop); inflated release with an
 ; anonymous-owner guard. All failures fall through to slow_path.
 ; Fast path implementation of monitorexit when LockingMode == 2
-define hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) nocapture %obj, ptr addrspace(0) nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1735,8 +1805,8 @@ slow_path:
 
 ; String bulk kernels
 ;
-; All ranges are validated by the frontend. These finite leaf operations do
-; not allocate, trap, or cover an enclosing loop's safepoint poll. Scalar
+; All ranges are validated by the frontend. Searches may return without
+; polling, so they cannot cover an enclosing loop's safepoint poll. Scalar
 ; accesses retain Java's unordered semantics; vectors follow the bulk-array
 ; intrinsic contract. No operand aliasing attributes are inferred.
 ; Private kernels defer optional optimization until phase1 forces inlining;
@@ -1744,7 +1814,7 @@ slow_path:
 
 ; Preserve a byte-backed UTF16 character until constant and virtual contents
 ; can be consumed. Material characters keep one native-endian atomic read.
-define private hotspotcc i16 @jeandle.string_getchar(ptr addrspace(1) nocapture readonly %array, i32 %index) noinline "lower-phase"="1" #0 memory(read) {
+define private hotspotcc i16 @jeandle.string_getchar(ptr addrspace(1) noundef nonnull nocapture readonly %array, i32 %index) noinline "lower-phase"="1" #0 memory(read) {
 entry:
   %base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.byte
   %data = getelementptr inbounds i8, ptr addrspace(1) %array, i32 %base
@@ -1753,7 +1823,7 @@ entry:
   ret i16 %character
 }
 
-define private hotspotcc i32 @jeandle.string_equals(ptr addrspace(1) nocapture readonly %a, ptr addrspace(1) nocapture readonly %b, i32 %bytes) noinline optnone "lower-phase"="1" #0 memory(read) {
+define private hotspotcc i32 @jeandle.string_equals(ptr addrspace(1) noundef nonnull nocapture readonly %a, ptr addrspace(1) noundef nonnull nocapture readonly %b, i32 %bytes) noinline optnone "lower-phase"="1" #0 memory(read) {
 entry:
   %identical.raw = icmp eq ptr addrspace(1) %a, %b
   %identical = freeze i1 %identical.raw
@@ -1771,7 +1841,7 @@ compare:
   ret i32 %result
 }
 
-define private hotspotcc i32 @jeandle.string_compare(ptr addrspace(1) nocapture readonly %a, i32 %aCount, ptr addrspace(1) nocapture readonly %b, i32 %bCount, i32 %encoding) noinline optnone "lower-phase"="1" #0 memory(read) {
+define private hotspotcc i32 @jeandle.string_compare(ptr addrspace(1) noundef nonnull nocapture readonly %a, i32 %aCount, ptr addrspace(1) noundef nonnull nocapture readonly %b, i32 %bCount, i32 %encoding) noinline optnone "lower-phase"="1" #0 memory(read) {
 entry:
   %base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.byte
   %ap = getelementptr i8, ptr addrspace(1) %a, i32 %base
@@ -1783,12 +1853,6 @@ entry:
   %result = call hotspotcc i32 @jeandle.string_compare_data(ptr addrspace(1) %ap, i32 %aCount, ptr addrspace(1) %bp, i32 %bCount, i1 %au, i1 %bu)
   ret i32 %result
 }
-
-
-
-; The linear fallback above is called through the baked absolute address
-; @JeandleRuntimeRoutine.string_indexof_linear (see the routine address
-; globals near the top of this file).
 
 declare ptr addrspace(1) @memchr(ptr addrspace(1) readonly, i32, i64) #0 nofree willreturn memory(argmem: read)
 
@@ -1834,7 +1898,7 @@ bytes:
   ret i64 %packed
 }
 
-define private hotspotcc i32 @jeandle.string_indexof(ptr addrspace(1) nocapture readonly %src, i32 %srcCount, ptr addrspace(1) nocapture readonly %tgt, i32 %tgtCount, i32 %from, i32 %encoding) noinline optnone "lower-phase"="1" #0 memory(read) {
+define private hotspotcc i32 @jeandle.string_indexof(ptr addrspace(1) noundef nonnull nocapture readonly %src, i32 %srcCount, ptr addrspace(1) noundef nonnull nocapture readonly %tgt, i32 %tgtCount, i32 %from, i32 %encoding) noinline optnone "lower-phase"="1" #0 memory(read) {
 entry:
   %base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.byte
   %sp = getelementptr i8, ptr addrspace(1) %src, i32 %base
@@ -2065,11 +2129,11 @@ filter:
 ; at 64 before switching to Two-Way, bounding work by O(source + target).
 ; This leaf has no safepoint polls.
 scan.header:
-  %pos = phi i32 [ %from, %unprepared ], [ %from, %filter ], [ %next, %vector.next ], [ %l64.next.pos, %latin64.next ], [ %empty32.pos, %vector.empty32.next ], [ %empty16.pos, %vector.empty16.next ], [ %empty4.pos, %vector.empty4.next ]
-  %refinement.state = phi i32 [ -4, %unprepared ], [ -4, %filter ], [ %refinement.exit, %vector.next ], [ %refinement.state, %latin64.next ], [ %refinement.state, %vector.empty32.next ], [ %refinement.state, %vector.empty16.next ], [ %refinement.state, %vector.empty4.next ]
-  %failures.state = phi i32 [ 0, %unprepared ], [ 0, %filter ], [ %failures.exit, %vector.next ], [ %failures.state, %latin64.next ], [ %failures.state, %vector.empty32.next ], [ %failures.state, %vector.empty16.next ], [ %failures.state, %vector.empty4.next ]
-  %filter.offset = phi i32 [ 0, %unprepared ], [ %prepared.filter.offset, %filter ], [ %filter.offset, %vector.next ], [ %filter.offset, %latin64.next ], [ %filter.offset, %vector.empty32.next ], [ %filter.offset, %vector.empty16.next ], [ %filter.offset, %vector.empty4.next ]
-  %filter.char = phi i32 [ %first, %unprepared ], [ %prepared.filter.char, %filter ], [ %filter.char, %vector.next ], [ %filter.char, %latin64.next ], [ %filter.char, %vector.empty32.next ], [ %filter.char, %vector.empty16.next ], [ %filter.char, %vector.empty4.next ]
+  %pos = phi i32 [ %from, %unprepared ], [ %from, %filter ], [ %next, %vector.next ], [ %l64.next.pos, %latin64.exit ], [ %empty32.pos, %vector.empty32.next ], [ %empty16.pos, %vector.empty16.next ], [ %empty4.pos, %vector.empty4.next ]
+  %refinement.state = phi i32 [ -4, %unprepared ], [ -4, %filter ], [ %refinement.exit, %vector.next ], [ %refinement.state, %latin64.exit ], [ %refinement.state, %vector.empty32.next ], [ %refinement.state, %vector.empty16.next ], [ %refinement.state, %vector.empty4.next ]
+  %failures.state = phi i32 [ 0, %unprepared ], [ 0, %filter ], [ %failures.exit, %vector.next ], [ %failures.state, %latin64.exit ], [ %failures.state, %vector.empty32.next ], [ %failures.state, %vector.empty16.next ], [ %failures.state, %vector.empty4.next ]
+  %filter.offset = phi i32 [ 0, %unprepared ], [ %prepared.filter.offset, %filter ], [ %filter.offset, %vector.next ], [ %filter.offset, %latin64.exit ], [ %filter.offset, %vector.empty32.next ], [ %filter.offset, %vector.empty16.next ], [ %filter.offset, %vector.empty4.next ]
+  %filter.char = phi i32 [ %first, %unprepared ], [ %prepared.filter.char, %filter ], [ %filter.char, %vector.next ], [ %filter.char, %latin64.exit ], [ %filter.char, %vector.empty32.next ], [ %filter.char, %vector.empty16.next ], [ %filter.char, %vector.empty4.next ]
   %remaining = sub i32 %limit, %pos
   %more.candidates = icmp sge i32 %remaining, 0
   br i1 %more.candidates, label %scan.width, label %miss
@@ -2237,7 +2301,7 @@ latin.check:
   %wide64 = icmp sge i32 %remaining, 63
   %latin.use64 = and i1 %latin.avx512, %wide64
   %latin.scan64 = and i1 %latin.use64, %latin
-  br i1 %latin.scan64, label %latin64.load, label %latin.check32
+  br i1 %latin.scan64, label %latin64.prepare, label %latin.check32
 latin.check32:
   br i1 %latin.wide, label %latin.load, label %vector.load
 ; One 64-byte window pair covers two 32-lane blocks. Both windows stay inside
@@ -2245,12 +2309,19 @@ latin.check32:
 ; The two halves feed the existing 32-lane block machinery unchanged; an empty
 ; low half falls straight to the high half, and both empty advances 64 lanes
 ; with a single pair of loads.
+latin64.prepare:
+  ; Index both streams with the same pointer-width induction variable. The
+  ; entry check ensures limit >= 63, and the next position is at most limit+1.
+  %l64.begin = zext i32 %pos to i64
+  %l64.limit = zext i32 %limit to i64
+  %l64.last = sub i64 %l64.limit, 63
+  %l64.offset = zext i32 %filter.offset to i64
+  %l64.base = getelementptr i8, ptr addrspace(1) %sp, i64 %l64.offset
+  br label %latin64.load
 latin64.load:
-  %l64.pos = zext i32 %pos to i64
-  %l64.filter = add i32 %pos, %filter.offset
-  %l64.filter64 = zext i32 %l64.filter to i64
+  %l64.pos = phi i64 [ %l64.begin, %latin64.prepare ], [ %l64.next64, %latin64.next ]
   %l64.p0 = getelementptr i8, ptr addrspace(1) %sp, i64 %l64.pos
-  %l64.p1 = getelementptr i8, ptr addrspace(1) %sp, i64 %l64.filter64
+  %l64.p1 = getelementptr i8, ptr addrspace(1) %l64.base, i64 %l64.pos
   %l64.v0 = load <64 x i8>, ptr addrspace(1) %l64.p0, align 1
   %l64.v1 = load <64 x i8>, ptr addrspace(1) %l64.p1, align 1
   %l64.first.ins = insertelement <64 x i8> poison, i8 %first8, i32 0
@@ -2267,6 +2338,7 @@ latin64.load:
   %l64.any = icmp ne i64 %l64.ordered, 0
   br i1 %l64.any, label %latin64.nonempty, label %latin64.next
 latin64.nonempty:
+  %l64.start = trunc i64 %l64.pos to i32
   ; Prefer low-half candidates before preparing a high-half mask.
   %l64.lo = trunc i64 %l64.ordered to i32
   %l64.lo.any = icmp ne i32 %l64.lo, 0
@@ -2277,12 +2349,17 @@ latin64.hi.check:
   %l64.hi.any = icmp ne i32 %l64.hi, 0
   br i1 %l64.hi.any, label %latin64.hi.ready, label %latin64.next
 latin64.next:
-  %l64.next.pos = add i32 %pos, 64
+  ; Empty windows leave the confirmation budget and learned filter intact.
+  %l64.next64 = add i64 %l64.pos, 64
+  %l64.more = icmp ule i64 %l64.next64, %l64.last
+  br i1 %l64.more, label %latin64.load, label %latin64.exit
+latin64.exit:
+  %l64.next.pos = trunc i64 %l64.next64 to i32
   br label %scan.header, !llvm.loop !1
 latin64.lo.ready:
   br label %block.ready
 latin64.hi.ready:
-  %l64.hi.pos = add i32 %pos, 32
+  %l64.hi.pos = add i32 %l64.start, 32
   br label %block.ready
 latin.load:
   ; Both filter vectors end within the validated source range.
@@ -2386,7 +2463,7 @@ scalar.filter:
   %scalar.last.same = icmp eq i32 %scalar.source.last, %scalar.last
   br i1 %scalar.last.same, label %block.ready, label %scalar.next
 block.ready:
-  %block.pos = phi i32 [ %pos, %latin.ready ], [ %pos, %mask16.ready ], [ %pos, %short.done ], [ %scalar.index, %scalar.filter ], [ %pos, %short.window.ready ], [ %pos, %latin64.lo.ready ], [ %l64.hi.pos, %latin64.hi.ready ], [ %pos, %word32.ready ]
+  %block.pos = phi i32 [ %pos, %latin.ready ], [ %pos, %mask16.ready ], [ %pos, %short.done ], [ %scalar.index, %scalar.filter ], [ %pos, %short.window.ready ], [ %l64.start, %latin64.lo.ready ], [ %l64.hi.pos, %latin64.hi.ready ], [ %pos, %word32.ready ]
   %mask = phi i32 [ %latin.mask, %latin.ready ], [ %mask32, %mask16.ready ], [ %short.mask, %short.done ], [ 1, %scalar.filter ], [ %sw.masked, %short.window.ready ], [ %l64.lo, %latin64.lo.ready ], [ %l64.hi, %latin64.hi.ready ], [ %w32.mask, %word32.ready ]
   %block.size = phi i32 [ 32, %latin.ready ], [ 16, %mask16.ready ], [ 4, %short.done ], [ 1, %scalar.filter ], [ 16, %short.window.ready ], [ 32, %latin64.lo.ready ], [ 32, %latin64.hi.ready ], [ 32, %word32.ready ]
   ; Word-lane blocks (UTF16 sources) must refine with a word window; byte
@@ -2659,7 +2736,7 @@ miss:
   ret i32 -1
 }
 
-define private hotspotcc i32 @jeandle.string_indexof_char(ptr addrspace(1) nocapture readonly %src, i32 %ch, i32 %from, i32 %max, i1 %utf16) noinline optnone "lower-phase"="1" #0 memory(read) {
+define private hotspotcc i32 @jeandle.string_indexof_char(ptr addrspace(1) noundef nonnull nocapture readonly %src, i32 %ch, i32 %from, i32 %max, i1 %utf16) noinline optnone "lower-phase"="1" #0 memory(read) {
 entry:
   %base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.byte
   %data = getelementptr i8, ptr addrspace(1) %src, i32 %base
@@ -2677,7 +2754,7 @@ declare void @string_inflate_stub(ptr addrspace(1) nocapture readonly,
                                   i32) #0 nofree willreturn memory(argmem: readwrite)
 
 ; Byte and char arrays both store UTF16 code units in native byte order.
-define private hotspotcc void @jeandle.string_copy_utf16(ptr addrspace(1) nocapture readonly %src, i32 %srcOff, ptr addrspace(1) nocapture writeonly %dst, i32 %dstOff, i32 %count, i1 %srcBytes) noinline optnone "lower-phase"="1" #0 memory(read, argmem: readwrite) {
+define private hotspotcc void @jeandle.string_copy_utf16(ptr addrspace(1) noundef nonnull nocapture readonly %src, i32 %srcOff, ptr addrspace(1) noundef nonnull nocapture writeonly %dst, i32 %dstOff, i32 %count, i1 %srcBytes) noinline optnone "lower-phase"="1" #0 memory(read, argmem: readwrite) {
 entry:
   %byte.base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.byte
   %char.base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.char
@@ -2694,7 +2771,7 @@ entry:
   ret void
 }
 
-define private hotspotcc i32 @jeandle.string_compress(ptr addrspace(1) nocapture readonly %src, i32 %srcOff, ptr addrspace(1) nocapture writeonly %dst, i32 %dstOff, i32 %count, i1 %srcBytes) noinline optnone "lower-phase"="1" #0 memory(read, argmem: readwrite) {
+define private hotspotcc i32 @jeandle.string_compress(ptr addrspace(1) noundef nonnull nocapture readonly %src, i32 %srcOff, ptr addrspace(1) noundef nonnull nocapture writeonly %dst, i32 %dstOff, i32 %count, i1 %srcBytes) noinline optnone "lower-phase"="1" #0 memory(read, argmem: readwrite) {
 entry:
   %byte.base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.byte
   %char.base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.char
@@ -2709,7 +2786,7 @@ entry:
   ret i32 %result
 }
 
-define private hotspotcc void @jeandle.string_inflate(ptr addrspace(1) nocapture readonly %src, i32 %srcOff, ptr addrspace(1) nocapture writeonly %dst, i32 %dstOff, i32 %count, i1 %dstBytes) noinline optnone "lower-phase"="1" #0 memory(read, argmem: readwrite) {
+define private hotspotcc void @jeandle.string_inflate(ptr addrspace(1) noundef nonnull nocapture readonly %src, i32 %srcOff, ptr addrspace(1) noundef nonnull nocapture writeonly %dst, i32 %dstOff, i32 %count, i1 %dstBytes) noinline optnone "lower-phase"="1" #0 memory(read, argmem: readwrite) {
 entry:
   %byte.base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.byte
   %char.base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.char
@@ -4098,14 +4175,15 @@ short.last.body:
   %short.last.h = add i32 %short.last.mul, %short.last.w
   br label %done
 int.entry:
+  ; Each full block advances a nonnegative i64 index by 64, 32, 8 or 2.
+  ; The index never exceeds the positive i32 length.
   %int.base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.int
   %int.data = getelementptr i8, ptr addrspace(1) %array, i32 %int.base
   %int.start = zext i32 %fromIndex to i64
   %int.count = sext i32 %length to i64
   ; Four independent chains cover 64 elements on AVX-512 and 32 on AVX2.
-  %int.avx512 = load i1, ptr @VM_Version.hashcode_vector_512bit
   %int.ge64 = icmp sge i64 %int.count, 64
-  %int.use.w16 = and i1 %int.avx512, %int.ge64
+  %int.use.w16 = and i1 %delayed.reduction, %int.ge64
   br i1 %int.use.w16, label %int.w16.entry, label %int.w8.select
 int.w8.select:
   %int.k.begin = phi i64 [ 0, %int.entry ], [ %int.w16.k, %int.w16.reduce ]
@@ -4114,26 +4192,80 @@ int.w8.select:
   %int.ge32 = icmp sge i64 %int.remaining, 32
   br i1 %int.ge32, label %int.w8.check, label %int.mid.select
 int.mid.select:
-  ; Short inputs and grouped-loop remainders use one 8-lane accumulator
-  ; before the scalar tail.
   %int.ge8 = icmp sge i64 %int.remaining, 8
-  br i1 %int.ge8, label %int.mid.arch, label %int.tail
+  br i1 %int.ge8, label %int.mid.arch, label %int.small
+  ; For fewer than eight elements the pairwise tail needs up to three
+  ; dependent updates. Consume 4, 2 and 1 elements directly instead.
+int.small:
+  %int.offset = add i64 %int.start, %int.k.begin
+  %int.short.len = trunc i64 %int.remaining to i32
+  %int.p = getelementptr i32, ptr addrspace(1) %int.data, i64 %int.offset
+  %int.ge4 = icmp uge i32 %int.short.len, 4
+  br i1 %int.ge4, label %int.four, label %int.pair.check
+int.four:
+  %int.p1 = getelementptr i32, ptr addrspace(1) %int.p, i64 1
+  %int.p2 = getelementptr i32, ptr addrspace(1) %int.p, i64 2
+  %int.p3 = getelementptr i32, ptr addrspace(1) %int.p, i64 3
+  %int.a = load i32, ptr addrspace(1) %int.p, align 4
+  %int.b = load i32, ptr addrspace(1) %int.p1, align 4
+  %int.c = load i32, ptr addrspace(1) %int.p2, align 4
+  %int.d = load i32, ptr addrspace(1) %int.p3, align 4
+  %int.a.mul = mul i32 %int.a, 29791
+  %int.b.mul = mul i32 %int.b, 961
+  %int.c.mul = mul i32 %int.c, 31
+  %int.ab = add i32 %int.a.mul, %int.b.mul
+  %int.cd = add i32 %int.c.mul, %int.d
+  %int.abcd = add i32 %int.ab, %int.cd
+  %int.seed4 = mul i32 %int.h.begin, 923521
+  %int.h4 = add i32 %int.seed4, %int.abcd
+  br label %int.pair.check
+int.pair.check:
+  %int.idx = phi i64 [ 0, %int.small ], [ 4, %int.four ]
+  %int.seed2 = phi i32 [ %int.h.begin, %int.small ], [ %int.h4, %int.four ]
+  %int.bit2 = and i32 %int.short.len, 2
+  %int.has2 = icmp ne i32 %int.bit2, 0
+  br i1 %int.has2, label %int.two, label %int.one.check
+int.two:
+  %int.x.ptr = getelementptr i32, ptr addrspace(1) %int.p, i64 %int.idx
+  %int.y.ptr = getelementptr i32, ptr addrspace(1) %int.x.ptr, i64 1
+  %int.x = load i32, ptr addrspace(1) %int.x.ptr, align 4
+  %int.y = load i32, ptr addrspace(1) %int.y.ptr, align 4
+  %int.x.mul = mul i32 %int.x, 31
+  %int.xy = add i32 %int.x.mul, %int.y
+  %int.seed2.mul = mul i32 %int.seed2, 961
+  %int.h2 = add i32 %int.seed2.mul, %int.xy
+  br label %int.one.check
+int.one.check:
+  %int.seed1 = phi i32 [ %int.seed2, %int.pair.check ], [ %int.h2, %int.two ]
+  %int.bit1 = and i32 %int.short.len, 1
+  %int.has1 = icmp ne i32 %int.bit1, 0
+  br i1 %int.has1, label %int.one, label %int.small.done
+int.one:
+  %int.last.idx = add i64 %int.remaining, -1
+  %int.z.ptr = getelementptr i32, ptr addrspace(1) %int.p, i64 %int.last.idx
+  %int.z = load i32, ptr addrspace(1) %int.z.ptr, align 4
+  %int.seed1.mul = mul i32 %int.seed1, 31
+  %int.h1 = add i32 %int.seed1.mul, %int.z
+  br label %int.small.done
+int.small.done:
+  %int.small.h = phi i32 [ %int.seed1, %int.one.check ], [ %int.h1, %int.one ]
+  ret i32 %int.small.h
 int.mid.arch:
   br i1 %delayed.reduction, label %int.x86.mid.entry, label %int.mid.check
 
 int.w16.entry:
-  br i1 %delayed.reduction, label %int.w16.load, label %int.w16.check
+  br label %int.w16.load
 int.w16.first:
   ; The guarded first group initializes raw chains directly from its loads.
   %int.w16.first.h = mul i32 %initialValue, 1304393729
   br label %int.w16.check
 int.w16.check:
-  %int.w16.k = phi i64 [ 0, %int.w16.entry ], [ 64, %int.w16.first ], [ %int.w16.k.next, %int.w16.accumulate ]
-  %int.w16.h = phi i32 [ %initialValue, %int.w16.entry ], [ %int.w16.first.h, %int.w16.first ], [ %int.w16.h.next, %int.w16.accumulate ]
-  %int.w16.a0 = phi <16 x i32> [ zeroinitializer, %int.w16.entry ], [ %int.w16.b0.wide, %int.w16.first ], [ %int.w16.a0.next, %int.w16.accumulate ]
-  %int.w16.a1 = phi <16 x i32> [ zeroinitializer, %int.w16.entry ], [ %int.w16.b1.wide, %int.w16.first ], [ %int.w16.a1.next, %int.w16.accumulate ]
-  %int.w16.a2 = phi <16 x i32> [ zeroinitializer, %int.w16.entry ], [ %int.w16.b2.wide, %int.w16.first ], [ %int.w16.a2.next, %int.w16.accumulate ]
-  %int.w16.a3 = phi <16 x i32> [ zeroinitializer, %int.w16.entry ], [ %int.w16.b3.wide, %int.w16.first ], [ %int.w16.a3.next, %int.w16.accumulate ]
+  %int.w16.k = phi i64 [ 64, %int.w16.first ], [ %int.w16.k.next, %int.w16.accumulate ]
+  %int.w16.h = phi i32 [ %int.w16.first.h, %int.w16.first ], [ %int.w16.h.next, %int.w16.accumulate ]
+  %int.w16.a0 = phi <16 x i32> [ %int.w16.b0.wide, %int.w16.first ], [ %int.w16.a0.next, %int.w16.accumulate ]
+  %int.w16.a1 = phi <16 x i32> [ %int.w16.b1.wide, %int.w16.first ], [ %int.w16.a1.next, %int.w16.accumulate ]
+  %int.w16.a2 = phi <16 x i32> [ %int.w16.b2.wide, %int.w16.first ], [ %int.w16.a2.next, %int.w16.accumulate ]
+  %int.w16.a3 = phi <16 x i32> [ %int.w16.b3.wide, %int.w16.first ], [ %int.w16.a3.next, %int.w16.accumulate ]
   %int.w16.end = add i64 %int.count, -63
   %int.w16.more = icmp slt i64 %int.w16.k, %int.w16.end
   br i1 %int.w16.more, label %int.w16.body, label %int.w16.done
@@ -4202,30 +4334,24 @@ int.x86.w16.fold:
   %int.x86.w16.hi = shufflevector <16 x i32> %int.w16.sum, <16 x i32> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
   %int.x86.w16.u = add <8 x i32> %int.x86.w16.lo, %int.x86.w16.hi
   %int.x86.w16.ge32 = icmp sge i64 %int.x86.w16.remaining, 32
-  br i1 %int.x86.w16.ge32, label %int.w8.load, label %int.x86.vector.select
+  br i1 %int.x86.w16.ge32, label %int.w8.check, label %int.x86.vector.select
 
 int.w8.check:
-  %int.k = phi i64 [ %int.k.begin, %int.w8.select ], [ %int.k.next, %int.w8.accumulate ]
-  %int.h = phi i32 [ %int.h.begin, %int.w8.select ], [ %int.h.next, %int.w8.accumulate ]
-  %int.a0 = phi <8 x i32> [ zeroinitializer, %int.w8.select ], [ %int.a0.next, %int.w8.accumulate ]
-  %int.a1 = phi <8 x i32> [ zeroinitializer, %int.w8.select ], [ %int.a1.next, %int.w8.accumulate ]
-  %int.a2 = phi <8 x i32> [ zeroinitializer, %int.w8.select ], [ %int.a2.next, %int.w8.accumulate ]
-  %int.a3 = phi <8 x i32> [ zeroinitializer, %int.w8.select ], [ %int.a3.next, %int.w8.accumulate ]
+  ; A 32-element remainder from the wide loop shares the vector loads.
+  ; Enter through the header so the grouped loop has a single entry.
+  %int.k = phi i64 [ %int.w16.k, %int.x86.w16.fold ], [ %int.k.begin, %int.w8.select ], [ %int.k.next, %int.w8.accumulate ]
+  %int.h = phi i32 [ %int.w16.h, %int.x86.w16.fold ], [ %int.h.begin, %int.w8.select ], [ %int.h.next, %int.w8.accumulate ]
+  %int.a0 = phi <8 x i32> [ zeroinitializer, %int.x86.w16.fold ], [ zeroinitializer, %int.w8.select ], [ %int.a0.next, %int.w8.accumulate ]
+  %int.a1 = phi <8 x i32> [ zeroinitializer, %int.x86.w16.fold ], [ zeroinitializer, %int.w8.select ], [ %int.a1.next, %int.w8.accumulate ]
+  %int.a2 = phi <8 x i32> [ zeroinitializer, %int.x86.w16.fold ], [ zeroinitializer, %int.w8.select ], [ %int.a2.next, %int.w8.accumulate ]
+  %int.a3 = phi <8 x i32> [ zeroinitializer, %int.x86.w16.fold ], [ zeroinitializer, %int.w8.select ], [ %int.a3.next, %int.w8.accumulate ]
+  %int.load.r32 = phi i1 [ false, %int.w8.select ], [ true, %int.x86.w16.fold ], [ false, %int.w8.accumulate ]
+  %int.load.u = phi <8 x i32> [ poison, %int.w8.select ], [ %int.x86.w16.u, %int.x86.w16.fold ], [ poison, %int.w8.accumulate ]
   %int.end = add i64 %int.count, -31
   %int.more = icmp slt i64 %int.k, %int.end
   br i1 %int.more, label %int.w8.body, label %int.w8.done
 int.w8.body:
-  br label %int.w8.load
-int.w8.load:
-  %int.load.k = phi i64 [ %int.k, %int.w8.body ], [ %int.w16.k, %int.x86.w16.fold ]
-  %int.load.h = phi i32 [ %int.h, %int.w8.body ], [ %int.w16.h, %int.x86.w16.fold ]
-  %int.load.u = phi <8 x i32> [ zeroinitializer, %int.w8.body ], [ %int.x86.w16.u, %int.x86.w16.fold ]
-  %int.load.r32 = phi i1 [ false, %int.w8.body ], [ true, %int.x86.w16.fold ]
-  %int.load.a0 = phi <8 x i32> [ %int.a0, %int.w8.body ], [ poison, %int.x86.w16.fold ]
-  %int.load.a1 = phi <8 x i32> [ %int.a1, %int.w8.body ], [ poison, %int.x86.w16.fold ]
-  %int.load.a2 = phi <8 x i32> [ %int.a2, %int.w8.body ], [ poison, %int.x86.w16.fold ]
-  %int.load.a3 = phi <8 x i32> [ %int.a3, %int.w8.body ], [ poison, %int.x86.w16.fold ]
-  %int.kbase = add i64 %int.start, %int.load.k
+  %int.kbase = add i64 %int.start, %int.k
   %int.b0.off = add i64 %int.kbase, 0
   %int.b0.p = getelementptr i32, ptr addrspace(1) %int.data, i64 %int.b0.off
   %int.b0.wide = load <8 x i32>, ptr addrspace(1) %int.b0.p, align 4
@@ -4240,16 +4366,16 @@ int.w8.load:
   %int.b3.wide = load <8 x i32>, ptr addrspace(1) %int.b3.p, align 4
   br i1 %int.load.r32, label %int.x86.r32.dot, label %int.w8.accumulate
 int.w8.accumulate:
-  %int.a0.mul = mul <8 x i32> %int.load.a0, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
+  %int.a0.mul = mul <8 x i32> %int.a0, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
   %int.a0.next = add <8 x i32> %int.a0.mul, %int.b0.wide
-  %int.a1.mul = mul <8 x i32> %int.load.a1, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
+  %int.a1.mul = mul <8 x i32> %int.a1, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
   %int.a1.next = add <8 x i32> %int.a1.mul, %int.b1.wide
-  %int.a2.mul = mul <8 x i32> %int.load.a2, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
+  %int.a2.mul = mul <8 x i32> %int.a2, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
   %int.a2.next = add <8 x i32> %int.a2.mul, %int.b2.wide
-  %int.a3.mul = mul <8 x i32> %int.load.a3, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
+  %int.a3.mul = mul <8 x i32> %int.a3, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
   %int.a3.next = add <8 x i32> %int.a3.mul, %int.b3.wide
-  %int.h.next = mul i32 %int.load.h, 2111290369
-  %int.k.next = add i64 %int.load.k, 32
+  %int.h.next = mul i32 %int.h, 2111290369
+  %int.k.next = add i64 %int.k, 32
   br label %int.w8.check
 int.w8.done:
   %int.a0.coef = mul <8 x i32> %int.a0, <i32 2284863455, i32 350799937, i32 11316127, i32 693101697, i32 4040230751, i32 961614017, i32 31019807, i32 2217757953>
@@ -4275,8 +4401,8 @@ int.x86.r32.dot:
   %int.x86.r32.sum = add <8 x i32> %int.x86.r32.sum01, %int.x86.r32.sum23
   %int.x86.r32.scaled = mul <8 x i32> %int.load.u, <i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369, i32 2111290369>
   %int.x86.r32.u = add <8 x i32> %int.x86.r32.scaled, %int.x86.r32.sum
-  %int.x86.r32.s = mul i32 %int.load.h, 2111290369
-  %int.x86.r32.k = add i64 %int.load.k, 32
+  %int.x86.r32.s = mul i32 %int.h, 2111290369
+  %int.x86.r32.k = add i64 %int.k, 32
   br label %int.x86.vector.select
 int.x86.vector.select:
   %int.x86.k = phi i64 [ %int.k, %int.w8.done ], [ %int.w16.k, %int.x86.w16.fold ], [ %int.x86.r32.k, %int.x86.r32.dot ]
@@ -4286,92 +4412,86 @@ int.x86.vector.select:
   %int.x86.ge8 = icmp sge i64 %int.x86.remaining, 8
   br i1 %int.x86.ge8, label %int.x86.mid.scale, label %int.x86.reduce
 int.x86.mid.scale:
-  ; Scale the weighted prefix independently of the raw suffix recurrence.
-  %int.x86.mid.items = and i64 %int.x86.remaining, -8
-  %int.x86.mid.is8 = icmp eq i64 %int.x86.mid.items, 8
-  %int.x86.mid.is16 = icmp eq i64 %int.x86.mid.items, 16
-  %int.x86.mid.p16or24 = select i1 %int.x86.mid.is16, i32 1353309697, i32 2217757953
-  %int.x86.mid.power = select i1 %int.x86.mid.is8, i32 2487512833, i32 %int.x86.mid.p16or24
+  ; Only grouped inputs have a prefix to rescale. Keep the broadcast
+  ; and vector multiply off the short-input path.
+  %int.x86.mid.has24 = icmp uge i64 %int.x86.remaining, 24
+  %int.x86.mid.has16 = icmp uge i64 %int.x86.remaining, 16
+  %int.x86.mid.p16or24 = select i1 %int.x86.mid.has24, i32 2217757953, i32 1353309697
+  %int.x86.mid.power = select i1 %int.x86.mid.has16, i32 %int.x86.mid.p16or24, i32 2487512833
   %int.x86.mid.power.lane = insertelement <8 x i32> poison, i32 %int.x86.mid.power, i32 0
   %int.x86.mid.power.vector = shufflevector <8 x i32> %int.x86.mid.power.lane, <8 x i32> poison, <8 x i32> zeroinitializer
   %int.x86.mid.scaled.u = mul <8 x i32> %int.x86.u, %int.x86.mid.power.vector
   br label %int.x86.mid.entry
 int.x86.mid.entry:
+  ; After all 32-element groups, one to three full vectors remain.
+  ; Weight each independently by its distance from the end of the
+  ; vector prefix. Only the last incomplete vector needs scalar work.
   %int.x86.mid.begin = phi i64 [ %int.k.begin, %int.mid.arch ], [ %int.x86.k, %int.x86.mid.scale ]
   %int.x86.mid.s = phi i32 [ %int.h.begin, %int.mid.arch ], [ %int.x86.s, %int.x86.mid.scale ]
   %int.x86.mid.u = phi <8 x i32> [ zeroinitializer, %int.mid.arch ], [ %int.x86.mid.scaled.u, %int.x86.mid.scale ]
-  %int.x86.mid.prefix = phi i1 [ false, %int.mid.arch ], [ true, %int.x86.mid.scale ]
-  ; The first guarded load initializes the raw suffix without a zero multiply.
-  br label %int.mid.load
-int.x86.mid.peeled:
-  %int.x86.mid.first.next = add i64 %int.mid.load.k, 8
-  %int.x86.mid.first.s = mul i32 %int.mid.load.s, 2487512833
-  br label %int.x86.mid.check
-int.x86.mid.check:
-  %int.x86.mid.k = phi i64 [ %int.x86.mid.first.next, %int.x86.mid.peeled ], [ %int.mid.k.next, %int.x86.mid.next ]
-  %int.x86.mid.acc = phi <8 x i32> [ %int.mid.wide, %int.x86.mid.peeled ], [ %int.mid.acc.next, %int.x86.mid.next ]
-  %int.x86.mid.saved.s = phi i32 [ %int.x86.mid.first.s, %int.x86.mid.peeled ], [ %int.x86.mid.next.s, %int.x86.mid.next ]
-  %int.x86.mid.saved.u = phi <8 x i32> [ %int.mid.load.u, %int.x86.mid.peeled ], [ %int.mid.load.u, %int.x86.mid.next ]
-  %int.x86.mid.saved.prefix = phi i1 [ %int.mid.load.prefix, %int.x86.mid.peeled ], [ %int.mid.load.prefix, %int.x86.mid.next ]
-  %int.x86.mid.end = add i64 %int.count, -7
-  %int.x86.mid.more = icmp slt i64 %int.x86.mid.k, %int.x86.mid.end
-  br i1 %int.x86.mid.more, label %int.mid.load, label %int.x86.mid.done
-int.x86.mid.next:
-  %int.x86.mid.next.s = mul i32 %int.mid.load.s, 2487512833
-  br label %int.x86.mid.check
-int.x86.mid.done:
-  %int.x86.mid.acc.coef = mul <8 x i32> %int.x86.mid.acc, <i32 1742810335, i32 887503681, i32 28629151, i32 923521, i32 29791, i32 961, i32 31, i32 1>
-  br i1 %int.x86.mid.saved.prefix, label %int.x86.mid.merge, label %int.x86.reduce
-int.x86.mid.merge:
-  %int.x86.mid.merged.u = add <8 x i32> %int.x86.mid.saved.u, %int.x86.mid.acc.coef
+  %int.x86.mid.end = and i64 %int.count, -8
+  %int.x86.mid.items = sub i64 %int.x86.mid.end, %int.x86.mid.begin
+  %int.x86.mid.limit = add i64 %int.start, %int.x86.mid.end
+  %int.x86.mid.ptr = getelementptr i32, ptr addrspace(1) %int.data, i64 %int.x86.mid.limit
+  switch i64 %int.x86.mid.items, label %int.x86.mid.8 [
+    i64 24, label %int.x86.mid.24
+    i64 16, label %int.x86.mid.16
+  ]
+int.x86.mid.24:
+  %int.p24 = getelementptr i32, ptr addrspace(1) %int.x86.mid.ptr, i64 -24
+  %int.v24 = load <8 x i32>, ptr addrspace(1) %int.p24, align 4
+  %int.dot24 = mul <8 x i32> %int.v24, <i32 4227960543, i32 1244764481, i32 2256911007, i32 211350913, i32 3886143071, i32 3450495425, i32 3297894943, i32 1353309697>
+  %int.sum24 = add <8 x i32> %int.dot24, %int.x86.mid.u
+  br label %int.x86.mid.16
+int.x86.mid.16:
+  %int.prefix24 = phi <8 x i32> [ %int.x86.mid.u, %int.x86.mid.entry ], [ %int.sum24, %int.x86.mid.24 ]
+  %int.power16 = phi i32 [ 1353309697, %int.x86.mid.entry ], [ 2217757953, %int.x86.mid.24 ]
+  %int.p16 = getelementptr i32, ptr addrspace(1) %int.x86.mid.ptr, i64 -16
+  %int.v16 = load <8 x i32>, ptr addrspace(1) %int.p16, align 4
+  %int.dot16 = mul <8 x i32> %int.v16, <i32 3784433119, i32 1507551809, i32 3789408671, i32 4001564289, i32 129082719, i32 2498015937, i32 4098453791, i32 2487512833>
+  %int.sum16 = add <8 x i32> %int.dot16, %int.prefix24
+  br label %int.x86.mid.8
+int.x86.mid.8:
+  %int.prefix16 = phi <8 x i32> [ %int.x86.mid.u, %int.x86.mid.entry ], [ %int.sum16, %int.x86.mid.16 ]
+  %int.power8 = phi i32 [ 2487512833, %int.x86.mid.entry ], [ %int.power16, %int.x86.mid.16 ]
+  %int.p8 = getelementptr i32, ptr addrspace(1) %int.x86.mid.ptr, i64 -8
+  %int.v8 = load <8 x i32>, ptr addrspace(1) %int.p8, align 4
+  %int.dot8 = mul <8 x i32> %int.v8, <i32 1742810335, i32 887503681, i32 28629151, i32 923521, i32 29791, i32 961, i32 31, i32 1>
+  %int.x86.mid.scaled.s = mul i32 %int.x86.mid.s, %int.power8
+  %int.x86.mid.merged.u = add <8 x i32> %int.dot8, %int.prefix16
   br label %int.x86.reduce
 int.x86.reduce:
-  ; H = S + sum(U): only S contains the seed, and U is already weighted.
-  %int.x86.final.k = phi i64 [ %int.x86.k, %int.x86.vector.select ], [ %int.x86.mid.k, %int.x86.mid.done ], [ %int.x86.mid.k, %int.x86.mid.merge ]
-  %int.x86.final.s = phi i32 [ %int.x86.s, %int.x86.vector.select ], [ %int.x86.mid.saved.s, %int.x86.mid.done ], [ %int.x86.mid.saved.s, %int.x86.mid.merge ]
-  %int.x86.final.u = phi <8 x i32> [ %int.x86.u, %int.x86.vector.select ], [ %int.x86.mid.acc.coef, %int.x86.mid.done ], [ %int.x86.mid.merged.u, %int.x86.mid.merge ]
+  %int.x86.final.k = phi i64 [ %int.x86.k, %int.x86.vector.select ], [ %int.x86.mid.end, %int.x86.mid.8 ]
+  %int.x86.final.s = phi i32 [ %int.x86.s, %int.x86.vector.select ], [ %int.x86.mid.scaled.s, %int.x86.mid.8 ]
+  %int.x86.final.u = phi <8 x i32> [ %int.x86.u, %int.x86.vector.select ], [ %int.x86.mid.merged.u, %int.x86.mid.8 ]
   %int.x86.reduced = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %int.x86.final.u)
   %int.x86.final.h = add i32 %int.x86.final.s, %int.x86.reduced
   br label %int.tail
 
 int.mid.check:
-  %int.mid.k = phi i64 [ %int.k.begin, %int.mid.arch ], [ %int.k, %int.w8.reduce ], [ %int.mid.k.next, %int.mid.legacy.next ]
-  %int.mid.h = phi i32 [ %int.h.begin, %int.mid.arch ], [ %int.h.final, %int.w8.reduce ], [ %int.mid.h.next, %int.mid.legacy.next ]
-  %int.mid.acc = phi <8 x i32> [ zeroinitializer, %int.mid.arch ], [ zeroinitializer, %int.w8.reduce ], [ %int.mid.acc.next, %int.mid.legacy.next ]
+  %int.mid.k = phi i64 [ %int.k.begin, %int.mid.arch ], [ %int.k, %int.w8.reduce ], [ %int.mid.k.next, %int.mid.body ]
+  %int.mid.h = phi i32 [ %int.h.begin, %int.mid.arch ], [ %int.h.final, %int.w8.reduce ], [ %int.mid.h.next, %int.mid.body ]
+  %int.mid.acc = phi <8 x i32> [ zeroinitializer, %int.mid.arch ], [ zeroinitializer, %int.w8.reduce ], [ %int.mid.acc.next, %int.mid.body ]
   %int.mid.end = add i64 %int.count, -7
   %int.mid.more = icmp slt i64 %int.mid.k, %int.mid.end
   br i1 %int.mid.more, label %int.mid.body, label %int.mid.done
 int.mid.body:
-  br label %int.mid.load
-int.mid.load:
-  %int.mid.load.k = phi i64 [ %int.mid.k, %int.mid.body ], [ %int.x86.mid.begin, %int.x86.mid.entry ], [ %int.x86.mid.k, %int.x86.mid.check ]
-  %int.mid.load.h = phi i32 [ %int.mid.h, %int.mid.body ], [ poison, %int.x86.mid.entry ], [ poison, %int.x86.mid.check ]
-  %int.mid.load.acc = phi <8 x i32> [ %int.mid.acc, %int.mid.body ], [ poison, %int.x86.mid.entry ], [ %int.x86.mid.acc, %int.x86.mid.check ]
-  %int.mid.load.first = phi i1 [ false, %int.mid.body ], [ true, %int.x86.mid.entry ], [ false, %int.x86.mid.check ]
-  %int.mid.load.s = phi i32 [ poison, %int.mid.body ], [ %int.x86.mid.s, %int.x86.mid.entry ], [ %int.x86.mid.saved.s, %int.x86.mid.check ]
-  %int.mid.load.u = phi <8 x i32> [ poison, %int.mid.body ], [ %int.x86.mid.u, %int.x86.mid.entry ], [ %int.x86.mid.saved.u, %int.x86.mid.check ]
-  %int.mid.load.prefix = phi i1 [ poison, %int.mid.body ], [ %int.x86.mid.prefix, %int.x86.mid.entry ], [ %int.x86.mid.saved.prefix, %int.x86.mid.check ]
-  %int.mid.off = add i64 %int.start, %int.mid.load.k
+  %int.mid.off = add i64 %int.start, %int.mid.k
   %int.mid.p = getelementptr i32, ptr addrspace(1) %int.data, i64 %int.mid.off
   %int.mid.wide = load <8 x i32>, ptr addrspace(1) %int.mid.p, align 4
-  br i1 %int.mid.load.first, label %int.x86.mid.peeled, label %int.mid.recur
-int.mid.recur:
-  %int.mid.acc.mul = mul <8 x i32> %int.mid.load.acc, <i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833>
+  %int.mid.acc.mul = mul <8 x i32> %int.mid.acc, <i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833, i32 2487512833>
   %int.mid.acc.next = add <8 x i32> %int.mid.acc.mul, %int.mid.wide
-  %int.mid.k.next = add i64 %int.mid.load.k, 8
-  br i1 %delayed.reduction, label %int.x86.mid.next, label %int.mid.legacy.next
-int.mid.legacy.next:
-  %int.mid.h.next = mul i32 %int.mid.load.h, 2487512833
+  %int.mid.k.next = add i64 %int.mid.k, 8
+  %int.mid.h.next = mul i32 %int.mid.h, 2487512833
   br label %int.mid.check
-
 int.mid.done:
   %int.mid.acc.coef = mul <8 x i32> %int.mid.acc, <i32 1742810335, i32 887503681, i32 28629151, i32 923521, i32 29791, i32 961, i32 31, i32 1>
   %int.mid.sum = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %int.mid.acc.coef)
   %int.mid.h.final = add i32 %int.mid.h, %int.mid.sum
   br label %int.tail
 int.tail:
-  %int.t = phi i64 [ %int.k.begin, %int.mid.select ], [ %int.mid.k, %int.mid.done ], [ %int.x86.final.k, %int.x86.reduce ], [ %int.w16.k, %int.x86.w16.reduce ], [ %int.t.next, %int.tail.body ]
-  %int.t.h = phi i32 [ %int.h.begin, %int.mid.select ], [ %int.mid.h.final, %int.mid.done ], [ %int.x86.final.h, %int.x86.reduce ], [ %int.x86.w16.final, %int.x86.w16.reduce ], [ %int.t.h.next, %int.tail.body ]
+  %int.t = phi i64 [ %int.mid.k, %int.mid.done ], [ %int.x86.final.k, %int.x86.reduce ], [ %int.w16.k, %int.x86.w16.reduce ], [ %int.t.next, %int.tail.body ]
+  %int.t.h = phi i32 [ %int.mid.h.final, %int.mid.done ], [ %int.x86.final.h, %int.x86.reduce ], [ %int.x86.w16.final, %int.x86.w16.reduce ], [ %int.t.h.next, %int.tail.body ]
   %int.pair.end = add i64 %int.count, -1
   %int.pair.more = icmp slt i64 %int.t, %int.pair.end
   br i1 %int.pair.more, label %int.tail.body, label %int.tail.last
@@ -4407,8 +4527,8 @@ done:
   ret i32 %result
 }
 
-; Helpers use data pointers only within the leaf kernel. They retain address
-; space 1 and are lowered with their callers, before GC statepoint rewriting.
+; Data pointers retain address space 1 and are lowered with their callers
+; before GC statepoint rewriting.
 define private hotspotcc i32 @jeandle.string_compare_data(ptr addrspace(1) nocapture readonly %a, i32 %ac, ptr addrspace(1) nocapture readonly %b, i32 %bc, i1 %au, i1 %bu) noinline optnone "lower-phase"="1" #0 memory(argmem: read) {
 entry:
   %less = icmp ult i32 %ac, %bc
@@ -4803,6 +4923,8 @@ different:
   ret i1 false
 }
 
+declare i32 @llvm.smin.i32(i32, i32)
+
 define private hotspotcc i32 @jeandle.string_find_char(ptr addrspace(1) nocapture readonly %data, i32 %ch, i32 %from, i32 %max, i1 %utf16) noinline optnone "lower-phase"="1" #0 memory(argmem: read) {
 entry:
   %not.char = icmp ugt i32 %ch, 65535
@@ -4828,34 +4950,62 @@ vector.prepare:
   %byte.splat = shufflevector <32 x i8> %byte.ins, <32 x i8> poison, <32 x i32> zeroinitializer
   %byte16.ins = insertelement <16 x i8> poison, i8 %byte.char, i32 0
   %byte16.splat = shufflevector <16 x i8> %byte16.ins, <16 x i8> poison, <16 x i32> zeroinitializer
-  br i1 %utf16, label %vector.check, label %latin.check
+  br i1 %utf16, label %vw32.check, label %latin.check
 latin.check:
-  %latin.pos = phi i32 [ %from, %vector.prepare ], [ %latin.next, %latin.next.block ], [ %latin64.next, %latin64.next.block ]
   %latin.avx512 = load i1, ptr @VM_Version.string_vector_512bit
-  %last.full64 = sub i32 %max, 64
-  %latin.fits64 = icmp sle i32 %latin.pos, %last.full64
+  %latin.fits64 = icmp sge i32 %initial.left, 64
   %latin.use64 = and i1 %latin.avx512, %latin.fits64
-  br i1 %latin.use64, label %latin64.load, label %latin.check32
+  br i1 %latin.use64, label %latin64.prepare, label %latin.check32
 latin.check32:
+  %latin.pos = phi i32 [ %from, %latin.check ], [ %latin.next, %latin.next.block ], [ %latin64.end, %latin64.next.block ]
   %latin.wide = icmp sle i32 %latin.pos, %last.full32
-  br i1 %latin.wide, label %latin.load, label %vector.check
-latin64.load:
-  %latin64.off = zext i32 %latin.pos to i64
-  %latin64.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin64.off
-  %latin64.v = load <64 x i8>, ptr addrspace(1) %latin64.ptr, align 1
+  br i1 %latin.wide, label %latin.load, label %latin16.check
+latin16.check:
+  ; The input had at least 16 bytes. Cover the last 1..31 bytes with
+  ; one or two in-bounds loads. Any overlap was already searched.
+  %latin16.pos = phi i32 [ %latin.pos, %latin.check32 ], [ %latin16.next, %latin16.load ]
+  %latin16.more = icmp slt i32 %latin16.pos, %max
+  br i1 %latin16.more, label %latin16.load, label %miss
+latin16.load:
+  %latin16.start = call i32 @llvm.smin.i32(i32 %latin16.pos, i32 %last.full16)
+  %latin16.offset = zext i32 %latin16.start to i64
+  %latin16.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin16.offset
+  %latin16.v = load <16 x i8>, ptr addrspace(1) %latin16.ptr, align 1
+  %latin16.eq = icmp eq <16 x i8> %latin16.v, %byte16.splat
+  %latin16.any = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %latin16.eq)
+  %latin16.next = add i32 %latin16.start, 16
+  br i1 %latin16.any, label %latin16.hit, label %latin16.check
+latin16.hit:
+  %latin16.lane = call hotspotcc i32 @jeandle.string_first_lane(<16 x i1> %latin16.eq)
+  %latin16.result = add i32 %latin16.start, %latin16.lane
+  ret i32 %latin16.result
+latin64.prepare:
+  ; Round the remaining length down to full blocks. The exact end is also
+  ; the start of the tail, so only the load offset advances in the loop.
+  %latin64.bytes = and i32 %initial.left, -64
+  %latin64.end = add i32 %from, %latin64.bytes
+  %latin64.start = zext i32 %from to i64
+  %latin64.stop = zext i32 %latin64.end to i64
   %latin64.splat.ins = insertelement <64 x i8> poison, i8 %byte.char, i32 0
   %latin64.splat = shufflevector <64 x i8> %latin64.splat.ins, <64 x i8> poison, <64 x i32> zeroinitializer
+  br label %latin64.load
+latin64.load:
+  %latin64.off = phi i64 [ %latin64.start, %latin64.prepare ], [ %latin64.next, %latin64.next.block ]
+  %latin64.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin64.off
+  %latin64.v = load <64 x i8>, ptr addrspace(1) %latin64.ptr, align 1
   %latin64.matches = icmp eq <64 x i8> %latin64.v, %latin64.splat
   %latin64.bits = bitcast <64 x i1> %latin64.matches to i64
   %latin64.any = icmp ne i64 %latin64.bits, 0
   br i1 %latin64.any, label %latin64.hit, label %latin64.next.block
 latin64.hit:
   %latin64.lane = call hotspotcc i32 @jeandle.string_first_lane64(<64 x i1> %latin64.matches)
-  %latin64.result = add i32 %latin.pos, %latin64.lane
+  %latin64.pos = trunc i64 %latin64.off to i32
+  %latin64.result = add i32 %latin64.pos, %latin64.lane
   ret i32 %latin64.result
 latin64.next.block:
-  %latin64.next = add i32 %latin.pos, 64
-  br label %latin.check
+  %latin64.next = add i64 %latin64.off, 64
+  %latin64.more = icmp ne i64 %latin64.next, %latin64.stop
+  br i1 %latin64.more, label %latin64.load, label %latin.check32
 latin.load:
   %latin.offset = zext i32 %latin.pos to i64
   %latin.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin.offset
@@ -4874,26 +5024,18 @@ latin.hit:
   ret i32 %latin.result
 latin.next.block:
   %latin.next = add i32 %latin.pos, 32
-  br label %latin.check
-vector.check:
-  %pos = phi i32 [ %from, %vector.prepare ], [ %latin.pos, %latin.check32 ], [ %next, %vector.next ], [ %vw32.pos.next, %vw32.next ]
-  %wide = icmp sle i32 %pos, %last.full16
-  br i1 %wide, label %vector.dispatch, label %narrow.check
-vector.dispatch:
+  br label %latin.check32
+vw32.check:
   %vw32.avx512 = load i1, ptr @VM_Version.string_vector_512bit
-  %vw32.last.full32 = sub i32 %max, 32
-  %vw32.fits = icmp sle i32 %pos, %vw32.last.full32
-  ; The 32-lane helper loads 16-bit units, so only the UTF16 scan may use it;
-  ; Latin1 already has its own 64/32/16-byte tiering above.
-  %vw32.eligible = and i1 %utf16, %vw32.fits
-  %vw32.use = and i1 %vw32.avx512, %vw32.eligible
-  br i1 %vw32.use, label %vw32.load, label %vw16.dispatch
-vw16.dispatch:
-  br i1 %utf16, label %vector.load, label %latin16.load
+  %vw32.fits = icmp sle i32 %from, %last.full32
+  %vw32.use = and i1 %vw32.avx512, %vw32.fits
+  br i1 %vw32.use, label %vw32.load, label %vector.check
+; Stay in the full-width UTF16 loop until fewer than 32 words remain.
 vw32.load:
+  %vw32.pos = phi i32 [ %from, %vw32.check ], [ %vw32.pos.next, %vw32.next ]
   %vw32.splat.ins = insertelement <32 x i16> poison, i16 %c, i32 0
   %vw32.splat = shufflevector <32 x i16> %vw32.splat.ins, <32 x i16> poison, <32 x i32> zeroinitializer
-  %vw32.pos64 = zext i32 %pos to i64
+  %vw32.pos64 = zext i32 %vw32.pos to i64
   %vw32.ptr = getelementptr i16, ptr addrspace(1) %data, i64 %vw32.pos64
   %vw32.v = load <32 x i16>, ptr addrspace(1) %vw32.ptr, align 1
   %vw32.eq = icmp eq <32 x i16> %vw32.v, %vw32.splat
@@ -4901,23 +5043,19 @@ vw32.load:
   br i1 %vw32.any, label %vw32.hit, label %vw32.next
 vw32.hit:
   %vw32.lane = call hotspotcc i32 @jeandle.string_first_lane32(<32 x i1> %vw32.eq)
-  %vw32.result = add i32 %pos, %vw32.lane
+  %vw32.result = add i32 %vw32.pos, %vw32.lane
   ret i32 %vw32.result
 vw32.next:
-  %vw32.pos.next = add i32 %pos, 32
-  br label %vector.check
-latin16.load:
-  %latin16.offset = zext i32 %pos to i64
-  %latin16.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin16.offset
-  %latin16.v = load <16 x i8>, ptr addrspace(1) %latin16.ptr, align 1
-  %latin16.eq = icmp eq <16 x i8> %latin16.v, %byte16.splat
-  br label %vector.matches
+  %vw32.pos.next = add i32 %vw32.pos, 32
+  %vw32.more = icmp sle i32 %vw32.pos.next, %last.full32
+  br i1 %vw32.more, label %vw32.load, label %vector.check
+vector.check:
+  %pos = phi i32 [ %from, %vw32.check ], [ %next, %vector.next ], [ %vw32.pos.next, %vw32.next ]
+  %wide = icmp sle i32 %pos, %last.full16
+  br i1 %wide, label %vector.load, label %narrow.check
 vector.load:
-  %v = call hotspotcc <16 x i16> @jeandle.string_load_vector(ptr addrspace(1) %data, i32 %pos, i1 %utf16)
-  %word.eq = icmp eq <16 x i16> %v, %splat
-  br label %vector.matches
-vector.matches:
-  %eq = phi <16 x i1> [ %latin16.eq, %latin16.load ], [ %word.eq, %vector.load ]
+  %v = call hotspotcc <16 x i16> @jeandle.string_load_vector(ptr addrspace(1) %data, i32 %pos, i1 true)
+  %eq = icmp eq <16 x i16> %v, %splat
   %any = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %eq)
   br i1 %any, label %vector.hit, label %vector.next
 vector.hit:
@@ -4931,8 +5069,7 @@ narrow.check:
   ; Only UTF16 may read eight words; Latin1 already has byte-vector tiers.
   %last.full8 = sub i32 %max, 8
   %fits8 = icmp sle i32 %pos, %last.full8
-  %use8 = and i1 %utf16, %fits8
-  br i1 %use8, label %narrow.load, label %tail.check
+  br i1 %fits8, label %narrow.load, label %tail.check
 narrow.load:
   %n8.offset = zext i32 %pos to i64
   %n8.ptr = getelementptr i16, ptr addrspace(1) %data, i64 %n8.offset
@@ -5101,7 +5238,7 @@ declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) noalias nocapture writeonly
 ;   legalizes <32 x i8> into two <16 x i8> comparisons per iteration, which
 ;   is never worse than the previous 16-byte loop.
 ; =============================================================================
-define hotspotcc i32 @jeandle.memcmp(ptr addrspace(1) nocapture readonly %a, ptr addrspace(1) nocapture readonly %b, i64 noundef %n) "lower-phase"="1" #0 noinline {
+define private hotspotcc i32 @jeandle.memcmp(ptr addrspace(1) nocapture readonly %a, ptr addrspace(1) nocapture readonly %b, i64 noundef %n) "lower-phase"="1" #0 noinline {
 entry:
   %n_is_zero = icmp eq i64 %n, 0
   br i1 %n_is_zero, label %return_zero, label %size_dispatch
@@ -5298,3 +5435,9 @@ attributes #0 = { nounwind "gc-leaf-function" }
 
 !1 = distinct !{!1, !2}
 !2 = !{!"llvm.licm.disable"}
+
+!3 = !{}
+!4 = !{i32 -1}
+
+!5 = distinct !{!5, !6}
+!6 = !{!"llvm.loop.unroll.disable"}

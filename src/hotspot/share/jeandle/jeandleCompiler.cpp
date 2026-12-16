@@ -181,6 +181,10 @@ bool JeandleCompiler::initialize_template_buffer() {
     return false;
   }
 
+  if (UseVectorizedHashCodeIntrinsic) {
+    JeandleRuntimeRoutine::declare_hashcode_stubs(*template_module);
+  }
+
   llvm::SmallVector<char, 0> bitcode_buffer;
   llvm::raw_svector_ostream bitcode_stream(bitcode_buffer);
   llvm::WriteBitcodeToFile(*template_module, bitcode_stream);
@@ -193,7 +197,7 @@ bool JeandleCompiler::initialize_template_buffer() {
 bool JeandleCompiler::initialize_commandline_options() {
     std::vector<std::string> argv_string = {
       "placeholder",
-      "-enable-implicit-null-checks",
+      ImplicitNullChecks ? "-enable-implicit-null-checks=true" : "-enable-implicit-null-checks=false",
       "-imp-null-check-page-size=" + std::to_string(os::vm_page_size()),
       // Drive both short-loop poll elimination and strip mining from the
       // Jeandle-specific iteration budget.

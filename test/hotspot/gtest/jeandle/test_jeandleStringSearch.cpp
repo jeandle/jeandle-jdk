@@ -41,6 +41,26 @@ struct CountedUnit {
 };
 size_t CountedUnit::reads = 0;
 
+static int counted_search(const CountedUnit* source, int n, const CountedUnit* target, int m,
+                          int from) {
+  CountedUnit::reads = 0;
+  return JeandleStringSearch::index_of(source, n, target, m, from);
+}
+
+// Exercise the original character widths and measure the same search with
+// instrumented inputs.
+template <typename S, size_t N, typename T, size_t M>
+static int search(const S (&source)[N], int n, const T (&target)[M], int m, int from) {
+  int result = JeandleStringSearch::index_of(source, n, target, m, from);
+  CountedUnit counted_source[N];
+  CountedUnit counted_target[M];
+  for (int i = 0; i < n; i++) counted_source[i].value = source[i];
+  for (int i = 0; i < m; i++) counted_target[i].value = target[i];
+  EXPECT_EQ(result, counted_search(counted_source, n, counted_target, m, from));
+  EXPECT_LE(CountedUnit::reads, size_t(12 * (n + m)));
+  return result;
+}
+
 TEST(JeandleStringSearch, differential) {
   uint16_t source[1024];
   uint16_t target[257];
@@ -65,7 +85,7 @@ TEST(JeandleStringSearch, differential) {
     }
     int from = (trial % 5) == 0 ? n : trial % n;
     ASSERT_EQ(reference(source, n, target, m, from),
-              JeandleStringSearch::index_of(source, n, target, m, from));
+              search(source, n, target, m, from));
   }
 }
 
@@ -80,7 +100,7 @@ TEST(JeandleStringSearch, exhaustive_small) {
           for (int i = 0; i < m; i++) target[i] = uint16_t(((target_bits >> i) & 1) << 8);
           for (int from : {0, n / 2, n}) {
             ASSERT_EQ(reference(source, n, target, m, from),
-                      JeandleStringSearch::index_of(source, n, target, m, from));
+                      search(source, n, target, m, from));
           }
         }
       }
@@ -96,15 +116,40 @@ TEST(JeandleStringSearch, linear_work) {
       for (int i = 0; i < 32768; i++) source[i].value = uint16_t((i % period) << 8);
       for (int i = 0; i < m; i++) target[i].value = uint16_t((i % period) << 8);
       target[m - 2].value = 0xffff;
-      CountedUnit::reads = 0;
-      ASSERT_EQ(-1, JeandleStringSearch::index_of(source, 32768, target, m, 0));
+      ASSERT_EQ(-1, counted_search(source, 32768, target, m, 0));
       ASSERT_LE(CountedUnit::reads, size_t(12 * (32768 + m)));
       for (int i = 0; i < m; i++) source[32768 - m + i].value = target[i].value;
-      CountedUnit::reads = 0;
-      ASSERT_EQ(32768 - m, JeandleStringSearch::index_of(source, 32768, target, m, 0));
+      ASSERT_EQ(32768 - m, counted_search(source, 32768, target, m, 0));
       ASSERT_LE(CountedUnit::reads, size_t(12 * (32768 + m)));
     }
   }
+}
+
+TEST(JeandleStringSearch, long_needle_shifts) {
+  constexpr int n = 32768;
+  CountedUnit source[n];
+  CountedUnit target[1024];
+  for (int m : {256, 257, 1024}) {
+    for (int period : {1, 7, 257}) {
+      for (int i = 0; i < m; i++) target[i].value = i % period == 0 ? 'a' : 'b';
+      for (int i = 0; i < n; i++) source[i].value = '_';
+      ASSERT_EQ(-1, counted_search(source, n, target, m, 0));
+      // An absent low byte should reject whole windows even for long needles.
+      EXPECT_LT(CountedUnit::reads, size_t(n / 2));
+    }
+  }
+}
+
+TEST(JeandleStringSearch, partial_suffix) {
+  uint8_t target[1024];
+  uint16_t source[2048];
+  for (int i = 0; i < 1024; i++) target[i] = 'a';
+  target[700] = 'b';
+  for (int i = 0; i < 2048; i++) source[i] = 0x1261;
+  // The last character in the first window occurs inside the needle.
+  // Its shift must not skip the match at 323.
+  for (int i = 0; i < 1024; i++) source[323 + i] = target[i];
+  ASSERT_EQ(323, search(source, 2048, target, 1024, 0));
 }
 
 TEST(JeandleStringSearch, mixed_width) {
@@ -112,11 +157,11 @@ TEST(JeandleStringSearch, mixed_width) {
   uint8_t target[129];
   for (int i = 0; i < 2048; i++) source[i] = (i % 64) == 63 ? 'b' : 'a';
   for (int i = 0; i < 129; i++) target[i] = 'a';
-  ASSERT_EQ(-1, JeandleStringSearch::index_of(source, 2048, target, 129, 0));
+  ASSERT_EQ(-1, search(source, 2048, target, 129, 0));
   for (int i = 1800; i < 1929; i++) source[i] = 'a';
-  ASSERT_EQ(1792, JeandleStringSearch::index_of(source, 2048, target, 129, 0));
-  ASSERT_EQ(1801, JeandleStringSearch::index_of(source, 2048, target, 129, 1801));
-  ASSERT_EQ(-1, JeandleStringSearch::index_of(source, 2048, target, 129, 1921));
+  ASSERT_EQ(1792, search(source, 2048, target, 129, 0));
+  ASSERT_EQ(1801, search(source, 2048, target, 129, 1801));
+  ASSERT_EQ(-1, search(source, 2048, target, 129, 1921));
 }
 
 } // namespace

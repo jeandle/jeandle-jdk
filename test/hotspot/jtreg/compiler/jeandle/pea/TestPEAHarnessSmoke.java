@@ -74,6 +74,7 @@ public class TestPEAHarnessSmoke {
         testFlexibleAllocationResultsAndBoundaries(noArgs);
         testCommentCannotSupplyDeoptBundle(noArgs);
         testBlockLocalExactAssertions(noArgs);
+        testMergedBounds(noArgs);
         testCrossProcessExactIR(noArgs);
         testExactControlFlowBlocks(noArgs);
         testLoweredAllocationCounting(noArgs);
@@ -352,6 +353,19 @@ public class TestPEAHarnessSmoke {
                 "ret i32 1");
         Asserts.assertEquals(mixed.deoptBundleAtCall("exact.site", 0).rootScope().bci(), 72,
                 "an indirect call must not prevent locating the later exact direct call");
+
+        String statepoint = "call token (i64, i32, ptr, i32, i32, ...) "
+                + "@llvm.experimental.gc.statepoint.p0(i64 1, i32 0, ";
+        PEATestUtils.IRBody lowered = bodyWithInstructions(id,
+                statepoint + "ptr elementtype(void (ptr)) @other, i32 1, i32 0, "
+                        + "ptr @\"target()V\") [ " + deoptBundle(73) + " ]",
+                statepoint + "ptr elementtype(void ()) @\"target()V\", i32 0, i32 0) [ "
+                        + deoptBundle(74, typed(0, 1, 16), "ptr addrspace(3) %oop") + " ]",
+                "ret i32 1");
+        PEATestUtils.DeoptScope scope = lowered.deoptBundleAtJavaStatepoint("target()V").rootScope();
+        Asserts.assertEquals(scope.bci(), 74);
+        Asserts.assertEquals(scope.stack().get(0).basicType(), PEATestUtils.DeoptBasicType.NARROW_OOP);
+        Asserts.assertEquals(scope.stack().get(0).kind(), PEATestUtils.DeoptValueKind.MATERIALIZED_OOP);
     }
 
     private static void testMalformedDeoptBundles(Method method) {
@@ -375,7 +389,11 @@ public class TestPEAHarnessSmoke {
                         + typed(0, 2, 10) + ", i32 7)");
         for (int valueType : List.of(0, 1)) {
             String section = valueType == 0 ? "local" : "stack";
-            for (int basicType : List.of(14, 16, 17, 18)) {
+            for (String operand : List.of("i32 0", "ptr addrspace(1) %wide")) {
+                expectDeoptFailure(id, "invalid narrow " + section + " operand",
+                        deoptBundle(1, typed(0, valueType, 16), operand));
+            }
+            for (int basicType : List.of(14, 17, 18)) {
                 expectDeoptFailure(id, "illegal " + section + " basic type " + basicType,
                         "\"deopt\"(i64 0, i32 1, i32 1, "
                                 + typed(0, valueType, basicType) + ", i32 0)");
@@ -645,6 +663,34 @@ public class TestPEAHarnessSmoke {
                 "ret i32 1");
         expectFailure("comment cannot supply a deopt bundle",
                 () -> body.deoptBundleAtCall("comment.site", 0));
+    }
+
+    private static void testMergedBounds(Method method) {
+        PEATestUtils.MethodId id = PEATestUtils.MethodId.of(method);
+        String valid = """
+                entry:
+                %pair = or i32 %0, %1
+                %check = icmp ult i32 %pair, 4
+                br i1 %check, label %success, label %failure
+                failure:
+                call void @__llvm_deoptimize(i32 -139, i32 -26) [ "deopt"(i64 1, i32 26, i32 26) ]
+                unreachable
+                success:
+                store atomic i32 0, ptr %a unordered, align 4
+                store atomic i32 1, ptr %b unordered, align 4
+                store atomic i32 2, ptr %c unordered, align 4
+                store atomic i32 3, ptr %d unordered, align 4
+                %old = load atomic i32, ptr %p unordered, align 4
+                store atomic i32 %old, ptr %q unordered, align 4
+                call void @consume()
+                ret void
+                """;
+        PEATestUtils.assertMergedIntArrayBounds(bodyWithInstructions(id, valid.split("\n")), "@consume");
+        for (String invalid : List.of(valid.replace("%1", "%10"), valid.replace("%pair, 4", "%pair, 40"))) {
+            expectAssertionFailure("trailing digits in merged bounds guard",
+                    () -> PEATestUtils.assertMergedIntArrayBounds(
+                            bodyWithInstructions(id, invalid.split("\n")), "@consume"));
+        }
     }
 
     private static void testBlockLocalExactAssertions(Method method) {
@@ -1454,7 +1500,7 @@ public class TestPEAHarnessSmoke {
                 Asserts.assertEquals(report.round(0).partiallyEscapes(), 0);
                 Asserts.assertEquals(report.round(0).alwaysEscapes(), 0);
                 Asserts.assertEquals(report.effects("EliminateAllocation").size(), 1);
-                Asserts.assertEquals(report.effects("ReplaceLoad").size(), 1);
+                Asserts.assertEquals(report.effects("ReplaceLoad").size(), 0);
                 Asserts.assertEquals(report.round0Before().peaAllocCount(), 1);
                 Asserts.assertEquals(report.finalAfter().peaAllocCount(), 0);
                 Asserts.assertEquals(run.frontendIR(method).peaAllocCount(), 1);

@@ -126,6 +126,10 @@ public final class JeandleStringIntrinsicCaller {
         return (int) LATIN_CHAR.invokeExact(a, ch, from, max);
     }
 
+    public static int indexOfLFromThree(byte[] a, int ch, int max) throws Throwable {
+        return (int) LATIN_CHAR.invokeExact(a, ch, 3, max);
+    }
+
     public static int indexOfU_char(byte[] a, int ch, int from, int max) throws Throwable {
         return (int) UTF_CHAR.invokeExact(a, ch, from, max);
     }

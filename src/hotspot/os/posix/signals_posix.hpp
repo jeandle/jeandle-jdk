@@ -50,6 +50,18 @@ public:
   // return from signal handling.
   static bool pd_hotspot_signal_handler(int sig, siginfo_t* info, ucontext_t* uc, JavaThread* thread);
 
+  static address fault_address(const siginfo_t* info) {
+    address addr = static_cast<address>(info->si_addr);
+#ifdef AARCH64
+    // The kernel may clear the top byte of an AArch64 fault address.
+    uintptr_t bits = reinterpret_cast<uintptr_t>(addr);
+    if ((bits & (uintptr_t(1) << 55)) != 0) {
+      return reinterpret_cast<address>(bits | (uintptr_t(0xff) << 56));
+    }
+#endif
+    return addr;
+  }
+
   static bool is_sig_ignored(int sig);
 
   static void hotspot_sigmask(Thread* thread);

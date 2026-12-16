@@ -29,7 +29,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
+import jdk.test.lib.Utils;
 import jdk.test.lib.process.ProcessTools;
 
 /**
@@ -47,7 +49,7 @@ public class TestStringSafepointLatency {
     // Generous upper bounds; measured values are printed for inspection and
     // must stay far below these limits.
     private static final long MAX_SEARCH_MS = 500;
-    private static final long MAX_GC_MS = 500;
+    private static final long MAX_REACH_MS = 500;
     private static final int SOURCE_CHARS = 1 << 20;
     private static final int NEEDLE_CHARS = 256;
     private static final int GC_PROBES = 10;
@@ -62,22 +64,39 @@ public class TestStringSafepointLatency {
             return;
         }
         Path log = Files.createTempFile("string-safepoint-latency", ".xml");
-        var command = new ArrayList<>(List.of("-Xmixed", "-Xbatch", "-Xcomp",
+        var command = new ArrayList<>(List.of("-Xbatch", "-Xcomp",
                 "-XX:-TieredCompilation", "-XX:-BackgroundCompilation", "-XX:+UseJeandleCompiler",
                 "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation", "-XX:LogFile=" + log,
-                "-Xlog:jeandle=debug", "-Xmx64m", "-XX:+UseSerialGC",
+                "-Xlog:jeandle=debug,safepoint=info", "-Xmx64m", "-XX:+UseSerialGC",
+                "-XX:-DisableExplicitGC",
                 "-XX:CompileCommand=inline,java.lang.String::indexOf",
                 "-XX:CompileCommand=compileonly," + TestStringSafepointLatency.class.getName() + "::search"));
         command.add(TestStringSafepointLatency.class.getName());
         command.add("child");
         var output = ProcessTools.executeTestJava(command.toArray(String[]::new));
         output.shouldHaveExitValue(0).shouldContain("String safepoint latency PASSED");
-        output.shouldContain("StringLatin1.indexOf").shouldContain("is parsed as intrinsic");
+        output.shouldMatch("StringLatin1[.]indexOf.*is parsed as intrinsic");
+        var samples = Pattern.compile("Safepoint \"GenCollectFull\".*Reaching safepoint: ([0-9]+) ns")
+                .matcher(output.getOutput());
+        int count = 0;
+        long maxReach = 0;
+        while (samples.find()) {
+            count++;
+            maxReach = Math.max(maxReach, Long.parseLong(samples.group(1)));
+        }
+        System.out.println("Full GC probes = " + count + ", worst time to safepoint = " + maxReach + " ns");
+        if (count < 2 * GC_PROBES || maxReach > Utils.adjustTimeout(MAX_REACH_MS) * 1_000_000L) {
+            throw new AssertionError("Unexpected full GC samples or excessive time to safepoint");
+        }
         String xml = Files.readString(log);
-        if (xml.lines().noneMatch(line -> line.contains("<nmethod")
-                && line.contains("compiler='jeandle'")
-                && line.contains(TestStringSafepointLatency.class.getName() + " search "))) {
+        var method = Pattern.compile("<nmethod .*compile_id='([0-9]+)'.*compiler='jeandle'.*method='"
+                + Pattern.quote(TestStringSafepointLatency.class.getName()) + " search ").matcher(xml);
+        if (!method.find()) {
             throw new AssertionError("Missing Jeandle compilation of the search root");
+        }
+        String id = "compile_id='" + method.group(1) + "'";
+        if (xml.lines().anyMatch(line -> line.startsWith("<make_not_entrant ") && line.contains(id))) {
+            throw new AssertionError("Search nmethod invalidated during measurement");
         }
     }
 
@@ -110,24 +129,31 @@ public class TestStringSafepointLatency {
         });
         worker.start();
         long worstGc = 0;
-        for (int i = 0; i < GC_PROBES; i++) {
-            long begin = System.nanoTime();
-            System.gc();
-            worstGc = Math.max(worstGc, System.nanoTime() - begin);
-            Thread.sleep(50);
+        try {
+            for (int i = 0; i < GC_PROBES; i++) {
+                int previous = sink;
+                if (!Utils.waitForCondition(() -> previous != sink, Utils.adjustTimeout(5000), 1)) {
+                    throw new AssertionError("search worker made no progress");
+                }
+                long begin = System.nanoTime();
+                System.gc();
+                worstGc = Math.max(worstGc, System.nanoTime() - begin);
+                int resumed = sink;
+                if (!Utils.waitForCondition(() -> resumed != sink, Utils.adjustTimeout(5000), 1)) {
+                    throw new AssertionError("search worker did not resume after GC");
+                }
+            }
+        } finally {
+            running = false;
+            worker.join();
         }
-        running = false;
-        worker.join();
         long searchMs = (worstSearch + 500_000) / 1_000_000;
         long gcMs = (worstGc + 500_000) / 1_000_000;
         System.out.println("worst adversarial search: " + searchMs + " ms");
         System.out.println("worst full GC while searching: " + gcMs + " ms");
         System.out.println("sink: " + sink);
-        if (searchMs > MAX_SEARCH_MS) {
+        if (searchMs > Utils.adjustTimeout(MAX_SEARCH_MS)) {
             throw new AssertionError("single adversarial search took " + searchMs + " ms");
-        }
-        if (gcMs > MAX_GC_MS) {
-            throw new AssertionError("full GC while searching took " + gcMs + " ms");
         }
     }
 

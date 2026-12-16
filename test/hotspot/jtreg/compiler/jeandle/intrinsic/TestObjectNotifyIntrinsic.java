@@ -49,6 +49,14 @@ public class TestObjectNotifyIntrinsic {
                 TestMethods.class.getDeclaredMethod("notifyAllWaiters", Object.class), false);
         notifyAllCheck.checkPattern("invoke.*@monitor_notify_all\\(");
 
+        FileCheck loop = new FileCheck(enabledDump.toString(),
+                TestMethods.class.getDeclaredMethod("notifyLoop", Object.class), true);
+        loop.checkPatternAnywhere("invoke.*@monitor_notify\\b");
+        loop.checkPatternAnywhere("invoke.*@monitor_notify_all\\b");
+        // The normal return poll cannot service requests while the lock is held.
+        loop.checkPattern("call.*@safepoint_handler");
+        loop.checkPattern("call.*@safepoint_handler");
+
         Path controlDisabledDump = Files.createTempDirectory(
                 "jeandle_object_notify_control_disabled");
         OutputAnalyzer controlDisabled = runChild(controlDisabledDump,
@@ -80,6 +88,7 @@ public class TestObjectNotifyIntrinsic {
                 "-Xbatch", "-Xcomp", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler",
                 "-Xlog:jeandle=debug", "-XX:+JeandleDumpIR", "-XX:+JeandleDumpObjects",
                 "-XX:JeandleDumpDirectory=" + dumpPath,
+                "-XX:CompileCommand=compileonly," + TestMethods.class.getName() + "::notifyLoop",
                 "-XX:CompileCommand=compileonly," + TestMethods.class.getName() + "::notifyOne",
                 "-XX:CompileCommand=compileonly," + TestMethods.class.getName()
                         + "::notifyAllWaiters",
@@ -94,6 +103,9 @@ public class TestObjectNotifyIntrinsic {
                         + "::notifyAllNull"));
         command.addAll(List.of(extraOptions));
         command.add(TestMethods.class.getName());
+        if (extraOptions.length != 0) {
+            command.add("fallback");
+        }
         return ProcessTools.executeProcess(
                 ProcessTools.createLimitedTestJavaProcessBuilder(command));
     }
@@ -147,6 +159,56 @@ public class TestObjectNotifyIntrinsic {
                 lock.notify();
                 lock.notifyAll();
             }
+        }
+
+        private static volatile boolean started;
+        private static volatile boolean stop;
+
+        static void notifyLoop(Object lock) {
+            synchronized (lock) {
+                started = true;
+                for (int n = 0; !stop; n++) {
+                    if ((n & 1) == 0) {
+                        lock.notify();
+                    } else {
+                        lock.notifyAll();
+                    }
+                }
+            }
+        }
+
+        private static void testHandshake() throws Exception {
+            Object lock = new Object();
+            Thread worker = new Thread(() -> notifyLoop(lock));
+            worker.setDaemon(true);
+            worker.start();
+            // A helper must be able to release the loop even if the requesting
+            // thread is blocked waiting for a targeted handshake.
+            CountDownLatch done = new CountDownLatch(1);
+            Thread watchdog = new Thread(() -> {
+                try {
+                    done.await(WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                } finally {
+                    stop = true;
+                }
+            });
+            watchdog.start();
+            try {
+                while (!started && !stop) {
+                    Thread.onSpinWait();
+                }
+                StackTraceElement[] trace = worker.getStackTrace();
+                Asserts.assertFalse(stop, "Handshake did not complete inside the loop");
+                Asserts.assertTrue(trace.length > 0);
+                Asserts.assertEQ(trace[0].getMethodName(), "notifyLoop");
+            } finally {
+                done.countDown();
+                watchdog.join();
+                worker.join(WAIT_TIMEOUT_MS);
+            }
+            Asserts.assertFalse(worker.isAlive());
         }
 
         static void notifyWithoutOwnership(Object lock) {
@@ -290,6 +352,9 @@ public class TestObjectNotifyIntrinsic {
         }
 
         public static void main(String[] args) throws Exception {
+            if (args.length == 0) {
+                testHandshake();
+            }
             testNoWaiters();
             testNotify();
             testNotifyAll();
