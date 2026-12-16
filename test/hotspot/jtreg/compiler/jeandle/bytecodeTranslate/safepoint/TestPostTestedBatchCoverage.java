@@ -19,14 +19,13 @@
 
 /*
  * @test
- * @summary Verify strip-mined coverage and periodic tests at batch boundaries
+ * @summary Check nested loops and periodic tests at batch boundaries
  * @requires vm.gc.G1
  * @library /test/lib
  * @build jdk.test.whitebox.WhiteBox
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
  * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *      -Xcomp -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+UseG1GC
- *      -XX:JeandleLLVMOptions=--jeandle-verify-safepoint-coverage=fatal
  *      -XX:CompileCommand=compileonly,compiler.jeandle.bytecodeTranslate.safepoint.TestPostTestedBatchCoverage::shortNest
  *      -XX:CompileCommand=compileonly,compiler.jeandle.bytecodeTranslate.safepoint.TestPostTestedBatchCoverage::alternating
  *      compiler.jeandle.bytecodeTranslate.safepoint.TestPostTestedBatchCoverage

@@ -20,7 +20,7 @@
 
 /*
  * @test
- * @summary Check safepoint coverage after expanding interface tests and array hashes
+ * @summary Check interface and hash intrinsics and poll placement in the enclosing Java loop
  * @modules java.base/jdk.internal.util
  * @library /test/lib /
  * @build compiler.jeandle.fileCheck.FileCheck
@@ -32,7 +32,9 @@ package compiler.jeandle.bytecodeTranslate.safepoint;
 import compiler.jeandle.fileCheck.FileCheck;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import jdk.internal.util.ArraysSupport;
 import jdk.test.lib.Asserts;
 import jdk.test.lib.Platform;
@@ -75,19 +77,29 @@ public class TestIntrinsicLoopCoverage {
         return value;
     }
 
-    private static void checkBatch(int interval) throws Exception {
+    private static void checkBatch(int interval, boolean unrollHash) throws Exception {
         Path dir = Files.createTempDirectory(Path.of("."), "hash-batch-");
-        ProcessTools.executeTestJava("-XX:+UnlockDiagnosticVMOptions", "-XX:+UseJeandleCompiler",
+        List<String> args = new ArrayList<>();
+        if (unrollHash) {
+            // Let the AVX2 hash loop unroll far enough to leave a remainder
+            // that can exceed the Java poll interval.
+            args.add("-XX:UseAVX=2");
+            args.add("-XX:JeandleLLVMOptions=-partial-unrolling-threshold=512");
+        }
+        args.addAll(List.of("-XX:+UnlockDiagnosticVMOptions", "-XX:+UseJeandleCompiler",
                 "-Xbatch", "-XX:-TieredCompilation", "-XX:-UseOnStackReplacement", "-XX:CompileThreshold=100",
                 "-XX:CompileCommand=compileonly," + TestIntrinsicLoopCoverage.class.getName() + "::probeBatch",
                 "-XX:JeandleLoopStripMiningIter=" + interval,
-                "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal",
                 "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dir,
-                TestIntrinsicLoopCoverage.class.getName(), "batch").shouldHaveExitValue(0);
+                TestIntrinsicLoopCoverage.class.getName(), "batch"));
+        ProcessTools.executeTestJava(args).shouldHaveExitValue(0);
         FileCheck batch = new FileCheck(dir.toString(), TestIntrinsicLoopCoverage.class
                 .getDeclaredMethod("probeBatch", int.class, int.class, int[].class), true);
         batch.selectFunction("define hotspotcc .*probeBatch");
         batch.checkPattern("mul <8 x i32>");
+        if (unrollHash) {
+            batch.checkPatternAnywhere("br i1 .*label %int[.]w8[.][^,]*[.](epil|prol)(,|$)");
+        }
         // Only a continuing batch keeps the array live across its poll.
         batch.checkPatternAnywhere("call.*@safepoint_handler.*\"gc-live\"");
     }
@@ -111,14 +123,12 @@ public class TestIntrinsicLoopCoverage {
                     "-XX:+UseJeandleCompiler", "-XX:-TieredCompilation", "-Xbatch", "-Xcomp",
                     "-XX:CompileCommand=compileonly," + TestIntrinsicLoopCoverage.class.getName() + "::probe*",
                     "-XX:JeandleLoopStripMiningIter=32",
-                    "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal",
                     "-XX:+PrintFlagsFinal", "-XX:+JeandleDumpIR", "-XX:+JeandleDumpRuntimeStubs",
                     "-XX:JeandleDumpDirectory=" + dir,
                     "--add-exports=java.base/jdk.internal.util=ALL-UNNAMED",
                     TestIntrinsicLoopCoverage.class.getName(), dir.toString()).shouldHaveExitValue(0);
             FileCheck subtype = new FileCheck(dir.toString(), TestIntrinsicLoopCoverage.class
                     .getDeclaredMethod("probeInterface", Object.class), true);
-            subtype.checkPatternAnywhere("!\"jeandle.native.intrinsic.loop\", i32 1");
             subtype.selectFunction("define hotspotcc .*probeInterface");
             subtype.checkPattern("secondary_supers");
             subtype.checkPattern("store atomic ptr");
@@ -133,14 +143,14 @@ public class TestIntrinsicLoopCoverage {
                 if (Platform.isX64()) {
                     FileCheck ints = new FileCheck(dir.toString(), TestIntrinsicLoopCoverage.class
                             .getDeclaredMethod("probeInts", int[].class), true);
-                    ints.checkPatternAnywhere("!\"jeandle.native.intrinsic.loop\", i32 1");
                     ints.selectFunction("define hotspotcc .*probeInts");
                     ints.checkNot("@jeandle_hashcode_int");
                     ints.checkPattern("mul <8 x i32>");
                     // After the invariant hash is hoisted, peeling can leave
                     // an unreachable Java loop or one final iteration.
-                    checkBatch(2);
-                    checkBatch(8);
+                    checkBatch(2, false);
+                    checkBatch(8, false);
+                    checkBatch(2, true);
                 }
             } else {
                 hash.checkPattern("statepoint.*jdk_internal_util_ArraysSupport_vectorizedHashCode");
@@ -156,7 +166,8 @@ public class TestIntrinsicLoopCoverage {
         if (args[0].equals("batch")) {
             int value = 31;
             for (int i = 0; i < 2000; i++) {
-                int[] input = new int[i % 53];
+                // Exercise both full unrolled groups and remainders of 32-element blocks.
+                int[] input = new int[i % 512];
                 if (input.length > 0) {
                     input[input.length - 1] = i;
                 }

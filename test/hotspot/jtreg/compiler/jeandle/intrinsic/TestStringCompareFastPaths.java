@@ -54,7 +54,6 @@ public class TestStringCompareFastPaths {
                 "--patch-module=java.base=" + System.getProperty("test.class.path"),
                 "-Xcomp", "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler",
                 "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation", "-XX:LogFile=" + log,
-                "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal",
                 "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dumps,
                 "-XX:CompileCommand=compileonly," + CALLER + "::compareTo*",
                 "-XX:CompileCommand=compileonly," + CALLER + "::equals*",

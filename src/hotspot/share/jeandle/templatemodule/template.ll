@@ -540,7 +540,7 @@ test3:
 advance:
   %next = getelementptr inbounds ptr, ptr %current, i32 4
   %rest = sub nuw i32 %remaining, 4
-  br label %scan_groups, !llvm.loop !7
+  br label %scan_groups, !llvm.loop !5
 
 scan_loop:
   %index = phi i32 [0, %scan_groups], [%next_index, %continue_loop]
@@ -555,7 +555,7 @@ loop_body:
 
 continue_loop:
   %next_index = add nuw i32 %index, 1
-  br label %scan_loop, !llvm.loop !5
+  br label %scan_loop
 
 return_true:
   ; Success, cache the super klass we found.
@@ -2352,7 +2352,7 @@ latin64.next:
   ; Empty windows leave the confirmation budget and learned filter intact.
   %l64.next64 = add i64 %l64.pos, 64
   %l64.more = icmp ule i64 %l64.next64, %l64.last
-  br i1 %l64.more, label %latin64.load, label %latin64.exit, !llvm.loop !5
+  br i1 %l64.more, label %latin64.load, label %latin64.exit
 latin64.exit:
   %l64.next.pos = trunc i64 %l64.next64 to i32
   br label %scan.header, !llvm.loop !1
@@ -2455,7 +2455,7 @@ scalar.load:
 scalar.next:
   %scalar.next.index = add i32 %scalar.index, 1
   %scalar.more = icmp sle i32 %scalar.next.index, %limit
-  br i1 %scalar.more, label %scalar.load, label %miss, !llvm.loop !5
+  br i1 %scalar.more, label %scalar.load, label %miss
 scalar.filter:
   %scalar.last = call hotspotcc i32 @jeandle.string_load_char(ptr addrspace(1) %tp, i32 %last.offset, i1 %tu)
   %scalar.last.index = add i32 %scalar.index, %last.offset
@@ -2690,7 +2690,7 @@ learning.vector.load:
   br i1 %learning.vector.any, label %learning.vector.found, label %learning.vector.equal
 learning.vector.equal:
   %learning.vector.next = add i32 %learning.vector.i, 16
-  br label %learning.vector.header, !llvm.loop !5
+  br label %learning.vector.header
 learning.vector.found:
   %learning.vector.lane = call hotspotcc i32 @jeandle.string_first_lane(<16 x i1> %learning.vector.ne)
   %learning.vector.index = add i32 %learning.vector.i, %learning.vector.lane
@@ -2706,7 +2706,7 @@ learning.load:
   br i1 %learning.equal, label %learning.same, label %learning.scalar.found
 learning.same:
   %learning.next = add i32 %learning.i, 1
-  br label %learning.header, !llvm.loop !5
+  br label %learning.header
 learning.scalar.found:
   br label %learning.found
 learning.found:
@@ -2723,7 +2723,7 @@ candidate.next:
   %refinement.after.failure = phi i32 [ %refinement.candidate, %candidate.learning ], [ %learning.budget.next, %candidate.budget ], [ %learning.result, %learning.done ]
   %without.lowest = sub i32 %pending, 1
   %cleared = and i32 %pending, %without.lowest
-  br label %candidate.check, !llvm.loop !5
+  br label %candidate.check
 hit:
   ret i32 %index
 vector.next:
@@ -4176,8 +4176,7 @@ short.last.body:
   br label %done
 int.entry:
   ; Each full block advances a nonnegative i64 index by 64, 32, 8 or 2.
-  ; The index never exceeds the positive i32 length. Only these native
-  ; backedges belong to the leaf hash operation.
+  ; The index never exceeds the positive i32 length.
   %int.base = load i32, ptr @arrayOopDesc.base_offset_in_bytes.int
   %int.data = getelementptr i8, ptr addrspace(1) %array, i32 %int.base
   %int.start = zext i32 %fromIndex to i64
@@ -4271,7 +4270,7 @@ int.w16.check:
   %int.w16.more = icmp slt i64 %int.w16.k, %int.w16.end
   br i1 %int.w16.more, label %int.w16.body, label %int.w16.done
 int.w16.body:
-  br label %int.w16.load, !llvm.loop !5
+  br label %int.w16.load
 int.w16.load:
   %int.w16.load.k = phi i64 [ 0, %int.w16.entry ], [ %int.w16.k, %int.w16.body ]
   %int.w16.load.h = phi i32 [ poison, %int.w16.entry ], [ %int.w16.h, %int.w16.body ]
@@ -4377,7 +4376,7 @@ int.w8.accumulate:
   %int.a3.next = add <8 x i32> %int.a3.mul, %int.b3.wide
   %int.h.next = mul i32 %int.h, 2111290369
   %int.k.next = add i64 %int.k, 32
-  br label %int.w8.check, !llvm.loop !5
+  br label %int.w8.check
 int.w8.done:
   %int.a0.coef = mul <8 x i32> %int.a0, <i32 2284863455, i32 350799937, i32 11316127, i32 693101697, i32 4040230751, i32 961614017, i32 31019807, i32 2217757953>
   %int.a1.coef = mul <8 x i32> %int.a1, <i32 4227960543, i32 1244764481, i32 2256911007, i32 211350913, i32 3886143071, i32 3450495425, i32 3297894943, i32 1353309697>
@@ -4484,7 +4483,7 @@ int.mid.body:
   %int.mid.acc.next = add <8 x i32> %int.mid.acc.mul, %int.mid.wide
   %int.mid.k.next = add i64 %int.mid.k, 8
   %int.mid.h.next = mul i32 %int.mid.h, 2487512833
-  br label %int.mid.check, !llvm.loop !5
+  br label %int.mid.check
 int.mid.done:
   %int.mid.acc.coef = mul <8 x i32> %int.mid.acc, <i32 1742810335, i32 887503681, i32 28629151, i32 923521, i32 29791, i32 961, i32 31, i32 1>
   %int.mid.sum = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %int.mid.acc.coef)
@@ -4511,7 +4510,7 @@ int.tail.body:
   %int.pair.sum = add i32 %int.pair.h, %int.pair.x
   %int.t.h.next = add i32 %int.pair.sum, %int.pair1.w
   %int.t.next = add i64 %int.t, 2
-  br label %int.tail, !llvm.loop !5
+  br label %int.tail
 int.tail.last:
   %int.tail.more = icmp slt i64 %int.t, %int.count
   br i1 %int.tail.more, label %int.last.body, label %done
@@ -4603,7 +4602,7 @@ latin64.diff:
   ret i32 %latin64.result
 latin64.advance:
   %latin64.next = add i32 %latin.pos, 64
-  br label %latin.check, !llvm.loop !5
+  br label %latin.check
 latin.load:
   %latin.offset = zext i32 %latin.pos to i64
   %latin.ap = getelementptr i8, ptr addrspace(1) %a, i64 %latin.offset
@@ -4629,7 +4628,7 @@ latin.diff:
   ret i32 %latin.result
 latin.advance:
   %latin.next = add i32 %latin.pos, 32
-  br label %latin.check, !llvm.loop !5
+  br label %latin.check
 vector.check:
   %pos = phi i32 [ 0, %encoding.dispatch ], [ %latin.pos, %latin.check ], [ %next, %vector.next ], [ %vw32.next, %vw32.repeat ]
   %remaining = sub i32 %n, %pos
@@ -4689,7 +4688,7 @@ vw32.repeat:
   ; returns to the existing width dispatch only when this tier is exhausted.
   %vw32.left = sub i32 %n, %vw32.next
   %vw32.more = icmp uge i32 %vw32.left, 32
-  br i1 %vw32.more, label %vw32.a.select, label %vector.check, !llvm.loop !5
+  br i1 %vw32.more, label %vw32.a.select, label %vector.check
 ; Sub-16 remainders (short candidates in substring verification) compare one
 ; 8-wide and then one 4-wide block instead of draining scalarly; the exact
 ; difference value is recovered from the first mismatching lane.
@@ -4810,7 +4809,7 @@ vector.diff:
   ret i32 %diff
 vector.next:
   %next = add i32 %pos, 16
-  br label %vector.check, !llvm.loop !5
+  br label %vector.check
 tail.check:
   %i = phi i32 [ %pos4v, %narrow.check4 ], [ %pos4.done, %n4.equal ], [ %i.next, %tail.next ]
   %more = icmp ult i32 %i, %n
@@ -4825,7 +4824,7 @@ tail.diff:
   ret i32 %scalar.diff
 tail.next:
   %i.next = add i32 %i, 1
-  br label %tail.check, !llvm.loop !5
+  br label %tail.check
 equal:
   %length.diff = sub i32 %ac, %bc
   ret i32 %length.diff
@@ -4858,7 +4857,7 @@ wide32.load:
   br i1 %wide32.different, label %different, label %wide32.next
 wide32.next:
   %next32 = add i32 %pos, 32
-  br label %wide.check, !llvm.loop !5
+  br label %wide.check
 wide16.load:
   %wide16.sp = getelementptr i16, ptr addrspace(1) %src, i32 %pos
   %wide16.tp = getelementptr i8, ptr addrspace(1) %tgt, i32 %pos
@@ -4871,7 +4870,7 @@ wide16.load:
   br i1 %wide16.different, label %different, label %wide16.next
 wide16.next:
   %next16 = add i32 %pos, 16
-  br label %wide.check, !llvm.loop !5
+  br label %wide.check
 narrow8.check:
   %has8 = icmp uge i32 %remaining, 8
   br i1 %has8, label %narrow8.load, label %narrow4.check
@@ -4917,7 +4916,7 @@ tail.load:
   br i1 %same, label %tail.next, label %different
 tail.next:
   %next = add i32 %i, 1
-  br label %tail.check, !llvm.loop !5
+  br label %tail.check
 equal:
   ret i1 true
 different:
@@ -4975,7 +4974,7 @@ latin16.load:
   %latin16.eq = icmp eq <16 x i8> %latin16.v, %byte16.splat
   %latin16.any = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %latin16.eq)
   %latin16.next = add i32 %latin16.start, 16
-  br i1 %latin16.any, label %latin16.hit, label %latin16.check, !llvm.loop !5
+  br i1 %latin16.any, label %latin16.hit, label %latin16.check
 latin16.hit:
   %latin16.lane = call hotspotcc i32 @jeandle.string_first_lane(<16 x i1> %latin16.eq)
   %latin16.result = add i32 %latin16.start, %latin16.lane
@@ -5006,7 +5005,7 @@ latin64.hit:
 latin64.next.block:
   %latin64.next = add i64 %latin64.off, 64
   %latin64.more = icmp ne i64 %latin64.next, %latin64.stop
-  br i1 %latin64.more, label %latin64.load, label %latin.check32, !llvm.loop !5
+  br i1 %latin64.more, label %latin64.load, label %latin.check32
 latin.load:
   %latin.offset = zext i32 %latin.pos to i64
   %latin.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin.offset
@@ -5025,7 +5024,7 @@ latin.hit:
   ret i32 %latin.result
 latin.next.block:
   %latin.next = add i32 %latin.pos, 32
-  br label %latin.check32, !llvm.loop !5
+  br label %latin.check32
 vw32.check:
   %vw32.avx512 = load i1, ptr @VM_Version.string_vector_512bit
   %vw32.fits = icmp sle i32 %from, %last.full32
@@ -5049,7 +5048,7 @@ vw32.hit:
 vw32.next:
   %vw32.pos.next = add i32 %vw32.pos, 32
   %vw32.more = icmp sle i32 %vw32.pos.next, %last.full32
-  br i1 %vw32.more, label %vw32.load, label %vector.check, !llvm.loop !5
+  br i1 %vw32.more, label %vw32.load, label %vector.check
 vector.check:
   %pos = phi i32 [ %from, %vw32.check ], [ %next, %vector.next ], [ %vw32.pos.next, %vw32.next ]
   %wide = icmp sle i32 %pos, %last.full16
@@ -5065,7 +5064,7 @@ vector.hit:
   ret i32 %result
 vector.next:
   %next = add i32 %pos, 16
-  br label %vector.check, !llvm.loop !5
+  br label %vector.check
 narrow.check:
   ; Only UTF16 may read eight words; Latin1 already has byte-vector tiers.
   %last.full8 = sub i32 %max, 8
@@ -5104,7 +5103,7 @@ tail.hit:
   ret i32 %i
 tail.next:
   %i.next = add i32 %i, 1
-  br label %tail.check, !llvm.loop !5
+  br label %tail.check
 miss:
   ret i32 -1
 }
@@ -5280,7 +5279,7 @@ vec64_loop:
 vec64_loop_continue:
   %vec64_i_next = add i64 %vec64_i, 64
   %vec64_more = icmp ult i64 %vec64_i_next, %vec64_limit
-  br i1 %vec64_more, label %vec64_loop, label %vec64_final, !llvm.loop !5
+  br i1 %vec64_more, label %vec64_loop, label %vec64_final
 
 vec64_final:
   %vec64_final_a_ptr = getelementptr inbounds nuw i8, ptr addrspace(1) %a, i64 %vec64_limit
@@ -5321,7 +5320,7 @@ vec_loop:
 vec_loop_continue:
   %vec_i_next = add i64 %vec_i, 32
   %vec_more = icmp ult i64 %vec_i_next, %vec_limit
-  br i1 %vec_more, label %vec_loop, label %vec_final, !llvm.loop !5
+  br i1 %vec_more, label %vec_loop, label %vec_final
 
 vec_final:
   %final_a_ptr = getelementptr inbounds nuw i8, ptr addrspace(1) %a, i64 %vec_limit
@@ -5355,7 +5354,7 @@ qword_loop:
 qword_loop_continue:
   %qword_i_next = add i64 %qword_i, 8
   %qword_more = icmp ult i64 %qword_i_next, %qword_limit
-  br i1 %qword_more, label %qword_loop, label %qword_final, !llvm.loop !5
+  br i1 %qword_more, label %qword_loop, label %qword_final
 
 qword_final:
   %qword_fa_ptr = getelementptr inbounds nuw i8, ptr addrspace(1) %a, i64 %qword_limit
@@ -5434,15 +5433,11 @@ attributes #0 = { nounwind "gc-leaf-function" }
 ; Java array lengths are nonnegative signed integers.
 !0 = !{i32 0, i32 -2147483648}
 
-!1 = distinct !{!1, !2, !6}
+!1 = distinct !{!1, !2}
 !2 = !{!"llvm.licm.disable"}
 
 !3 = !{}
 !4 = !{i32 -1}
 
-; String, memcmp, hash and secondary super scans advance within validated ranges.
-; Only their own backedges are internal to a leaf operation.
 !5 = distinct !{!5, !6}
-!6 = !{!"jeandle.native.intrinsic.loop", i32 1}
-!7 = distinct !{!7, !6, !8}
-!8 = !{!"llvm.loop.unroll.disable"}
+!6 = !{!"llvm.loop.unroll.disable"}

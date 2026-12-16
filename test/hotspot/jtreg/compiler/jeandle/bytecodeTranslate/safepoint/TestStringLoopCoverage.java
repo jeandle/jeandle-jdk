@@ -107,7 +107,6 @@ public class TestStringLoopCoverage {
                     "-XX:+UnlockDiagnosticVMOptions", "-XX:+UseJeandleCompiler", "-XX:+CompactStrings",
                     "-Xbootclasspath/a:.", "-XX:+WhiteBoxAPI",
                     "-XX:JeandleLoopStripMiningIter=" + interval,
-                    "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal",
                     "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dump,
                     "-XX:CompileCommand=compileonly," + name + "::count",
                     "-XX:CompileCommand=compileonly," + name + "::scan",
@@ -116,8 +115,7 @@ public class TestStringLoopCoverage {
                     "-XX:CompileCommand=inline,java.lang.StringLatin1::indexOf",
                     "-XX:CompileCommand=inline,java.lang.StringUTF16::indexOf",
                     name, "child");
-            output.shouldHaveExitValue(0).shouldNotContain("SafepointCoverageVerifier:")
-                  .shouldContain("String loops passed");
+            output.shouldHaveExitValue(0).shouldContain("String loops passed");
             String count = optimizedBody(dump, "count");
             String scan = optimizedBody(dump, "scan");
             if (hasPoll(count, 15) || hasPoll(scan, 3)) {

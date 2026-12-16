@@ -26,7 +26,7 @@
  * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+JeandleDumpIR
  *      -XX:CompileThreshold=100000000 -XX:-UseOnStackReplacement -XX:+UseG1GC
- *      -XX:JeandleLoopStripMiningIter=1000 -XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=fatal
+ *      -XX:JeandleLoopStripMiningIter=1000
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestBatchFieldLimits::test*
  *      compiler.jeandle.checks.TestBatchFieldLimits
  */

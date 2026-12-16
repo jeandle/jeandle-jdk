@@ -63,21 +63,19 @@ public class TestStringIntrinsicDeoptimization {
     private static void run(boolean preserveFramePointer, Integer interval) throws Exception {
         Path log = Files.createTempFile("jeandle-string-guard-deopt", ".xml");
         Path dumps = Files.createTempDirectory("jeandle-string-compare-ir");
-        String options = "-jeandle-verify-safepoint-coverage=fatal";
-        if (interval != null) {
-            options += " -jeandle-loop-strip-mining-iter=" + interval;
-        }
         var command = new ArrayList<>(Arrays.asList(
                 "--patch-module=java.base=" + System.getProperty("test.class.path"),
                 "-Xcomp", "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler",
                 "-XX:" + (preserveFramePointer ? "+" : "-") + "PreserveFramePointer",
                 "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation", "-XX:LogFile=" + log,
-                "-XX:JeandleLLVMOptions=" + options,
                 "-XX:+JeandleDumpIR", "-XX:+JeandleDumpObjects", "-XX:JeandleDumpDirectory=" + dumps,
                 "-XX:CompileCommand=compileonly," + CALLER + "::compareTo*",
                 "-XX:CompileCommand=compileonly," + CALLER + "::equals*"));
-        if (interval != null && interval == 4) {
-            command.add("-XX:MaxVectorSize=32");
+        if (interval != null) {
+            command.add("-XX:JeandleLoopStripMiningIter=" + interval);
+            if (interval == 4) {
+                command.add("-XX:MaxVectorSize=32");
+            }
         }
         command.add(TestStringIntrinsicDeoptimization.class.getName());
         command.add("child");

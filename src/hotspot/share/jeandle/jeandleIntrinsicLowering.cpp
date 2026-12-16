@@ -5778,9 +5778,8 @@ bool JeandleIntrinsicLowering::lower_hash_code(vmIntrinsics::ID id) {
         _interp->call_java_op("jeandle.load_klass", {obj});
 
     if (is_interface) {
-      // Delay expansion of the secondary-super scan until after safepoint
-      // coverage verification; the direct subtype JavaOp exposes its loop too
-      // early in this pipeline.
+      // Keep the receiver in the check so later type checks can use the
+      // interface constraint on the success edge.
       llvm::PointerType* c_heap_ptr_ty =
           llvm::PointerType::get(ctx, llvm::jeandle::AddrSpace::CHeapAddrSpace);
       Klass* interface_klass =

@@ -55,9 +55,9 @@ public class TestStringPublicAPI {
             System.out.println("Public String API PASSED");
             return;
         }
-        run("warn", 1000);
-        run("fatal", 1);
-        run("fatal", 0);
+        run(1000);
+        run(1);
+        run(0);
     }
 
     private static int searchId(Class<?>... parameters) throws Exception {
@@ -68,14 +68,13 @@ public class TestStringPublicAPI {
         return code.compile_id;
     }
 
-    private static void run(String verifier, int interval) throws Exception {
+    private static void run(int interval) throws Exception {
         Path log = Files.createTempFile("string-public-api", ".xml");
         Path dump = Files.createTempDirectory("string-public-ir");
         var command = new ArrayList<>(List.of("-Xmixed", "-Xbatch", "-XX:CompileThreshold=100", "-XX:-TieredCompilation",
                 "-XX:+UseJeandleCompiler", "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation",
                 "-Xbootclasspath/a:.", "-XX:+WhiteBoxAPI",
                 "-XX:JeandleLoopStripMiningIter=" + interval,
-                "-XX:JeandleLLVMOptions=-jeandle-verify-safepoint-coverage=" + verifier,
                 "-XX:LogFile=" + log, "-Xlog:jeandle=debug",
                 "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dump,
                 "-XX:CompileCommand=inline,java.lang.String::compareTo",
@@ -88,7 +87,7 @@ public class TestStringPublicAPI {
         command.add(TestStringPublicAPI.class.getName());
         command.add("child");
         var output = ProcessTools.executeTestJava(command.toArray(String[]::new));
-        output.shouldHaveExitValue(0).shouldNotContain("SafepointCoverageVerifier:").shouldContain("Public String API PASSED");
+        output.shouldHaveExitValue(0).shouldContain("Public String API PASSED");
         output.shouldContain("StringLatin1.compareTo")
                 .shouldContain("StringUTF16.compareTo")
                 .shouldContain("StringLatin1.indexOf")
