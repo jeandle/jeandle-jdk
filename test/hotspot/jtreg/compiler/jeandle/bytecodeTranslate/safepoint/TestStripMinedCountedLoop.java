@@ -73,7 +73,7 @@ public class TestStripMinedCountedLoop {
     private static final String TRACE_OPTIONS =
         "--debug-only=safepoint-poll-elimination,safepoint-strip-mining";
 
-    // The relocated outer-latch poll carries the "jeandle.strip-mined-poll"
+    // The relocated outer backedge poll carries the "jeandle.strip-mined-poll"
     // call-site attribute. Function-scope IR dumps print call-site attribute
     // groups as "#N" (the group definition is module-level and not printed), so
     // the marked poll is recognizable as a "#"-suffixed poll call.
@@ -337,10 +337,28 @@ public class TestStripMinedCountedLoop {
         IRDumpParser.assertContains(wrapped, "llvm.smin",
             suffix + ": outer batch limit must be clamped with an SCEV-friendly min");
         IRDumpParser.assertContains(wrapped, MARKED_POLL,
-            suffix + ": poll relocated to the outer latch must carry the strip-mined-poll marker");
-        // after-strip-mining keeps the relocated outer-latch poll plus the return poll.
-        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 2,
-            suffix + ": after-strip-mining must keep exactly the outer-latch and return polls");
+            suffix + ": poll relocated to the outer backedge must carry the strip-mined-poll marker");
+        String after = pollElimAfter(out, suffix, 1);
+        IRDumpParser.assertOuterPolls(after, suffix, false);
+        // Move the marked poll to the inner header without changing the count.
+        String poll = after.lines().filter(line -> line.contains(MARKED_POLL)).findFirst().orElseThrow();
+        String misplaced = after.replace(poll, "").replaceFirst(
+                "(?m)^(bci_\\d+:.*\\n)", "$1" + java.util.regex.Matcher.quoteReplacement(poll + "\n"));
+        assertInvalidBackedge(misplaced, suffix);
+        // Keep the marked block intact but bypass it on the continuing edge.
+        String bypassed = after.replaceFirst(
+                "(br i1 %outer\\.cond, label %[-\\w.]+\\.outer)\\.poll,", "$1,");
+        assertInvalidBackedge(bypassed, suffix);
+    }
+
+    private static void assertInvalidBackedge(String ir, String suffix) {
+        Asserts.assertEquals(IRDumpParser.countPolls(ir), 2);
+        try {
+            IRDumpParser.assertOuterPolls(ir, suffix, false);
+            throw new AssertionError("missing outer backedge poll accepted");
+        } catch (RuntimeException expected) {
+            Asserts.assertTrue(expected.getMessage().contains("missing poll on loop backedge"));
+        }
     }
 
     private static void checkCountedIntRuntimeBoundTrace(String out) {
@@ -349,10 +367,8 @@ public class TestStripMinedCountedLoop {
             suffix + ": expected the loop to be strip-mined");
         Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "(N=1000, inclusive=0, batch-stride=1000"),
             suffix + ": expected default batch size 1000, exclusive bound");
-        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "keep-one (keeper in "),
+        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "retained-poll-cut (kept 1 of 1)"),
             suffix + ": after-strip-mining must keep the relocated poll");
-        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, ".outer.latch), erased 0 of 1 poll(s)"),
-            suffix + ": the single relocated poll in the outer latch must survive");
     }
 
     // =========================================================================
@@ -374,7 +390,7 @@ public class TestStripMinedCountedLoop {
         String suffix = CLASS + "_countedShortConstant";
         Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "within budget (short loop)"),
             suffix + ": strip-mining must reject the short loop as within budget");
-        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "delete-all (within-budget), erased 1 of 1 poll(s)"),
+        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "retained-poll-cut (kept 0 of 1)"),
             suffix + ": after-strip-mining must delete the within-budget loop poll");
         Asserts.assertFalse(IRDumpParser.traceChunkContains(out, suffix, "wrapped loop"),
             suffix + ": a within-budget loop must not be wrapped");
@@ -389,13 +405,16 @@ public class TestStripMinedCountedLoop {
     private static void checkCountedOverBudgetConstantStructural(String out) {
         String suffix = CLASS + "_countedOverBudgetConstant";
         checkPipelineShape(out, suffix);
-        String wrapped = findStripMiningAfter(out, suffix, ".outer.latch");
-        Asserts.assertNotNull(wrapped,
-            suffix + ": 1001 iterations must exceed the 1000-iteration budget");
-        IRDumpParser.assertContains(wrapped, MARKED_POLL,
-            suffix + ": the over-budget loop must retain outer-latch coverage");
-        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 2,
-            suffix + ": outer-latch and return polls must survive");
+        String after = pollElimAfter(out, suffix, 1);
+        Asserts.assertTrue(after.lines().anyMatch(line ->
+                line.contains("icmp eq i32") && line.endsWith(", 1000")),
+            suffix + ": the first batch must stop after 1000 iterations");
+        IRDumpParser.assertContains(after, "xor i32 1000,",
+            suffix + ": the final iteration should be straight-line arithmetic");
+        Asserts.assertEquals(IRDumpParser.countPolls(after), 1,
+            suffix + ": the final iteration needs only the return poll");
+        Asserts.assertTrue(after.matches("(?s).*@jeandle\\.safepoint_poll\\(\\)[^\\n]*\\n\\s*ret i32 .*"),
+            suffix + ": the remaining poll must precede the return");
     }
 
     private static void checkCountedOverBudgetConstantTrace(String out) {
@@ -415,10 +434,11 @@ public class TestStripMinedCountedLoop {
         checkPipelineShape(out, suffix);
         String wrapped = findStripMiningAfter(out, suffix, ".outer.latch");
         Asserts.assertNotNull(wrapped, suffix + ": expected a strip-mined (.outer.latch) loop nest");
-        IRDumpParser.assertContains(wrapped, "llvm.smin",
-            suffix + ": outer batch limit must be clamped with an SCEV-friendly min");
-        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 2,
-            suffix + ": after-strip-mining must keep exactly the outer-latch and return polls");
+        IRDumpParser.assertContains(wrapped, "llvm.umin.i64",
+            suffix + " must clamp the positive distance at native width");
+        IRDumpParser.assertNotContains(wrapped, "sub nsw i128",
+            suffix + " must avoid widening the guarded batch subtraction");
+        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
     }
 
     private static void checkCountedLongRuntimeBoundTrace(String out) {
@@ -428,31 +448,27 @@ public class TestStripMinedCountedLoop {
     }
 
     // =========================================================================
-    // countedDecreasing: a decreasing IV cannot prove exclusive no-wrap up
-    // front, so inclusive-loop-versioning clones a slow path behind a no-wrap
-    // guard; the provably-no-wrap fast path is then strip-mined with an
-    // inclusive bound (batch-stride 999 = (N-1) * stride 1). Poll elimination
-    // keeps one poll per loop: outer latch, slow-path clone, plus the return
-    // poll (3 in total).
+    // countedDecreasing: scalar loop canonicalization proves the decrement
+    // cannot wrap. Strip mining clamps the inclusive lower bound directly;
+    // only the outer backedge and return polls remain.
     // =========================================================================
 
     private static void checkCountedDecreasingStructural(String out) {
         String suffix = CLASS + "_countedDecreasing";
         checkPipelineShape(out, suffix);
         String wrapped = findStripMiningAfter(out, suffix, ".outer.latch");
-        Asserts.assertNotNull(wrapped, suffix + ": expected the versioned fast path to be strip-mined");
+        Asserts.assertNotNull(wrapped, suffix + ": expected the decreasing loop to be strip-mined");
         IRDumpParser.assertContains(wrapped, "llvm.smin",
             suffix + ": decreasing IV must be clamped with an SCEV-friendly min");
-        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 3,
-            suffix + ": outer-latch poll + slow-path poll + return poll must survive");
+        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
     }
 
     private static void checkCountedDecreasingTrace(String out) {
         String suffix = CLASS + "_countedDecreasing";
-        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "inclusive-versioning: versioned"),
-            suffix + ": decreasing IV needs inclusive loop versioning before strip-mining");
+        Asserts.assertFalse(IRDumpParser.traceChunkContains(out, suffix, "inclusive: versioned"),
+            suffix + ": canonical decrement has a proven no-wrap bound");
         Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "strip-mine: wrapped loop"),
-            suffix + ": the versioned fast path must be strip-mined");
+            suffix + ": the canonical decreasing loop must be strip-mined");
     }
 
     // =========================================================================
@@ -467,7 +483,8 @@ public class TestStripMinedCountedLoop {
         String wrapped = findStripMiningAfter(out, suffix, ".outer.latch");
         Asserts.assertNotNull(wrapped, suffix + ": expected a strip-mined (.outer.latch) loop nest");
         IRDumpParser.assertContains(wrapped, MARKED_POLL,
-            suffix + ": poll relocated to the outer latch must carry the strip-mined-poll marker");
+            suffix + ": poll relocated to the outer backedge must carry the strip-mined-poll marker");
+        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, false);
     }
 
     private static void checkCountedStride3ConstBoundTrace(String out) {
@@ -482,7 +499,7 @@ public class TestStripMinedCountedLoop {
     // countedStride3RuntimeBound: Java int addition has no nsw guarantee, so
     // with a runtime bound SCEV cannot prove the strided IV does not wrap and
     // both strip-mining runs reject the loop. Poll elimination falls back to
-    // keep-one: the original back-edge poll survives (plus the return poll).
+    // a bounded-counter loop with its own outer poll and a separate return poll.
     // =========================================================================
 
     private static void checkCountedStride3RuntimeBoundStructural(String out) {
@@ -490,15 +507,14 @@ public class TestStripMinedCountedLoop {
         checkPipelineShape(out, suffix);
         Asserts.assertNull(findStripMiningAfter(out, suffix, ".outer"),
             suffix + ": unprovable no-wrap must leave the loop unwrapped");
-        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 2,
-            suffix + ": keep-one must leave the back-edge poll plus the return poll");
+        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, true);
     }
 
     private static void checkCountedStride3RuntimeBoundTrace(String out) {
         String suffix = CLASS + "_countedStride3RuntimeBound";
         Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "cannot prove exclusive no-wrap"),
             suffix + ": strip-mining must reject the strided runtime-bound loop");
-        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "keep-one"),
+        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "retained-poll-cut (kept 1 of 1)"),
             suffix + ": poll elimination must keep the surviving back-edge poll");
         Asserts.assertFalse(IRDumpParser.traceChunkContains(out, suffix, "wrapped loop"),
             suffix + ": unprovable no-wrap must leave the loop unwrapped");

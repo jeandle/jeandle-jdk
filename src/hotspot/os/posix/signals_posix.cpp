@@ -38,6 +38,7 @@
 #include "runtime/osThread.hpp"
 #include "runtime/safefetch.hpp"
 #include "runtime/semaphore.inline.hpp"
+#include "runtime/sharedRuntime.hpp"
 #include "runtime/suspendedThreadTask.hpp"
 #include "runtime/threadCrashProtection.hpp"
 #include "signals_posix.hpp"
@@ -667,6 +668,18 @@ int JVM_HANDLE_XXX_SIGNAL(int sig, siginfo_t* info,
   // Call platform dependent signal handler.
   if (!signal_was_handled) {
     JavaThread* const jt = (t != nullptr && t->is_Java_thread()) ? JavaThread::cast(t) : nullptr;
+#ifdef JEANDLE
+    if (sig == SIGSEGV && info != nullptr && info->si_code > 0 && pc != nullptr &&
+        jt != nullptr && jt->thread_state() == _thread_in_Java) {
+      if (is_jeandle_negative_null_fault(pc, PosixSignals::fault_address(info))) {
+        address stub = SharedRuntime::continuation_for_implicit_exception(jt, pc, SharedRuntime::IMPLICIT_NULL);
+        assert(stub != nullptr, "fault map entry must have a continuation");
+        jt->set_saved_exception_pc(pc);
+        os::Posix::ucontext_set_pc(uc, stub);
+        return true;
+      }
+    }
+#endif
     signal_was_handled = PosixSignals::pd_hotspot_signal_handler(sig, info, uc, jt);
   }
 

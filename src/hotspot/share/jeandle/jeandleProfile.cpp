@@ -31,6 +31,7 @@
 #include "ci/ciMethod.hpp"
 #include "ci/ciMethodData.hpp"
 #include "ci/ciSymbols.hpp"
+#include "interpreter/invocationCounter.hpp"
 #include "logging/log.hpp"
 #include "oops/methodData.hpp"
 #include "opto/c2_globals.hpp"
@@ -46,6 +47,16 @@ bool JeandleProfile::has_profile() const {
 
 bool JeandleProfile::is_mature() const {
   return _mdo != nullptr && _mdo->is_mature();
+}
+
+uint64_t JeandleProfile::entry_count() const {
+  if (!has_profile() || !is_mature()) {
+    return 0;
+  }
+  // CI substitutes one for missing counts. HotSpot reports count_limit
+  // when an invocation counter carries, and CI maps overflow to max_jint.
+  int count = _method->interpreter_invocation_count();
+  return count > 1 && count < InvocationCounter::count_limit ? static_cast<uint64_t>(count) : 0;
 }
 
 bool JeandleProfile::has_trap_at(int bci,
@@ -100,6 +111,69 @@ bool JeandleProfile::has_too_many_recompiles(
 
   return compilation->trap_count(reason) != 0 &&
          compilation->decompile_count() >= method_cutoff;
+}
+
+const ciTypeStackSlotEntries* JeandleProfile::argument_profile_at(int bci) const {
+  if (!UseTypeSpeculation || !ProfileTraps || !UseInterpreter ||
+      !MethodData::profile_arguments() || !is_mature()) {
+    return nullptr;
+  }
+  // Call-site profiles are independent of callee entry parameter profiles.
+  // Even a typed call record may contain only a return value.
+  ciProfileData* data = _mdo->bci_to_data(bci);
+  if (data != nullptr && data->is_CallTypeData()) {
+    auto* call = static_cast<ciCallTypeData*>(data->as_CallTypeData());
+    return call->has_arguments() ? call->args() : nullptr;
+  }
+  if (data != nullptr && data->is_VirtualCallTypeData()) {
+    auto* call = static_cast<ciVirtualCallTypeData*>(data->as_VirtualCallTypeData());
+    return call->has_arguments() ? call->args() : nullptr;
+  }
+  return nullptr;
+}
+
+ProfilePtrKind JeandleProfile::argument_null_kind_at(int bci, const ciTypeStackSlotEntries* args, int index) const {
+  assert(index >= 0 && index < args->number_of_entries(), "invalid argument profile index");
+  ProfilePtrKind kind = args->ptr_kind(index);
+  // An unexecuted call also has a clear null bit.
+  if (kind == ProfileMaybeNull ||
+      (kind == ProfileNeverNull && TypeEntries::is_type_none(args->type(index)))) {
+    return ProfileMaybeNull;
+  }
+  Deoptimization::DeoptReason reason = kind == ProfileNeverNull
+      ? Deoptimization::Reason_speculate_null_check
+      : Deoptimization::Reason_speculate_null_assert;
+  return has_trap_at(bci, reason) || has_too_many_traps(reason) ||
+      has_too_many_recompiles(bci, reason) ? ProfileMaybeNull : kind;
+}
+
+JeandleProfile::TypeCheckProfile JeandleProfile::type_check_at(int bci) const {
+  if (!ProfileDynamicTypes || !UseTypeProfile || !TypeProfileCasts ||
+      !ProfileTraps || !UseInterpreter || !is_mature()) {
+    return {};
+  }
+
+  // Type checks use ReceiverTypeData too. A negative counter records
+  // failed checks and the receiver need not resolve any call target.
+  ciCallProfile profile = _method->call_profile_at_bci(bci);
+  if (profile.morphism() != 1 || !profile.has_receiver(0) ||
+      profile.count() <= 0 || profile.receiver_count(0) <= 0) {
+    return {};
+  }
+  ciKlass* receiver = profile.receiver(0);
+  const auto reason = Deoptimization::Reason_class_check;
+  if (!receiver->is_loaded() || has_trap_at(bci, reason) ||
+      has_too_many_traps(reason) || has_too_many_recompiles(bci, reason)) {
+    return {};
+  }
+
+  // A clear null bit is meaningful only after observing a receiver.
+  ciProfileData* data = _mdo->bci_to_data(bci);
+  const auto null_reason = Deoptimization::Reason_null_check;
+  bool never_null = UncommonNullCast && data != nullptr && data->is_BitData() &&
+                    !data->as_BitData()->null_seen() && !has_trap_at(bci, null_reason) &&
+                    !has_too_many_traps(null_reason) && !has_too_many_recompiles(bci, null_reason);
+  return {receiver, never_null};
 }
 
 static ciMethod* resolve_profile_virtual_target(ciMethod* caller,
@@ -250,6 +324,9 @@ static bool count_overflowed(uint c) {
   return c > (uint) max_jint;
 }
 
+// Keep branch and invoke counts comparable when ranking loop entries.
+static constexpr int min_profile_visits = 40;
+
 JeandleProfile::BranchCounts JeandleProfile::branch_at(int bci) const {
   BranchCounts result = {0, 0, false};
   if (!has_profile()) {
@@ -266,8 +343,22 @@ JeandleProfile::BranchCounts JeandleProfile::branch_at(int bci) const {
   result.not_taken = branch->not_taken();
   result.valid     = !(count_overflowed(result.taken) ||
                       count_overflowed(result.not_taken) ||
-                      result.taken + result.not_taken < 40);
+                      result.taken + result.not_taken < min_profile_visits);
   return result;
+}
+
+uint64_t JeandleProfile::loop_check_count_at(int bci) const {
+  if (!has_profile()) {
+    return 0;
+  }
+  if (Bytecodes::is_invoke(_method->java_code_at_bci(bci))) {
+    // CI includes the receiver rows in a virtual call's total. The base
+    // counter alone can be zero even at a hot monomorphic call.
+    int count = _method->call_profile_at_bci(bci).count();
+    return count >= min_profile_visits ? count : 0;
+  }
+  BranchCounts counts = branch_at(bci);
+  return counts.valid ? uint64_t(counts.taken) + counts.not_taken : 0;
 }
 
 JeandleProfile::SwitchCounts JeandleProfile::switch_at(int bci) const {

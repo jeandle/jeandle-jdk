@@ -25,6 +25,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Target/TargetMachine.h"
 
 #include "jeandle/__hotspotHeadersBegin__.hpp"
@@ -81,6 +82,11 @@
       JeandleRuntimeRoutine::install_exceptional_return,                            \
       llvm::Type::getVoidTy(context),                                               \
       llvm::PointerType::get(context, llvm::jeandle::AddrSpace::JavaHeapAddrSpace), \
+      llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace))    \
+                                                                                    \
+  def(throw_null_pointer_exception,                                                 \
+      InterpreterRuntime::throw_NullPointerException,                               \
+      llvm::Type::getVoidTy(context),                                               \
       llvm::PointerType::get(context, llvm::jeandle::AddrSpace::CHeapAddrSpace))    \
                                                                                     \
   def(monitor_notify,                                                               \
@@ -1084,9 +1090,14 @@ class JeandleRuntimeRoutine : public AllStatic {
   // Generate all routines.
   static bool generate(llvm::TargetMachine* target_machine, llvm::DataLayout* data_layout);
 
+  static void declare_hashcode_stubs(llvm::Module& template_module);
+  static bool ensure_hashcode_stubs(llvm::Module& module, llvm::MemoryBuffer& template_buffer,
+                                    llvm::TargetMachine* target_machine, llvm::DataLayout* data_layout);
+  static bool supports_hashcode(int kind, bool inline_length);
+
   static address get_routine_entry(llvm::StringRef name) {
     assert(_routine_entry.contains(name), "invalid runtime routine: %s", name.str().c_str());
-    return _routine_entry.lookup(name);
+    return find_routine_entry(name);
   }
 
   static bool is_routine_entry(llvm::StringRef name) {
@@ -1098,11 +1109,12 @@ class JeandleRuntimeRoutine : public AllStatic {
   static address find_routine_entry(llvm::StringRef name) {
     auto it = _routine_entry.find(name);
     if (it == _routine_entry.end()) return nullptr;
-    return it->getValue();
+    return it->getValue() == nullptr && name.starts_with("jeandle_hashcode_")
+        ? hashcode_stub_entry(name) : it->getValue();
   }
 
   static bool is_gc_leaf(address addr) {
-    return _gc_leaf_routines.contains(addr);
+    return _gc_leaf_routines.contains(addr) || is_hashcode_stub(addr);
   }
 
 #ifdef ASSERT
@@ -1193,8 +1205,10 @@ class JeandleRuntimeRoutine : public AllStatic {
                                     jint from, jint encoding);
 
  private:
-  static llvm::StringMap<address> _routine_entry; // All the routines.
-  static llvm::DenseSet<address> _gc_leaf_routines; // All the gc leaf routines.
+  static llvm::StringMap<address> _routine_entry;
+  static llvm::DenseSet<address> _gc_leaf_routines;
+  static address hashcode_stub_entry(llvm::StringRef name);
+  static bool is_hashcode_stub(address addr);
 
   // C/C++ routine implementations:
 

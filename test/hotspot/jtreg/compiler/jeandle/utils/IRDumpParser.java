@@ -24,6 +24,7 @@ import jdk.test.lib.Asserts;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * Slices {@code -print-before=-print-after=<pass>} IR dumps and
@@ -132,6 +133,46 @@ public class IRDumpParser {
     /** Number of explicit safepoint poll calls in an IR section. */
     public static int countPolls(String irSection) {
         return countOccurrences(irSection, POLL_CALL);
+    }
+
+    /** Require a marked outer backedge poll and a separate poll on return. */
+    public static void assertOuterPolls(String ir, String method, boolean budget) {
+        String header = "[-\\w.]+\\.batch";
+        if (!budget) {
+            // Only the continuing edge enters the poll block. Require the
+            // latch, poll and backedge target to belong to the same loop.
+            var latch = Pattern.compile("(?m)^([-\\w.]+\\.outer)\\.latch:.*\\R(?:^ +.*\\R)*?"
+                    + "^ +br i1 %outer\\.cond, label %\\1\\.poll, label %([-\\w.]+)").matcher(ir);
+            Asserts.assertTrue(latch.find(), method + ": missing poll on loop backedge");
+            String outer = latch.group(1);
+            Asserts.assertNotEquals(latch.group(2), outer, method + ": exit edge returns to the loop header");
+            Asserts.assertEquals(countOccurrences(ir, "label %" + outer + ".poll"), 1,
+                    method + ": only the continuing edge should enter the poll block");
+            header = Pattern.quote(outer);
+        }
+        assertPollBlocks(ir, method, "(" + header + ")\\.poll", "br label %\\1", true);
+    }
+
+    /** The wrapping branch must poll before branching back to its loop header. */
+    public static void assertWrappingPolls(String ir, String method, boolean versioned) {
+        String suffix = versioned ? "\\.loop_limit\\.slow" : "";
+        // The wrapping edge is the false successor of the exit condition.
+        assertPollBlocks(ir, method, "bci_\\d+" + suffix,
+                "br i1 [^\\n]+, label %bci_\\d+" + suffix, false);
+    }
+
+    private static void assertPollBlocks(String ir, String method, String label, String edge, boolean marked) {
+        Asserts.assertEquals(countPolls(ir), 2, method + ": loop and return polls");
+        String poll = Pattern.quote(POLL_CALL) + (marked ? " #\\d+" : "");
+        // Match indented instructions only, so neither the poll nor its
+        // terminator can be supplied by a different basic block.
+        String instructions = "(?:^ +.*\\R)*?";
+        Pattern loop = Pattern.compile("(?m)^" + label + ":.*\\R" + instructions
+                + "^ +" + poll + ".*\\R" + instructions + "^ +" + edge + "(?:,|\\s|$)");
+        Asserts.assertTrue(loop.matcher(ir).find(), method + ": missing poll on loop backedge");
+        Pattern exit = Pattern.compile("(?m)^ +" + Pattern.quote(POLL_CALL)
+                + ".*\\R" + instructions + "^ +ret ");
+        Asserts.assertTrue(exit.matcher(ir).find(), method + ": missing return poll");
     }
 
     public static void assertContains(String text, String needle, String msg) {

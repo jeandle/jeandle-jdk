@@ -23,6 +23,7 @@
 
 #include "jeandle/__llvmHeadersBegin__.hpp"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/LLVMContext.h"
@@ -227,14 +228,15 @@ class JeandleCompilation : public StackObj {
                      DirectiveSet* directive,
                      llvm::MemoryBuffer* template_buffer);
 
-  // Compile a runtime stub that call a JeandleRuntimeRoutine.
+  // Stub generation is synchronous. The caller owns the context so a
+  // kernel can be specialized from the initialized template in that context.
   JeandleCompilation(llvm::TargetMachine* target_machine,
                      llvm::DataLayout* data_layout,
                      ciEnv* env,
-                     std::unique_ptr<llvm::LLVMContext> context,
+                     llvm::LLVMContext& context,
                      const char* name,
-                     address routine_address,
-                     llvm::FunctionType* func_type);
+                     llvm::function_ref<void(llvm::Module&, JeandleCompiledCode&)> generate,
+                     bool is_leaf = false);
 
   ~JeandleCompilation();
 
@@ -339,6 +341,7 @@ class JeandleCompilation : public StackObj {
 
   JeandleCompiledCode _code; // Compiled code.
 
+  std::string _optimization_error;
   const char* _error_msg;
 
   bool _has_monitors;
@@ -352,7 +355,7 @@ class JeandleCompilation : public StackObj {
 
   void initialize();
   void setup_llvm_module(llvm::MemoryBuffer* template_buffer);
-  void compile_java_method();
+  void compile_java_method(llvm::MemoryBuffer* template_buffer);
   void compile_module();
   void install_code();
   int inline_scope_id_for_tree(const JeandleInlineTree* tree) const;

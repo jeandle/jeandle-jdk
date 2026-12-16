@@ -61,6 +61,7 @@ public class TestStringSearchRefinement {
                     "-XX:CompileCommand=compileonly," + CALLER + "::indexOfI*"));
             if (!width.equals("default")) {
                 command.add("-XX:MaxVectorSize=" + width);
+                command.add("-XX:JeandleLoopStripMiningIter=32");
             }
             command.add(TestStringSearchRefinement.class.getName());
             command.add("child");
@@ -80,6 +81,11 @@ public class TestStringSearchRefinement {
                             && path.toString().endsWith("_optimized.ll")).findFirst()
                             .orElseThrow(() -> new AssertionError("Missing search IR: " + method));
                     String ir = Files.readString(irFile);
+                    if (method.equals("indexOfIL") && ir.contains("icmp eq <64 x i8>")
+                            && !Pattern.compile("(?m)^latin64\\.load[\\w.]*:[^\\n]*\\n +%[\\w.]+ = phi i(?:32|64) ")
+                                    .matcher(ir).find()) {
+                        throw new AssertionError("Empty Latin1 windows repeat the width dispatch");
+                    }
                     if (!hasLinearFallback(ir, method)) {
                         throw new AssertionError("Missing bounded search fallback: " + method);
                     }
@@ -143,6 +149,9 @@ public class TestStringSearchRefinement {
                     }
                 }
             }
+            if (!sourceWide) {
+                checkEmptyWindows(method);
+            }
             // Each source period rejects a different candidate position.
             // This defeats a single learned filter even for a uniform needle.
             for (int size : new int[] {32, 128, 257, 8192}) {
@@ -159,6 +168,63 @@ public class TestStringSearchRefinement {
                         check(method, reverseSource, reverseNeedle, from, sourceWide, targetWide);
                     }
                 }
+                // A match crossing the boundary of two candidate windows.
+                if (size == 257) {
+                    System.arraycopy(reverseNeedle, 0, reverseSource, 1024, size);
+                    check(method, reverseSource, reverseNeedle, 1, sourceWide, targetWide);
+                }
+            }
+            if (sourceWide == targetWide) {
+                // Place the mismatch on either side of a vector-aligned offset.
+                int offset = targetWide ? 512 : 1024;
+                for (int at : new int[] {offset - 1, offset, offset + 1, 2 * offset}) {
+                    char[] pattern = new char[2 * offset + 3];
+                    char[] text = new char[pattern.length + 63];
+                    Arrays.fill(text, base);
+                    Arrays.fill(pattern, base);
+                    pattern[at] = (char) (base + 1);
+                    check(method, text, pattern, 0, sourceWide, targetWide, -1);
+                    System.arraycopy(pattern, 0, text, 1, pattern.length);
+                    check(method, text, pattern, 0, sourceWide, targetWide, 1);
+                }
+                // Long needles with few possible starts stress the last
+                // candidate and the transition to the linear fallback.
+                int threshold = targetWide ? 32768 : 65536;
+                int tail = 64;
+                for (int size : new int[] {threshold - 1, threshold, threshold + 1}) {
+                    char[] pattern = new char[size];
+                    Arrays.fill(pattern, base);
+                    for (int candidates : new int[] {1, 2, 5, 6, 7, 17, 20, 34, 35, tail - 1, tail, tail + 1, tail + 2, tail + 3}) {
+                        char[] text = new char[size + candidates - 1];
+                        Arrays.fill(text, base);
+                        pattern[size - 2] = (char) (base + 1);
+                        check(method, text, pattern, 0, sourceWide, targetWide, -1);
+                        // The unique marker fixes the only possible match.
+                        int hit = candidates == 20 ? 1 : candidates - 1;
+                        System.arraycopy(pattern, 0, text, hit, size);
+                        check(method, text, pattern, 0, sourceWide, targetWide, hit);
+                        // A marker in the text moves relative to each start.
+                        // A learned filter cannot reject all these candidates.
+                        Arrays.fill(text, base);
+                        Arrays.fill(pattern, base);
+                        text[size - 1] = (char) (base + 1);
+                        check(method, text, pattern, 0, sourceWide, targetWide, -1);
+                    }
+                }
+            }
+            // Few candidate starts can still require a long preprocessing
+            // pass. Cover both an early mismatch and a late first match.
+            for (int size : new int[] {1023, 1024, 1025, 32768}) {
+                char[] text = new char[size + 512];
+                char[] pattern = new char[size];
+                Arrays.fill(text, base);
+                Arrays.fill(pattern, base);
+                for (int i = 255; i < text.length; i += 256) {
+                    text[i] = (char) (base + 1);
+                }
+                check(method, text, pattern, 3, sourceWide, targetWide);
+                System.arraycopy(pattern, 0, text, 512, size);
+                check(method, text, pattern, 3, sourceWide, targetWide);
             }
             // Learning a late internal position must not extend a partial
             // final vector window past the validated source payload.
@@ -206,6 +272,26 @@ public class TestStringSearchRefinement {
         }
     }
 
+    private static void checkEmptyWindows(Method method) throws Exception {
+        // Start unaligned, skip two empty windows, then test both halves of
+        // the next window and the transition to narrower tail loads.
+        int from = 3;
+        for (String pattern : new String[] {"request-id=", "level"}) {
+            char[] needle = pattern.toCharArray();
+            for (int count : new int[] {127, 128, 129, 191, 192, 193, 257}) {
+                for (int lane : new int[] {-1, 128, 159, 160, 191, 192, count - 1}) {
+                    if (lane >= count) continue;
+                    char[] text = new char[from + count + needle.length - 1];
+                    Arrays.fill(text, 'x');
+                    if (lane >= 0) {
+                        System.arraycopy(needle, 0, text, from + lane, needle.length);
+                    }
+                    check(method, text, needle, from, false, false);
+                }
+            }
+        }
+    }
+
     private static char[] periodic(int count, int period, char base) {
         char[] chars = new char[count];
         for (int i = 0; i < count; i++) {
@@ -225,6 +311,11 @@ public class TestStringSearchRefinement {
                 break;
             }
         }
+        check(method, source, needle, from, sourceWide, targetWide, expected);
+    }
+
+    private static void check(Method method, char[] source, char[] needle, int from,
+                              boolean sourceWide, boolean targetWide, int expected) throws Exception {
         int actual = (int) method.invoke(null, encode(source, sourceWide), source.length,
                 encode(needle, targetWide), needle.length, from);
         if (actual != expected) {

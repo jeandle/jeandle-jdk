@@ -173,12 +173,14 @@ public class TestPEAExceptionHandlerVirtualState {
         List<String> unwindSuccessors = conditionalSuccessors(unwind, target, callee);
         String dispatch = uniqueSuccessor(blocks, unwindSuccessors, true, target, callee,
                 "exception-dispatch");
-        String typeCheck = uniqueSuccessor(blocks, unwindSuccessors, false, target, callee,
-                "type-check");
-        ParsedBlock checkBlock = requireBlock(blocks, typeCheck, target, callee);
-        Asserts.assertEquals(checkBlock.lines().stream()
-                        .filter(line -> line.contains("@jeandle.check_instanceof(")
-                                || line.contains("@jeandle.checkcast_nonnull_with_offset(")).count(), 1L,
+        // A proven non-null exception lets the type check share the unwind block.
+        ParsedBlock checkBlock = unwind;
+        if (exceptionTypeCheckCount(checkBlock) == 0) {
+            String typeCheck = uniqueSuccessor(blocks, unwindSuccessors, false, target, callee,
+                    "type-check");
+            checkBlock = requireBlock(blocks, typeCheck, target, callee);
+        }
+        Asserts.assertEquals(exceptionTypeCheckCount(checkBlock), 1L,
                 target + ": exact exception type check for " + callee);
 
         List<String> checkSuccessors = conditionalSuccessors(checkBlock, target, callee);
@@ -189,6 +191,12 @@ public class TestPEAExceptionHandlerVirtualState {
                 .findFirst().orElseThrow();
         requireBlock(blocks, catchDestination, target, callee);
         return catchDestination;
+    }
+
+    private static long exceptionTypeCheckCount(ParsedBlock block) {
+        return block.lines().stream()
+                .filter(line -> line.contains("@jeandle.check_instanceof(")
+                        || line.contains("@jeandle.checkcast_nonnull_with_offset(")).count();
     }
 
     private static Map<String, ParsedBlock> parseBlocks(PEATestUtils.IRBody body) {

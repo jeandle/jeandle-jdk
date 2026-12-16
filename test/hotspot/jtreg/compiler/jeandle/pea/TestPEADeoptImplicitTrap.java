@@ -18,14 +18,26 @@
  */
 
 /*
- * @test
+ * @test id=behavior
  * @summary PEA reconstructs virtual graphs at natural implicit exception and uncommon traps
  * @library /test/lib /
  * @modules java.base/jdk.internal.misc
  * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
  * @run main/othervm -XX:-UseJeandleCompiler
- *      compiler.jeandle.pea.TestPEADeoptImplicitTrap
+ *      compiler.jeandle.pea.TestPEADeoptImplicitTrap behavior
+ */
+
+/*
+ * @test id=shape
+ * @summary PEA deopt state preserves the original implicit exception BCIs
+ * @requires vm.debug
+ * @library /test/lib /
+ * @modules java.base/jdk.internal.misc
+ * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
+ * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
+ * @run main/othervm -XX:-UseJeandleCompiler
+ *      compiler.jeandle.pea.TestPEADeoptImplicitTrap shape
  */
 
 package compiler.jeandle.pea;
@@ -36,10 +48,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import jdk.internal.misc.Unsafe;
 import jdk.test.lib.Asserts;
-import jdk.test.whitebox.WhiteBox;
+import jdk.test.whitebox.code.NMethod;
 
 public class TestPEADeoptImplicitTrap {
     private static final String WRAPPER =
@@ -79,16 +93,45 @@ public class TestPEADeoptImplicitTrap {
     }
 
     public static void main(String[] args) throws Exception {
+        Asserts.assertTrue(args.length == 1 &&
+                (args[0].equals("behavior") || args[0].equals("shape")), "test mode");
         for (Scenario scenario : Scenario.values()) {
-            runScenario(scenario);
+            runScenario(scenario, args[0].equals("shape"));
         }
     }
 
-    private static void runScenario(Scenario scenario) throws Exception {
+    private static void runScenario(Scenario scenario, boolean shape) throws Exception {
         Method target = targetFor(scenario);
-        builder(false, target, scenario).runPEAOnOffEquivalent();
-        try (PEATestUtils.RunResult run = builder(true, target, scenario).run()) {
-            assertTrapShape(run, target, scenario);
+        if (shape) {
+            try (PEATestUtils.RunResult run = builder(true, target, scenario).run()) {
+                assertTrapShape(run, target, scenario);
+            }
+        } else {
+            try (var on = builder(false, target, scenario).dumpIR()
+                         .extraFlags("-Xlog:deoptimization=debug").run();
+                 var off = builder(false, target, scenario).peaOff().run()) {
+                String stdout = on.output().getStdout();
+                Asserts.assertEquals(PEATestUtils.exactResultPayload(stdout),
+                        PEATestUtils.exactResultPayload(off.output().getStdout()), "PEA-on/off result");
+                PEATestUtils.MethodId method = PEATestUtils.MethodId.rootOf(target);
+                String id = stdout.lines().filter(line -> line.startsWith("TRIGGER "))
+                        .findFirst().orElseThrow().substring("TRIGGER ".length());
+                on.output().shouldContain("Optimizing " + method.dumpStem()
+                        + " compile_id=" + id + " entry_bci=-1");
+                String signature = WRAPPER + "." + target.getName() + method.jvmDescriptor();
+                Matcher trap = Pattern.compile("cid=\\s*" + id + "\\s+level=4 "
+                        + Pattern.quote(signature) + " trap_bci=(\\d+) ").matcher(stdout);
+                Asserts.assertTrue(trap.find(), "missing deoptimization for " + signature);
+                int bci = Integer.parseInt(trap.group(1));
+                // Predicate motion may move the trap to an earlier bytecode.
+                // Every final deopt site with that BCI must reconstruct the graph.
+                var bundles = on.finalIR(target).deoptimizationsAt(bci);
+                Asserts.assertFalse(bundles.isEmpty(), "missing deopt state at " + bci);
+                for (var bundle : bundles) {
+                    assertGraph(bundle, target, scenario.hasMonitor);
+                }
+                System.out.println("VERIFIED " + signature + " compile_id=" + id + " trap_bci=" + bci);
+            }
         }
     }
 
@@ -110,6 +153,10 @@ public class TestPEADeoptImplicitTrap {
             throws ReflectiveOperationException {
         PEATestUtils.RunBuilder builder = shape ? PEATestUtils.shapeRun(WRAPPER, target)
                 : PEATestUtils.behaviorRun(WRAPPER, target);
+        if (shape) {
+            // Keep original trap BCIs for this reconstruction oracle.
+            builder.extraFlags("-XX:-ProfileTraps");
+        }
         return builder.extraFlags("-D" + SCENARIO_PROPERTY + "=" + scenario.name(),
                         "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
                         "-XX:+JeandleUseProfile",
@@ -131,7 +178,7 @@ public class TestPEADeoptImplicitTrap {
 
         Asserts.assertEquals(before.peaAllocCount(), 4,
                 target + ": root, peer, shared child, and object array enter PEA");
-        assertTrapSelection(before, target, scenario, "frontend");
+        assertTrapSelection(before, target, scenario, "pre-PEA");
         assertTrapSelection(after, target, scenario, "final");
         List<Integer> occurrences = trapOccurrences(after, target, scenario, "final");
         int trapOccurrence = occurrences.get(scenario.trapOccurrenceAtBCI);
@@ -165,7 +212,7 @@ public class TestPEADeoptImplicitTrap {
                     DEOPT_CALLEE, occurrences.get(0));
             Asserts.assertEquals(first.rootScope().bci(), scenario.trapBCI,
                     target + ": first " + phase + " bounds-method trap BCI");
-            if (phase.equals("frontend")) {
+            if (phase.equals("pre-PEA")) {
                 assertBoundsFailBlocks(body, target, occurrences);
             }
         }
@@ -282,7 +329,6 @@ public class TestPEADeoptImplicitTrap {
 
     public static class TestWrapper {
         private static final int WARMUP_ITERATIONS = 10_000;
-        private static final WhiteBox WB = WhiteBox.getWhiteBox();
         private static int normalPaths;
         private static int nullCatches;
         private static int checkcastCatches;
@@ -320,7 +366,11 @@ public class TestPEADeoptImplicitTrap {
             PEATestUtils.compileConfiguredTargetsAtLevel4();
 
             Method target = targetFor(scenario);
-            assertCompiledBeforeColdTrap(target);
+            NMethod code = NMethod.get(target, false);
+            Asserts.assertNotNull(code, "ordinary entry for " + target);
+            Asserts.assertEquals(code.comp_level, 4);
+            Asserts.assertEquals(code.compiler, "jeandle");
+            System.out.println("TRIGGER " + code.compile_id);
             digest = mix(digest, triggerColdPath(scenario));
             assertColdOutcome(scenario);
             digest = mix(digest, normalPaths);
@@ -540,13 +590,6 @@ public class TestPEADeoptImplicitTrap {
                     scenario + ": natural uncommon branches");
             Asserts.assertEquals(monitorReacquires, scenario == Scenario.NULL ? 1 : 0,
                     scenario + ": null monitor reacquires");
-        }
-
-        private static void assertCompiledBeforeColdTrap(Method target) {
-            boolean compiled = WB.isMethodCompiled(target);
-            int level = WB.getMethodCompilationLevel(target);
-            Asserts.assertTrue(compiled && level == 4,
-                    target + ": level-4 nmethod before natural trap");
         }
     }
 }

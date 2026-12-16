@@ -37,7 +37,7 @@ import jdk.test.lib.process.ProcessTools;
 
 public class TestStringCharSearchTiers {
     private static final String CALLER = "java.lang.JeandleStringIntrinsicCaller";
-    private static final int[] LENGTHS = {0, 1, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 63, 64, 65};
+    private static final int[] LENGTHS = {0, 1, 7, 8, 9, 12, 15, 16, 17, 29, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129};
 
     public static void main(String[] args) throws Exception {
         if (args.length != 0) {
@@ -54,58 +54,89 @@ public class TestStringCharSearchTiers {
                 "-XX:+LogCompilation", "-XX:LogFile=" + log,
                 "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dumps,
                 "-XX:CompileCommand=compileonly," + CALLER + "::indexOfL_char",
+                "-XX:CompileCommand=compileonly," + CALLER + "::indexOfLFromThree",
                 "-XX:CompileCommand=compileonly," + CALLER + "::indexOfU_char",
                 TestStringCharSearchTiers.class.getName(), "child")
                 .shouldHaveExitValue(0).shouldContain("String character search tiers PASSED");
         String xml = Files.readString(log);
-        for (String method : new String[]{"indexOfL_char", "indexOfU_char"}) {
+        for (String method : new String[]{"indexOfL_char", "indexOfLFromThree", "indexOfU_char"}) {
             if (!xml.lines().anyMatch(line -> line.contains("<nmethod") && line.contains("compiler='jeandle'")
                     && line.contains(CALLER + " " + method + " "))) {
                 throw new AssertionError("Missing executed Jeandle character search: " + method);
             }
         }
-        try (var paths = Files.list(dumps)) {
-            var files = paths.filter(path -> path.getFileName().toString()
-                    .startsWith("java_lang_JeandleStringIntrinsicCaller_indexOfU_char_")
-                    && path.toString().endsWith("_optimized.ll")).toList();
-            String ir = files.stream().map(path -> {
-                try {
-                    return Files.readString(path);
-                } catch (java.io.IOException exception) {
-                    throw new java.io.UncheckedIOException(exception);
-                }
-            }).filter(text -> text.contains("load <16 x i16>")).findFirst()
-                    .orElseThrow(() -> new AssertionError("UTF16 vector search intrinsic was not reached"));
-            if (!ir.contains("load <8 x i16>")
-                    || !Pattern.compile("icmp eq <8 x i16>").matcher(ir).find()) {
-                throw new AssertionError("Missing bounded eight-word character search tier");
-            }
+        String utf16IR = searchIR(dumps, "indexOfU_char", "load <16 x i16>");
+        boolean fullWidth = utf16IR.contains("load <32 x i16>");
+        if (fullWidth
+                && !Pattern.compile("(?m)^vw32\\.load[\\w.]*:[^\\n]*\\n +%[\\w.]+ = phi i(?:32|64) ")
+                        .matcher(utf16IR).find()) {
+            throw new AssertionError("UTF16 search repeats the width dispatch for full vectors");
         }
-        try (var paths = Files.list(dumps)) {
-            var files = paths.filter(path -> path.getFileName().toString()
-                    .startsWith("java_lang_JeandleStringIntrinsicCaller_indexOfL_char_")
-                    && path.toString().endsWith("_optimized.ll")).toList();
-            String ir = files.stream().map(path -> {
-                try {
-                    return Files.readString(path);
-                } catch (java.io.IOException exception) {
-                    throw new java.io.UncheckedIOException(exception);
-                }
-            }).filter(text -> text.contains("load <16 x i8>")).findFirst()
-                    .orElseThrow(() -> new AssertionError("Latin1 vector search intrinsic was not reached"));
-            if (!Pattern.compile("%initial\\.vector[\\w.]* = icmp (?:samesign )?"
+        if (!utf16IR.contains("load <8 x i16>")
+                || !Pattern.compile("icmp eq <8 x i16>").matcher(utf16IR).find()) {
+            throw new AssertionError("Missing bounded eight-word character search tier");
+        }
+        for (String method : new String[]{"indexOfL_char", "indexOfLFromThree"}) {
+            String ir = searchIR(dumps, method, "load <16 x i8>");
+            if (fullWidth && (!ir.contains("load <64 x i8>")
+                    || !Pattern.compile("(?m)^latin64\\.load[\\w.]*:[^\\n]*\\n +%[\\w.]+ = phi i64 ").matcher(ir).find()
+                    || !Pattern.compile("icmp (?:eq|ne) i64 %latin64\\.next[\\w.]*, ").matcher(ir).find())) {
+                throw new AssertionError("Missing full-width Latin1 loop with an exact end in " + method);
+            }
+            if (!Pattern.compile("br i1 %initial\\.vector[\\w.]*, label %vector\\.prepare[\\w.]*, label %tail\\.(?:check|load)")
+                    .matcher(ir).find()) {
+                throw new AssertionError("Short Latin1 search does not bypass vector preparation in " + method);
+            }
+            if (method.equals("indexOfL_char") && !Pattern.compile("%initial\\.vector[\\w.]* = icmp (?:samesign )?"
                     + "(?:(?:sge|uge) i32 %initial\\.left[\\w.]*, 16"
                     + "|(?:sgt|ugt) i32 %initial\\.left[\\w.]*, 15)")
-                    .matcher(ir).find()
-                    || !Pattern.compile("br i1 %initial\\.vector[\\w.]*, label %vector\\.prepare[\\w.]*, label %tail\\.check")
                     .matcher(ir).find()) {
-                throw new AssertionError("Short Latin1 search does not bypass vector preparation");
+                throw new AssertionError("Missing 16-byte Latin1 vector threshold");
             }
+        }
+    }
+
+    private static String searchIR(Path dumps, String method, String load) throws Exception {
+        String prefix = CALLER.replace('.', '_') + "_" + method + "_";
+        try (var paths = Files.list(dumps)) {
+            for (Path path : paths.filter(path -> path.getFileName().toString().startsWith(prefix)
+                    && path.toString().endsWith("_optimized.ll")).toList()) {
+                String ir = Files.readString(path);
+                if (ir.contains(load)) return ir;
+            }
+        }
+        throw new AssertionError("Vector search intrinsic was not reached in " + method);
+    }
+
+    private static void exerciseFixedStart(Class<?> caller) throws Exception {
+        Method fixed = caller.getMethod("indexOfLFromThree", byte[].class, int.class, int.class);
+        byte[] text = new byte[4100];
+        text[2] = 'z';
+        for (int i = 0; i < 3000; i++) {
+            if ((int) fixed.invoke(null, text, 'z', 4096) != -1) {
+                throw new AssertionError("Match before the start of the search");
+            }
+        }
+        for (int max : new int[]{3, 18, 19, 66, 67, 68, 130, 131, 132, 4096, 4099}) {
+            text[max] = 'z';
+            if ((int) fixed.invoke(null, text, 'z', max) != -1) {
+                throw new AssertionError("Match past the search range ending at " + max);
+            }
+            for (int hit : new int[]{3, 66, 67, 130, 131, max - 1}) {
+                if (hit < 3 || hit >= max) continue;
+                text[hit] = 'z';
+                if ((int) fixed.invoke(null, text, 'z', max) != hit) {
+                    throw new AssertionError("Expected match at " + hit + " for max=" + max);
+                }
+                text[hit] = 0;
+            }
+            text[max] = 0;
         }
     }
 
     private static void exercise() throws Exception {
         Class<?> caller = Class.forName(CALLER);
+        exerciseFixedStart(caller);
         for (boolean wide : new boolean[]{false, true}) {
             Method method = caller.getMethod(wide ? "indexOfU_char" : "indexOfL_char",
                     byte[].class, int.class, int.class, int.class);

@@ -32,6 +32,16 @@ package compiler.jeandle.testVmResultGC;
  * @requires os.arch != "aarch64"
  * @run main/othervm/native
  *    -Xcomp -XX:-TieredCompilation -XX:+UseJeandleCompiler
+ *    -XX:CompileCommand=compileonly,compiler.jeandle.testVmResultGC.TestVmResultGC*::*
+ *    compiler.jeandle.testVmResultGC.TestVmResultGC
+ */
+
+/* @test
+ * @requires os.arch=="aarch64"
+ * @summary Test return of JNI weak global refs from native calls with Neon disabled.
+ * @run main/othervm/native
+ *    -Xcomp -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:-UseNeon
+ *    -XX:CompileCommand=compileonly,compiler.jeandle.testVmResultGC.TestVmResultGC*::*
  *    compiler.jeandle.testVmResultGC.TestVmResultGC
  */
 

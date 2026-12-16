@@ -24,6 +24,7 @@
  * @compile --patch-module java.base=${test.src} java/lang/JeandleStringIntrinsicCaller.java
  * @run main/othervm/timeout=180 compiler.jeandle.intrinsic.TestStringIntrinsicDeoptimization
  * @run main/othervm/timeout=180 compiler.jeandle.intrinsic.TestStringIntrinsicDeoptimization preserveFramePointer
+ * @run main/othervm/timeout=180 compiler.jeandle.intrinsic.TestStringIntrinsicDeoptimization pollIntervals
  */
 package compiler.jeandle.intrinsic;
 
@@ -32,6 +33,7 @@ import java.lang.reflect.Method;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -41,7 +43,7 @@ import jdk.test.lib.process.ProcessTools;
 
 public class TestStringIntrinsicDeoptimization {
     private static final String CALLER = "java.lang.JeandleStringIntrinsicCaller";
-    private static final String[] METHODS = {"compareToL", "compareToLU", "compareToUL", "compareToU"};
+    private static final String[] METHODS = {"compareToL", "compareToLU", "compareToUL", "compareToU", "equalsL", "equalsU"};
 
     public static void main(String[] args) throws Exception {
         if (args.length != 0 && args[0].equals("child")) {
@@ -49,16 +51,35 @@ public class TestStringIntrinsicDeoptimization {
             System.out.println("String comparison guard deoptimization PASSED");
             return;
         }
+        if (args.length != 0 && args[0].equals("pollIntervals")) {
+            for (int interval : new int[] {0, 1, 2, 3, 4}) {
+                run(false, interval);
+            }
+            return;
+        }
+        run(args.length != 0, null);
+    }
+
+    private static void run(boolean preserveFramePointer, Integer interval) throws Exception {
         Path log = Files.createTempFile("jeandle-string-guard-deopt", ".xml");
         Path dumps = Files.createTempDirectory("jeandle-string-compare-ir");
-        OutputAnalyzer output = ProcessTools.executeTestJava(
+        var command = new ArrayList<>(Arrays.asList(
                 "--patch-module=java.base=" + System.getProperty("test.class.path"),
                 "-Xcomp", "-Xbatch", "-XX:-TieredCompilation", "-XX:+UseJeandleCompiler",
-                "-XX:" + (args.length == 0 ? "-" : "+") + "PreserveFramePointer",
+                "-XX:" + (preserveFramePointer ? "+" : "-") + "PreserveFramePointer",
                 "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation", "-XX:LogFile=" + log,
                 "-XX:+JeandleDumpIR", "-XX:+JeandleDumpObjects", "-XX:JeandleDumpDirectory=" + dumps,
-                "-XX:CompileCommand=compileonly," + CALLER + "::*",
-                TestStringIntrinsicDeoptimization.class.getName(), "child");
+                "-XX:CompileCommand=compileonly," + CALLER + "::compareTo*",
+                "-XX:CompileCommand=compileonly," + CALLER + "::equals*"));
+        if (interval != null) {
+            command.add("-XX:JeandleLoopStripMiningIter=" + interval);
+            if (interval == 4) {
+                command.add("-XX:MaxVectorSize=32");
+            }
+        }
+        command.add(TestStringIntrinsicDeoptimization.class.getName());
+        command.add("child");
+        OutputAnalyzer output = ProcessTools.executeTestJava(command.toArray(String[]::new));
         output.shouldHaveExitValue(0).shouldContain("String comparison guard deoptimization PASSED");
         String xml = Files.readString(log);
         for (String method : METHODS) {
@@ -90,6 +111,13 @@ public class TestStringIntrinsicDeoptimization {
                         + " = \\{[^\n]*\"no-realign-stack\"[^\n]*\\}").matcher(ir).find()) {
                     throw new AssertionError("Comparison frame permits stack realignment: " + methodIR);
                 }
+                if (ir.lines().anyMatch(line -> line.contains("@safepoint_handler,")
+                        && line.contains("\"deopt\"(i64 0, i32 2, i32 2,"))) {
+                    throw new AssertionError("Unexpected poll at the comparison call: " + methodIR);
+                }
+                if (method.startsWith("equals")) {
+                    continue;
+                }
                 // Mismatch masks locate the first unequal lane; scalar source
                 // reloads recover its exact code units without a vector spill.
                 if (!ir.contains("@llvm.cttz.")
@@ -101,14 +129,10 @@ public class TestStringIntrinsicDeoptimization {
                         .matcher(ir).find()) {
                     throw new AssertionError("Variable mismatch extraction requires a vector spill: " + methodIR);
                 }
-            }
-            Path latinIR = optimized.stream().filter(path -> path.getFileName().toString()
-                    .startsWith("java_lang_JeandleStringIntrinsicCaller_compareToL_"))
-                    .findFirst().orElseThrow(() -> new AssertionError("Missing Latin1 comparison IR: " + dumps));
-            String ir = Files.readString(latinIR);
-            if (!ir.contains("load <32 x i8>")
-                    || !Pattern.compile("icmp (?:eq|ne) <32 x i8>").matcher(ir).find()) {
-                throw new AssertionError("Missing 32-byte Latin1 bulk comparison: " + latinIR);
+                if (method.equals("compareToL") && (!ir.contains("load <32 x i8>")
+                        || !Pattern.compile("icmp (?:eq|ne) <32 x i8>").matcher(ir).find())) {
+                    throw new AssertionError("Missing 32-byte Latin1 bulk comparison: " + methodIR);
+                }
             }
         }
     }
@@ -117,6 +141,28 @@ public class TestStringIntrinsicDeoptimization {
         Class<?> caller = Class.forName(CALLER);
         for (String name : METHODS) {
             Method method = caller.getMethod(name, byte[].class, byte[].class);
+            if (name.startsWith("equals")) {
+                byte[] left = new byte[65536];
+                byte[] right = left.clone();
+                if (!(boolean) method.invoke(null, left, right)) {
+                    throw new AssertionError("Long equal arrays: " + name);
+                }
+                right[right.length - 1] = 1;
+                if ((boolean) method.invoke(null, left, right)) {
+                    throw new AssertionError("Final byte mismatch: " + name);
+                }
+                checkNullTrap(method);
+                continue;
+            }
+            boolean aWide = name.equals("compareToU") || name.equals("compareToUL");
+            boolean bWide = name.equals("compareToU") || name.equals("compareToLU");
+            for (int size : new int[] {31, 32, 33, 63, 64, 65, 1023, 1024, 1025, 65536}) {
+                byte[] a = new byte[size * (aWide ? 2 : 1)];
+                byte[] b = new byte[size * (bWide ? 2 : 1)];
+                check(method, a, b, aWide, bWide);
+                b[b.length - 1] = (byte) 0xfd;
+                check(method, a, b, aWide, bWide);
+            }
             if (name.equals("compareToL")) {
                 exerciseLatin1(method);
                 continue;
@@ -167,9 +213,13 @@ public class TestStringIntrinsicDeoptimization {
         }
         // Take a guard after exercising every bulk mismatch lane, so the
         // deoptimizer must walk the same frame that contains the vector path.
+        checkNullTrap(method);
+    }
+
+    private static void checkNullTrap(Method method) throws Exception {
         try {
             method.invoke(null, null, new byte[64]);
-            throw new AssertionError("Expected NullPointerException for a null Latin1 array");
+            throw new AssertionError("Expected NullPointerException for a null array");
         } catch (InvocationTargetException e) {
             if (!(e.getCause() instanceof NullPointerException)) {
                 throw e;
