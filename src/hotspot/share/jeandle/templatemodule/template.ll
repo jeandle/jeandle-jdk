@@ -38,6 +38,9 @@ declare noundef i1 @jeandle.argument.null.profile(ptr addrspace(1) nocapture, i1
 ; Debug mode
 @DEBUG_MODE = external global i1
 
+; Whether the target can lower wide comparison masks to scalar integers.
+@VM_Version.string_vector_masks = external global i1
+
 ; Widest usable vector width for the string kernels (AVX-512 VL+BW with a 64
 ; byte MaxVectorSize on x86, false elsewhere). Constant at JVM start; kernels
 ; branch on it so the optimizer folds away the unused width.
@@ -1919,7 +1922,7 @@ entry:
 prepare:
   %first = call hotspotcc i32 @jeandle.string_load_char(ptr addrspace(1) %tp, i32 0, i1 %tu)
   %single = icmp eq i32 %tgtCount, 1
-  br i1 %single, label %one, label %packed.check
+  br i1 %single, label %one, label %mask.check
 one:
   %outside.latin1 = icmp ugt i32 %first, 255
   %source.latin1 = xor i1 %su, true
@@ -1943,6 +1946,10 @@ one.byte:
   %one.index = trunc i64 %one.offset to i32
   %one.answer = select i1 %one.missed, i32 -1, i32 %one.index
   ret i32 %one.answer
+mask.check:
+  ; The multi-character filters all depend on accurate candidate masks.
+  %vector.masks = load i1, ptr @VM_Version.string_vector_masks
+  br i1 %vector.masks, label %packed.check, label %linear
 packed.check:
   %packed.small = icmp ule i32 %tgtCount, 4
   br i1 %packed.small, label %packed.width, label %pair.dispatch
@@ -2649,9 +2656,12 @@ candidate.linear:
   ; full confirmations independently of the refreshable learning budget.
   ; Candidates through index have failed; resume at its successor.
   %linear.from = add i32 %index, 1
+  br label %linear
+linear:
+  %linear.start = phi i32 [ %from, %mask.check ], [ %linear.from, %candidate.linear ]
   %callee_addr = load i64, ptr @JeandleRuntimeRoutine.string_indexof_linear
   %callee = inttoptr i64 %callee_addr to ptr
-  %linear.result = call i32 %callee(ptr addrspace(1) nocapture readonly %sp, i32 %srcCount, ptr addrspace(1) nocapture readonly %tp, i32 %tgtCount, i32 %linear.from, i32 %encoding) #0
+  %linear.result = call i32 %callee(ptr addrspace(1) nocapture readonly %sp, i32 %srcCount, ptr addrspace(1) nocapture readonly %tp, i32 %tgtCount, i32 %linear.start, i32 %encoding) #0
   ret i32 %linear.result
 candidate.learning:
   %learning.open = icmp slt i32 %refinement.candidate, 0
@@ -2865,7 +2875,7 @@ entry:
 ; Signed length comparisons make empty/negative counts return initialValue.
 ; T_BOOLEAN reads unsigned bytes and T_CHAR unsigned native-order shorts
 ; from a byte[] payload, matching StringLatin1/StringUTF16.
-define private hotspotcc i32 @jeandle.vectorized_hashcode(ptr addrspace(1) nocapture readonly %array, i32 %fromIndex, i32 %length, i32 %initialValue, i32 %basicType) noinline optnone "lower-phase"="1" #0 memory(read) {
+define private hotspotcc i32 @jeandle.vectorized_hashcode(ptr addrspace(1) nocapture readonly %array, i32 %fromIndex, i32 %length, i32 %initialValue, i32 %basicType) noinline optnone "lower-phase"="1" #0 willreturn memory(read) {
 entry:
   %empty = icmp sle i32 %length, 0
   br i1 %empty, label %done, label %dispatch
@@ -4541,7 +4551,10 @@ entry:
   %same.data = freeze i1 %same.data.raw
   %same.encoding = xor i1 %mixed, true
   %identical = and i1 %same.data, %same.encoding
-  br i1 %identical, label %equal, label %first.check
+  br i1 %identical, label %equal, label %mask.check
+mask.check:
+  %vector.masks = load i1, ptr @VM_Version.string_vector_masks
+  br i1 %vector.masks, label %first.check, label %tail.check
 first.check:
   %nonempty = icmp ne i32 %n, 0
   ; Short same-encoding inputs reach a small vector without reloading its
@@ -4811,7 +4824,7 @@ vector.next:
   %next = add i32 %pos, 16
   br label %vector.check
 tail.check:
-  %i = phi i32 [ %pos4v, %narrow.check4 ], [ %pos4.done, %n4.equal ], [ %i.next, %tail.next ]
+  %i = phi i32 [ 0, %mask.check ], [ %pos4v, %narrow.check4 ], [ %pos4.done, %n4.equal ], [ %i.next, %tail.next ]
   %more = icmp ult i32 %i, %n
   br i1 %more, label %tail.load, label %equal
 tail.load:
@@ -4937,7 +4950,9 @@ prepare:
   %initial.left = sub i32 %max, %from
   %minimum.width = select i1 %utf16, i32 8, i32 16
   %initial.vector = icmp sge i32 %initial.left, %minimum.width
-  br i1 %initial.vector, label %vector.prepare, label %tail.check
+  %vector.masks = load i1, ptr @VM_Version.string_vector_masks
+  %use.vector = and i1 %initial.vector, %vector.masks
+  br i1 %use.vector, label %vector.prepare, label %tail.check
 vector.prepare:
   ; Valid nonnegative positions fit a full block through these inclusive bounds.
   %last.full32 = sub i32 %max, 32
@@ -5011,10 +5026,6 @@ latin.load:
   %latin.ptr = getelementptr i8, ptr addrspace(1) %data, i64 %latin.offset
   %latin.v = load <32 x i8>, ptr addrspace(1) %latin.ptr, align 1
   %latin.matches = icmp eq <32 x i8> %latin.v, %byte.splat
-  ; FIXME: Upstream AArch64 LLVM vectorToScalarBitmask corrupts v16i8 masks
-  ; with Neon disabled, losing bits 8-15 in each chunk. This bitcast and the
-  ; string_first_lane* bitcasts can miss matches or return incorrect indices.
-  ; See https://github.com/llvm/llvm-project/issues/238712.
   %latin.bits = bitcast <32 x i1> %latin.matches to i32
   %latin.any = icmp ne i32 %latin.bits, 0
   br i1 %latin.any, label %latin.hit, label %latin.next.block
@@ -5224,11 +5235,11 @@ declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) noalias nocapture writeonly
 ;   memcmp call that could resolve here also only tests equality.
 ;
 ; Structure (never reads outside [0, n); every load is align 1):
-;   n >= 32 : 32-byte vector loop over [0, n-32), then one overlapping
-;             <32 x i8> comparison anchored at n-32, so every length is
-;             covered by whole vector comparisons with no scalar tail.
+;   n >= 32 : With vector masks, a 32-byte loop over [0, n-32), then one
+;             overlapping <32 x i8> comparison anchored at n-32 covers the
+;             full input with no scalar tail.
 ;   n >= 8  : i64 loop over [0, n-8), then one overlapping i64 comparison
-;             anchored at n-8 (at most 3 loop iterations in this range).
+;             anchored at n-8. Also covers larger sizes without vector masks.
 ;   n >= 4  : i32 comparisons at the beginning and end.
 ;   n >= 2  : i16 comparisons at the beginning and end.
 ;   n == 1  : one byte comparison.
@@ -5245,7 +5256,9 @@ entry:
 
 size_dispatch:
   %is_vector_sized = icmp ugt i64 %n, 31
-  br i1 %is_vector_sized, label %vec_width.check, label %qword_dispatch
+  %vector.masks = load i1, ptr @VM_Version.string_vector_masks
+  %use_vector = and i1 %is_vector_sized, %vector.masks
+  br i1 %use_vector, label %vec_width.check, label %qword_dispatch
 
 vec_width.check:
   ; 64-byte tier on AVX-512 VL+BW targets; the constant global lets the
@@ -5333,7 +5346,7 @@ vec_final:
   br i1 %final_any_ne, label %return_one, label %return_zero
 
 ; ---------------------------------------------------------------------------
-; Overlapping qword path (8 <= n < 32). The loop drains [0, n-8); the final
+; Overlapping qword path (n >= 8). The loop drains [0, n-8); the final
 ; comparison at n-8 covers the last 8 bytes, overlapping bytes the loop
 ; already compared when n is not a multiple of 8.
 ; ---------------------------------------------------------------------------

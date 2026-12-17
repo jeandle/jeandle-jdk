@@ -50,7 +50,17 @@ public class TestProfileNullChecks {
     private static int effects;
     static int opaque(Object value) { effects++; return value == null ? 1 : 2; }
     public static int testForward(Object value) { return opaque(value); }
-    static int helper(Object value) { return value == null ? 19 : 23; }
+    static int helperChoice(Object value) { return value == null ? 19 : 23; }
+    public static int testChoice(Object value) { return helperChoice(value); }
+
+    // Specialization of the non-null path removes a conditional side effect.
+    static int helper(Object value) {
+        if (value == null) {
+            sink = 19;
+            return 19;
+        }
+        return 23;
+    }
     static int helperWide(long first, Object value, double second, int last) {
         return helper(value) + (int) first + (int) second + last;
     }
@@ -121,9 +131,11 @@ public class TestProfileNullChecks {
         // A mixed inlinee branch cannot be replaced by unstable-if pruning.
         for (int i = 0; i < 6000; i++) {
             Object value = (i & 1) == 0 ? object : null;
+            sink = helperChoice(value);
             sink = helper(value); sink = helperWide(7L, value, 3.0, 5);
         }
         for (int i = 0; i < 6000; i++) {
+            sink = testChoice(object);
             sink = testForward(object);
             sink = testNever(object); sink = testAlways(null); sink = testWide(null);
         }
@@ -131,6 +143,15 @@ public class TestProfileNullChecks {
         Method always = TestProfileNullChecks.class.getDeclaredMethod("testAlways", Object.class);
         Method wide = TestProfileNullChecks.class.getDeclaredMethod("testWide", Object.class);
         Method forward = TestProfileNullChecks.class.getDeclaredMethod("testForward", Object.class);
+        Method choice = TestProfileNullChecks.class.getDeclaredMethod("testChoice", Object.class);
+        compile(choice);
+        int choiceTraps = WB.getMethodTrapCount(choice, "speculate_null_check");
+        Asserts.assertEquals(testChoice(null), 19);
+        Asserts.assertEquals(testChoice(object), 23);
+        Asserts.assertEquals(WB.getMethodTrapCount(choice, "speculate_null_check"), choiceTraps,
+                "a numeric selection does not justify a speculative trap");
+        Asserts.assertTrue(WB.isMethodCompiled(choice));
+
         compile(forward);
         FileCheck output = new FileCheck(System.getProperty("user.dir"), forward, true);
         output.selectFunction("define .*TestProfileNullChecks_testForward\\(");

@@ -60,6 +60,8 @@
 #include "gc/shared/gc_globals.hpp"
 #include "interpreter/interpreter.hpp"
 #include "logging/log.hpp"
+#include "memory/universe.hpp"
+#include "opto/c2_globals.hpp"
 #include "runtime/globals.hpp"
 #include "runtime/sharedRuntime.hpp"
 #include "runtime/stubRoutines.hpp"
@@ -1749,9 +1751,8 @@ void JeandleAbstractInterpreter::increment() {
   _jvm->istore(_bytecodes.get_index(), result);
 }
 
-void JeandleAbstractInterpreter::attach_branch_weights(llvm::BranchInst* br, int bci) {
-  JeandleProfile::BranchCounts counts = _profile.branch_at(bci);
-
+void JeandleAbstractInterpreter::attach_branch_weights(llvm::BranchInst* br, int bci,
+                                                       JeandleProfile::BranchCounts counts) {
   if (!_profile.is_mature() || !counts.valid) {
     return;
   }
@@ -1824,6 +1825,14 @@ bool JeandleAbstractInterpreter::path_is_suitable_for_unstable_if_prune(
     return false;
   }
   if (!_profile.is_mature() || !counts.valid) {
+    return false;
+  }
+
+  // Backedges can trigger a normal compilation during the first invocation.
+  // The exit may be tested in the header or on a separate conditional
+  // backedge. Neither has seen a normal exit until the first traversal ends.
+  if ((_block->is_set(JeandleBasicBlock::is_loop_header) || _bytecodes.get_dest() <= bci) &&
+      _method->interpreter_invocation_count() <= 1) {
     return false;
   }
 
@@ -1913,7 +1922,7 @@ void JeandleAbstractInterpreter::do_if_branch(llvm::Value* cond, unsigned operan
     merge_into_exception_handler(fallthrough_jbb);
   }
   llvm::BranchInst* br = _ir_builder.CreateCondBr(cond, taken_block, fallthrough_block);
-  attach_branch_weights(br, bci);
+  attach_branch_weights(br, bci, counts);
 }
 
 void JeandleAbstractInterpreter::if_zero(llvm::CmpInst::Predicate p) {
@@ -3455,9 +3464,36 @@ void JeandleAbstractInterpreter::array_store_check(llvm::Value* value, llvm::Val
   assert(value != nullptr, "value should not be null");
   assert(value->getType() == JeandleType::java2llvm(T_OBJECT, *_context), "non-object types do not require array store type checking");
 
-  llvm::CallInst* call = call_java_op("jeandle.array_store_check", {value, array_ref});
-
   int cur_bci = _bytecodes.cur_bci();
+  // As in C2's monomorphic array check, an exact Object[] accepts every
+  // reference. Prefer a single invariant class test for stores of varying
+  // values. The incoming argument is only a profitability hint: loop PHIs
+  // can still acquire other inputs, so guard the actual destination.
+  bool speculate = false;
+  if (MonomorphicArrayCheck && UseTypeSpeculation && ProfileTraps && UseInterpreter &&
+      _profile.is_mature() && _loop_check_entry_for_block.contains(_block) &&
+      !llvm::isa<llvm::Constant, llvm::Argument, llvm::PHINode>(value)) {
+    llvm::Value* input = array_ref;
+    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(input); phi && phi->getNumIncomingValues() == 1) {
+      input = phi->getIncomingValue(0);
+    }
+    if (llvm::isa<llvm::Argument>(input) &&
+        llvm::jeandle::getJavaType(input, nullptr, nullptr, nullptr).Klass ==
+            reinterpret_cast<uintptr_t>(Universe::objectArrayKlassObj()) &&
+        _method->method_data()->trap_recordability_at(cur_bci) != ciMethodData::TrapRecordUnavailable &&
+        !too_many_traps(_method, cur_bci, Deoptimization::Reason_array_check)) {
+      speculate = true;
+    }
+  }
+  llvm::Value* ok;
+  if (speculate) {
+    auto* actual = call_java_op("jeandle.load_klass", {array_ref});
+    auto* klass = _ir_builder.getInt64(reinterpret_cast<uintptr_t>(Universe::objectArrayKlassObj()));
+    ok = _ir_builder.CreateICmpEQ(actual, _ir_builder.CreateIntToPtr(klass, actual->getType()));
+  } else {
+    ok = call_java_op("jeandle.array_store_check", {value, array_ref});
+  }
+
   llvm::BasicBlock* array_store_check_pass = llvm::BasicBlock::Create(*_context,
                                                                       "bci_" + std::to_string(cur_bci) + "_array_store_check_pass",
                                                                       _llvm_func);
@@ -3465,9 +3501,16 @@ void JeandleAbstractInterpreter::array_store_check(llvm::Value* value, llvm::Val
                                                                       "bci_" + std::to_string(cur_bci) + "_array_store_check_fail",
                                                                       _llvm_func);
 
-  _ir_builder.CreateCondBr(call, array_store_check_pass, array_store_check_fail);
+  _ir_builder.CreateCondBr(ok, array_store_check_pass, array_store_check_fail);
 
-  builtin_throw(Deoptimization::Reason_array_check, array_store_check_fail);
+  if (speculate) {
+    // A covariant array can accept the value. Reexecute aastore with its
+    // original stack, even when the method has a hot exception handler.
+    uncommon_trap(Deoptimization::Reason_array_check, Deoptimization::Action_maybe_recompile,
+                  array_store_check_fail);
+  } else {
+    builtin_throw(Deoptimization::Reason_array_check, array_store_check_fail);
+  }
 
   _ir_builder.SetInsertPoint(array_store_check_pass);
   _block->set_tail_llvm_block(array_store_check_pass);

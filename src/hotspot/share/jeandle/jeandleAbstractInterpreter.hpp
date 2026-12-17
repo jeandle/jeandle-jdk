@@ -421,7 +421,7 @@ class JeandleAbstractInterpreter : public StackObj {
   // merging normal Java successors.
   void do_if_branch(llvm::Value* cond, unsigned operands);
   bool path_is_suitable_for_unstable_if_prune(int bci, JeandleProfile::BranchCounts counts);
-  void attach_branch_weights(llvm::BranchInst* br, int bci);
+  void attach_branch_weights(llvm::BranchInst* br, int bci, JeandleProfile::BranchCounts counts);
   void attach_switch_weights(llvm::SwitchInst* switch_inst, int bci);
   void fcmp(BasicType type, bool true_if_unordered);
   void lcmp();

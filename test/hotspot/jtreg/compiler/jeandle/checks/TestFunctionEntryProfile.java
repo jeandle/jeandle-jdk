@@ -99,6 +99,52 @@ public class TestFunctionEntryProfile {
         }
     }
 
+    public static int testFirstTrip(int[] a, int end) {
+        int sum = 0;
+        for (int i = 0; i < end; i++) sum += a[i];
+        return sum;
+    }
+
+    public static int testLatch(int[] a, int end) {
+        int sum = 0;
+        int i = 0;
+        do {
+            if ((i & 1) == 0) sum += a[i];
+        } while (++i < end);
+        return sum;
+    }
+
+    private static void checkFirstTrip() throws Exception {
+        Method method = TestFunctionEntryProfile.class.getDeclaredMethod("testFirstTrip", int[].class, int.class);
+        int[] a = new int[65536];
+        java.util.Arrays.fill(a, 1);
+        Method latch = TestFunctionEntryProfile.class.getDeclaredMethod("testLatch", int[].class, int.class);
+        Asserts.assertEquals(testLatch(a, a.length), a.length / 2);
+        Asserts.assertTrue(WB.isMethodCompiled(latch, true), "first invocation reached OSR");
+        Asserts.assertTrue(WB.isMethodCompiled(latch), "ordinary entry compiled before latch exit");
+        int latchId = (int) WB.getNMethod(latch, false)[3];
+        Asserts.assertEquals(testLatch(a, 4096), 2048);
+        Asserts.assertEquals(WB.getMethodTrapCount(latch, "unstable_if"), 0, "normal latch exit");
+        Asserts.assertEQ((int) WB.getNMethod(latch, false)[3], latchId);
+
+        Asserts.assertEquals(testFirstTrip(a, a.length), a.length);
+        Asserts.assertTrue(WB.isMethodCompiled(method, true), "OSR during first invocation");
+        Asserts.assertTrue(WB.isMethodCompiled(method), "normal entry compiled before first exit");
+        int id = (int) WB.getNMethod(method, false)[3];
+        String ir = input(method, false);
+        Asserts.assertTrue(ir.startsWith("; jeandle compile_id=" + id + " entry_bci=-1 "));
+        Asserts.assertEquals(entryProfile(method, false, ir, true), 1L);
+        entryProfile(method, true, input(method, true), false);
+        String root = ir.substring(ir.indexOf("_testFirstTrip([II)I."));
+        String branch = root.lines().filter(line -> line.stripLeading().startsWith("br i1 ")
+                && line.contains("label %bci_") && !line.contains("check")).findFirst().orElseThrow();
+        Asserts.assertTrue(branch.contains("!prof") && !branch.contains("unstable_if"), branch);
+        Asserts.assertEquals(testFirstTrip(a, 4096), 4096);
+        Asserts.assertEquals(testFirstTrip(null, 0), 0);
+        Asserts.assertEquals(WB.getMethodTrapCount(method, "unstable_if"), 0);
+        Asserts.assertEQ((int) WB.getNMethod(method, false)[3], id);
+    }
+
     public static int testOsr(int[] a, int end) {
         int sum = 0;
         for (int i = 0; i < end; i++) {
@@ -146,7 +192,7 @@ public class TestFunctionEntryProfile {
                     + " = !\\{!\"function_entry_count\", i64 (\\d+)\\}$").matcher(ir);
             Asserts.assertTrue(count.find(), "real entry-count node referenced by target root");
             long value = Long.parseLong(count.group(1));
-            Asserts.assertTrue(value > 1 && value < COUNT_LIMIT, "observed unsaturated entry count: " + value);
+            Asserts.assertTrue(value > 0 && value < COUNT_LIMIT, "observed unsaturated entry count: " + value);
             return value;
         }
         return 0;
@@ -201,6 +247,7 @@ public class TestFunctionEntryProfile {
         if (profile) {
             checkCountLimits(cold);
             checkTrainingChange();
+            checkFirstTrip();
         }
         Asserts.assertEquals(testCold(7), 22);
 
@@ -230,6 +277,9 @@ public class TestFunctionEntryProfile {
         Asserts.assertTrue(WB.isMethodCompiled(osr, true), "OSR installed during the live first invocation");
         int osrBci = WB.getMethodEntryBci(osr);
         Asserts.assertTrue(osrBci >= 0, "observed OSR entry BCI");
+        // The first normal entry can survive its first loop exit. Retire it
+        // explicitly so subsequent calls train the interpreter entry counter.
+        WB.deoptimizeMethod(osr);
         for (int i = 0; i < 20000; i++) Asserts.assertEquals(testOsr(ring, 2), 3);
         WB.enqueueMethodForCompilation(osr, 4);
         Asserts.assertTrue(WB.isMethodCompiled(osr), "ordinary entry of the trained OSR target compiled");

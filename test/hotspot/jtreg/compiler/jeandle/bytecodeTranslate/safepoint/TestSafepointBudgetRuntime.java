@@ -22,6 +22,7 @@
  * @test
  * @summary Verify wrapping-root poll batches preserve oop and current state across GC and deopt
  * @library /test/lib /
+ * @modules jdk.jdeps/com.sun.tools.classfile
  * @build jdk.test.whitebox.WhiteBox compiler.jeandle.utils.IRDumpParser
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
  * @run driver/timeout=240 compiler.jeandle.bytecodeTranslate.safepoint.TestSafepointBudgetRuntime
@@ -38,6 +39,12 @@ import java.util.regex.Pattern;
 import java.util.concurrent.TimeUnit;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
+import com.sun.tools.classfile.Attribute;
+import com.sun.tools.classfile.ClassFile;
+import com.sun.tools.classfile.Code_attribute;
+import com.sun.tools.classfile.Opcode;
 import compiler.jeandle.utils.IRDumpParser;
 import jdk.test.lib.Asserts;
 import jdk.test.lib.process.OutputAnalyzer;
@@ -46,7 +53,8 @@ import jdk.test.whitebox.WhiteBox;
 
 public class TestSafepointBudgetRuntime {
     private static WhiteBox WB;
-    private static final int START = Integer.MAX_VALUE - 1024;
+    // An even batch size always polls on the same parity of the induction variable.
+    private static final int START = Integer.MAX_VALUE - (Boolean.getBoolean("evenStart") ? 1025 : 1024);
     private static volatile boolean stop;
     private static volatile long progress;
     private static volatile Object observed;
@@ -112,9 +120,31 @@ public class TestSafepointBudgetRuntime {
                 .mapToLong(bean -> Math.max(0, bean.getCollectionCount())).sum();
     }
 
+    private static Set<Integer> splitBackedges() throws Exception {
+        Set<Integer> bcis = new HashSet<>();
+        try (var in = TestSafepointBudgetRuntime.class.getResourceAsStream("TestSafepointBudgetRuntime.class")) {
+            ClassFile cf = ClassFile.read(in);
+            for (var method : cf.methods) {
+                if (method.getName(cf.constant_pool).equals("splitWorker")) {
+                    var code = (Code_attribute) method.attributes.get(Attribute.Code);
+                    for (var insn : code.getInstructions()) {
+                        if (insn.getOpcode() == Opcode.GOTO && insn.getShort(1) < 0) {
+                            bcis.add(insn.getPC());
+                        }
+                    }
+                }
+            }
+        }
+        Asserts.assertEquals(bcis.size(), 2, "two distinct backward bytecodes");
+        return bcis;
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length == 0) {
-            for (String mode : new String[] {"normal", "osr", "clone-normal", "clone-osr"}) {
+            Set<Integer> normalBcis = new HashSet<>();
+            Set<Integer> osrBcis = new HashSet<>();
+            for (String mode : new String[] {"normal", "osr", "clone-normal", "clone-osr",
+                                             "clone-even-normal", "clone-even-osr"}) {
                 boolean cloned = mode.startsWith("clone-");
                 String method = cloned ? "splitWorker" : "worker";
                 Path log = Path.of("budget-runtime-" + mode + ".xml").toAbsolutePath();
@@ -123,7 +153,7 @@ public class TestSafepointBudgetRuntime {
                     "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI", "-Xbootclasspath/a:.",
                     "-XX:+UseJeandleCompiler", "-XX:+UseSerialGC", "-Xmx256m",
                     "-XX:+LogCompilation", "-XX:LogFile=" + log,
-                    "-XX:JeandleLoopStripMiningIter=32",
+                    "-XX:JeandleLoopStripMiningIter=32", "-DevenStart=" + mode.contains("-even-"),
                     "-XX:CICompilerCount=1", "-Xlog:jeandle=debug:stderr",
                     "-XX:JeandleLLVMOptions=--print-after=safepoint-budget-strip-mining",
                     "-XX:CompileCommand=compileonly," + TestSafepointBudgetRuntime.class.getName()
@@ -168,9 +198,17 @@ public class TestSafepointBudgetRuntime {
                                    "deoptimized frame does not belong to worker");
                 Asserts.assertEquals(event.contains("compile_kind='osr'"), mode.endsWith("osr"),
                                      "incorrect active frame compilation mode");
+                if (cloned) {
+                    Matcher bci = Pattern.compile("<jvms bci='(\\d+)'").matcher(event);
+                    Asserts.assertTrue(bci.find(), "missing deoptimization BCI in " + event);
+                    (mode.endsWith("osr") ? osrBcis : normalBcis).add(Integer.parseInt(bci.group(1)));
+                }
                 System.out.println(output.substring(begin));
                 System.out.println("ACTIVE_DEOPT_EVENT " + event.replace('\n', ' '));
             }
+            Set<Integer> expectedBcis = splitBackedges();
+            Asserts.assertEquals(normalBcis, expectedBcis, "normal deoptimization BCIs");
+            Asserts.assertEquals(osrBcis, expectedBcis, "OSR deoptimization BCIs");
             return;
         }
         WB = WhiteBox.getWhiteBox();

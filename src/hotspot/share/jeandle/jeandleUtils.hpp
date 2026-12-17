@@ -84,6 +84,10 @@ void attach_non_null_load_metadata(llvm::LoadInst* load);
 
 void apply_vm_flag_feature_overrides(llvm::SubtargetFeatures& features);
 
+#ifdef AARCH64
+bool jeandle_use_neon();
+#endif
+
 bool is_jeandle_compiler_thread(Thread* t);
 
 // Is this fault at null plus a negative displacement registered in the fault map?

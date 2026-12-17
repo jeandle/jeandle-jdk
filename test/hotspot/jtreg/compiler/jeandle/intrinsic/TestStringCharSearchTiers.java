@@ -30,14 +30,18 @@ import java.lang.reflect.Method;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.regex.Pattern;
 
+import jdk.test.lib.Platform;
 import jdk.test.lib.process.ProcessTools;
 
 public class TestStringCharSearchTiers {
     private static final String CALLER = "java.lang.JeandleStringIntrinsicCaller";
-    private static final int[] LENGTHS = {0, 1, 7, 8, 9, 12, 15, 16, 17, 29, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129};
+    private static final int[] LENGTHS = {0, 1, 7, 8, 9, 12, 15, 16, 17, 23, 29, 31, 32, 33, 47,
+                                          48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129};
 
     public static void main(String[] args) throws Exception {
         if (args.length != 0) {
@@ -45,9 +49,16 @@ public class TestStringCharSearchTiers {
             System.out.println("String character search tiers PASSED");
             return;
         }
+        run(false);
+        if (Platform.isAArch64()) {
+            run(true);
+        }
+    }
+
+    private static void run(boolean disableNeon) throws Exception {
         Path dumps = Files.createTempDirectory("jeandle-string-char-tiers");
         Path log = dumps.resolve("compilation.xml");
-        ProcessTools.executeTestJava(
+        List<String> options = new ArrayList<>(List.of(
                 "--patch-module=java.base=" + System.getProperty("test.class.path"),
                 "-Xmixed", "-Xbatch", "-XX:CompileThreshold=100", "-XX:-TieredCompilation",
                 "-XX:+UseJeandleCompiler", "-XX:+UnlockDiagnosticVMOptions",
@@ -55,8 +66,11 @@ public class TestStringCharSearchTiers {
                 "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dumps,
                 "-XX:CompileCommand=compileonly," + CALLER + "::indexOfL_char",
                 "-XX:CompileCommand=compileonly," + CALLER + "::indexOfLFromThree",
-                "-XX:CompileCommand=compileonly," + CALLER + "::indexOfU_char",
-                TestStringCharSearchTiers.class.getName(), "child")
+                "-XX:CompileCommand=compileonly," + CALLER + "::indexOfU_char"));
+        if (disableNeon) options.add("-XX:-UseNeon");
+        options.addAll(List.of(TestStringCharSearchTiers.class.getName(), "child"));
+        // The positive run needs the target default even if jtreg disabled NEON.
+        ProcessTools.executeLimitedTestJava(options)
                 .shouldHaveExitValue(0).shouldContain("String character search tiers PASSED");
         String xml = Files.readString(log);
         for (String method : new String[]{"indexOfL_char", "indexOfLFromThree", "indexOfU_char"}) {
@@ -64,7 +78,15 @@ public class TestStringCharSearchTiers {
                     && line.contains(CALLER + " " + method + " "))) {
                 throw new AssertionError("Missing executed Jeandle character search: " + method);
             }
+            if (disableNeon) {
+                String type = method.equals("indexOfU_char") ? "i16" : "i8";
+                String ir = searchIR(dumps, method, "load atomic " + type + ",");
+                if (ir.contains("load <16 x ") || ir.contains("load <32 x ")) {
+                    throw new AssertionError("Unexpected vector search without NEON in " + method);
+                }
+            }
         }
+        if (disableNeon) return;
         String utf16IR = searchIR(dumps, "indexOfU_char", "load <16 x i16>");
         boolean fullWidth = utf16IR.contains("load <32 x i16>");
         if (fullWidth
@@ -105,7 +127,7 @@ public class TestStringCharSearchTiers {
                 if (ir.contains(load)) return ir;
             }
         }
-        throw new AssertionError("Vector search intrinsic was not reached in " + method);
+        throw new AssertionError("Missing " + load + " in " + method);
     }
 
     private static void exerciseFixedStart(Class<?> caller) throws Exception {
@@ -145,7 +167,7 @@ public class TestStringCharSearchTiers {
                 verify(method, -1, warmup, 255, 1, 64);
             }
             for (int length : LENGTHS) {
-                for (int from : new int[]{1, 3}) {
+                for (int from : new int[]{0, 1, 3}) {
                     int max = from + length;
                     for (int target : wide ? new int[]{255, 0x12ff, 0xffff} : new int[]{255}) {
                         for (int lane = -1; lane < length; lane++) {
@@ -156,7 +178,7 @@ public class TestStringCharSearchTiers {
                                 Arrays.fill(bytes, (byte) 0x34);
                             }
                             // A match outside either bound must not affect the result.
-                            set(bytes, 0, target, wide);
+                            if (from > 0) set(bytes, 0, target, wide);
                             set(bytes, max, target, wide);
                             if (lane >= 0) set(bytes, from + lane, target, wide);
                             verify(method, lane < 0 ? -1 : from + lane, bytes, target, from, max);
