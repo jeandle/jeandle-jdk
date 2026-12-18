@@ -34,6 +34,10 @@
 package compiler.jeandle.checks;
 
 import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
 import jdk.test.whitebox.code.NMethod;
 
@@ -74,7 +78,85 @@ public class TestBatchScanResults {
         return count + 3 * count * (count - 1) / 2;
     }
 
+    private static final String VALUE = "(%[-\\w.$]+)";
+    private static final String VECTOR = "<\\d+ x i32>";
+    private static final Pattern LABEL = Pattern.compile("^([-\\w.$]+):");
+    private static final Pattern LOAD = Pattern.compile(VALUE + " = (?:load (?:atomic i32|" + VECTOR + "), |"
+            + "(?:tail )?call " + VECTOR + " @llvm\\.(?:masked|vp)\\.load\\.[^(]+\\()ptr addrspace\\(1\\)");
+    private static final Pattern SHUFFLE = Pattern.compile(VALUE + " = shufflevector " + VECTOR + " " + VALUE);
+    private static final Pattern INSERT = Pattern.compile(VALUE + " = insertelement " + VECTOR
+            + " (?:poison|" + VALUE + "), i32 " + VALUE + ",");
+    private static final Pattern PHI = Pattern.compile(VALUE + " = phi " + VECTOR);
+    private static final Pattern INCOMING = Pattern.compile("\\[ " + VALUE + ", %([-\\w.$]+) \\]");
+    private static final Pattern ADD = Pattern.compile(VALUE + " = add " + VECTOR + " " + VALUE + ", " + VALUE);
+    private static final Pattern REDUCE = Pattern.compile(
+            "@llvm\\.vector\\.reduce\\.add\\.[^(]+\\(" + VECTOR + " " + VALUE);
+
+    private static boolean hasVectorSum(String ir) {
+        var loads = new HashSet<String>();
+        var backedges = new HashMap<String, String>();
+        var sums = new HashSet<String>();
+        String block = null;
+        for (String line : ir.split("\n")) {
+            Matcher m = LABEL.matcher(line);
+            if (m.find()) {
+                block = m.group(1);
+                loads.clear();
+                backedges.clear();
+            } else if ((m = LOAD.matcher(line)).find()) {
+                loads.add(m.group(1));
+            } else if ((m = SHUFFLE.matcher(line)).find() && loads.contains(m.group(2))) {
+                // Interleaved loads select every third element before the add.
+                loads.add(m.group(1));
+            } else if ((m = INSERT.matcher(line)).find() && loads.contains(m.group(3))
+                    && (m.group(2) == null || loads.contains(m.group(2)))) {
+                // Some targets assemble the same vector from scalar heap loads.
+                loads.add(m.group(1));
+            } else if ((m = PHI.matcher(line)).find()) {
+                Matcher incoming = INCOMING.matcher(line);
+                while (incoming.find()) {
+                    if (incoming.group(2).equals(block)) {
+                        backedges.put(m.group(1), incoming.group(1));
+                    } else if (sums.contains(incoming.group(1))) {
+                        sums.add(m.group(1));
+                    }
+                }
+            } else if ((m = ADD.matcher(line)).find()) {
+                String result = m.group(1), x = m.group(2), y = m.group(3);
+                // Check the accumulator recurrence in the load's loop. LLVM may
+                // combine several such accumulators and reduce them on exit.
+                if ((loads.contains(x) && result.equals(backedges.get(y)))
+                        || (loads.contains(y) && result.equals(backedges.get(x)))
+                        || sums.contains(x) || sums.contains(y)) {
+                    sums.add(result);
+                }
+            } else if ((m = REDUCE.matcher(line)).find() && sums.contains(m.group(1))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void checkUnrelatedReduction() {
+        String ir = """
+                vector.body:
+                  %sum = phi <4 x i32> [ zeroinitializer, %entry ], [ %next, %vector.body ]
+                  %data = load <4 x i32>, ptr addrspace(1) %array
+                  %next = add <4 x i32> %sum, %data
+                  br i1 %done, label %other, label %vector.body
+                other:
+                  %count = phi <4 x i32> [ zeroinitializer, %vector.body ], [ %inc, %other ]
+                  %inc = add <4 x i32> %count, %ones
+                  br i1 %last, label %exit, label %other
+                exit:
+                  %result = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %inc)
+                """;
+        Asserts.assertFalse(hasVectorSum(ir), "Reduction in an unrelated loop");
+        Asserts.assertTrue(hasVectorSum(ir.replace("i32> %inc)", "i32> %next)")), "Reduction on exit");
+    }
+
     public static void main(String[] args) throws Exception {
+        checkUnrelatedReduction();
         int[] a = new int[6005];
         for (int i = 0; i < a.length; i++) {
             a[i] = i + 1;
@@ -85,14 +167,14 @@ public class TestBatchScanResults {
         }
         for (String name : new String[]{"scan", "scanStride"}) {
             String ir = CheckLoopShape.ordinaryRoot(compiled(name));
-            long loads = ir.lines().filter(line -> line.contains("load atomic i32")
-                    && line.contains("%array_element_address")).count();
-            // A strided vector reduction can replace the unrolled scalar loads.
-            boolean vectorSum = ir.contains("vector.body:") && ir.contains("@llvm.vector.reduce.add.")
-                    && (ir.contains("load <") || ir.contains("@llvm.masked.load.")
-                        || ir.contains("@llvm.masked.gather.") || ir.contains("@llvm.vp.load.")
-                        || ir.contains("@llvm.vp.gather."));
-            Asserts.assertTrue(loads >= 4 || vectorSum, "Missing batched loads in " + name);
+            CheckLoopShape.assertNoVectorOops(ir, name);
+            if (ir.contains("vector.body:")) {
+                Asserts.assertTrue(hasVectorSum(ir), "Missing array reduction in " + name);
+            } else {
+                long loads = ir.lines().filter(line -> line.contains("load atomic i32")
+                        && line.contains("%array_element_address")).count();
+                Asserts.assertTrue(loads >= 4, "Missing batched loads in " + name);
+            }
         }
 
         // The first new exit may deoptimize. Later calls must recover the

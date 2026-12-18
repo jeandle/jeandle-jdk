@@ -40,6 +40,12 @@ import jdk.test.whitebox.code.NMethod;
 public final class CheckLoopShape {
     private static final Pattern LABEL = Pattern.compile("^([a-zA-Z0-9_.$-]+):");
     private static final Pattern EDGE = Pattern.compile("label %([a-zA-Z0-9_.$-]+)");
+    private static final Pattern VECTOR_OOP = Pattern.compile(
+            "<(?:vscale x )?\\d+ x ptr addrspace\\([13]\\)>|@llvm\\.(?:masked|vp)\\.(?:gather|scatter)\\.");
+
+    public static void assertNoVectorOops(String ir, String name) {
+        Asserts.assertFalse(VECTOR_OOP.matcher(ir).find(), "Unexpected vector of heap pointers in " + name);
+    }
 
     private static Set<String> reachable(String start, String stop, Map<String, List<String>> edges) {
         Set<String> visited = new HashSet<>();
