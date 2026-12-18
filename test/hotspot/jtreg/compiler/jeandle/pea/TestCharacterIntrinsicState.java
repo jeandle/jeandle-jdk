@@ -54,16 +54,19 @@ public class TestCharacterIntrinsicState {
         try (var run = PEATestUtils.shapeRun(TestWrapper.class.getName(), targets)
                 .dontinline(deopt).inline(bridge).extraFlags(patch).keepDumps().run()) {
             for (Method method : targets) {
-                var report = run.report(method);
-                Asserts.assertEquals(report.round0Before().allocationBCIs().size(), 2);
+                var reports = PEATestUtils.PEAReport.parseInvocations(run.output().getStderr(),
+                        PEATestUtils.MethodId.rootOf(method));
+                var before = reports.getFirst().round0Before();
+                var after = reports.getLast().finalAfter();
+                Asserts.assertEquals(before.allocationBCIs().size(), 2);
                 int remaining = method.equals(concrete) ? 1 : 0;
-                Asserts.assertEquals(report.finalAfter().allocationBCIs().size(), remaining);
+                Asserts.assertEquals(after.allocationBCIs().size(), remaining);
                 Asserts.assertEquals(run.finalIR(method).loweredAllocCount(), remaining);
                 String call = PEATestUtils.MethodId.of(deopt).llvmFunctionName();
                 if (method.equals(concrete)) {
-                    report.finalAfter().deoptBundleAtCall(call, 0).assertVirtualObjectIds(0);
+                    after.deoptBundleAtCall(call, 0).assertVirtualObjectIds(0);
                 } else {
-                    report.finalAfter().deoptBundleAtCall(call, 0).assertVirtualObjectIds(0, 1);
+                    after.deoptBundleAtCall(call, 0).assertVirtualObjectIds(0, 1);
                 }
             }
         }

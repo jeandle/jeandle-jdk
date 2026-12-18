@@ -1455,6 +1455,11 @@ public final class PEATestUtils {
             return new PEAReport(parsed);
         }
 
+        /** Complete PEA invocations for an exact method, in transcript order. */
+        public static List<PEAReport> parseInvocations(String stderr, MethodId method) {
+            return parseFunctionInvocations(splitLines(stderr), Objects.requireNonNull(method));
+        }
+
         public PEAReport report(MethodId method) {
             PEAReport report = reports.get(method);
             if (report == null) {
@@ -1588,11 +1593,19 @@ public final class PEATestUtils {
         }
 
         private static PEAReport parseFunction(List<String> lines, MethodId method) {
+            List<PEAReport> invocations = parseFunctionInvocations(lines, method);
+            if (invocations.size() != 1) {
+                throw malformed(method, "expected one PEA invocation, got " + invocations.size());
+            }
+            return invocations.get(0);
+        }
+
+        private static List<PEAReport> parseFunctionInvocations(List<String> lines, MethodId method) {
+            ArrayList<PEAReport> invocations = new ArrayList<>();
             ArrayList<PEARound> rounds = new ArrayList<>();
             RoundBuilder current = null;
             Capture capture = Capture.NONE;
             String function = method.llvmFunctionName();
-            PEAStopReason stopReason = null;
 
             for (String line : lines) {
                 if (line.startsWith(";; PEA-SUMMARY")) {
@@ -1613,9 +1626,6 @@ public final class PEATestUtils {
                         continue;
                     }
                     capture = Capture.NONE;
-                    if (stopReason != null) {
-                        throw malformed(method, "duplicate PEA summary");
-                    }
                     if (current != null) {
                         if (!current.afterSeen) {
                             throw malformed(method, "PEA summary before after marker for round "
@@ -1623,6 +1633,9 @@ public final class PEATestUtils {
                         }
                         rounds.add(current.finish(method));
                         current = null;
+                    }
+                    if (rounds.isEmpty()) {
+                        throw malformed(method, "PEA summary without rounds");
                     }
                     int summaryRounds;
                     try {
@@ -1635,7 +1648,7 @@ public final class PEATestUtils {
                         throw malformed(method, "PEA summary round count mismatch: expected "
                                 + rounds.size() + ", got " + summaryRounds);
                     }
-                    stopReason = PEAStopReason.parse(method, summary.group(3));
+                    PEAStopReason stopReason = PEAStopReason.parse(method, summary.group(3));
                     if (stopReason == PEAStopReason.FIXPOINT
                             && (rounds.isEmpty()
                             || !rounds.get(rounds.size() - 1).transformIdle())) {
@@ -1649,6 +1662,8 @@ public final class PEATestUtils {
                                     "fixpoint summary requires an unchanged complete final round");
                         }
                     }
+                    invocations.add(new PEAReport(method, rounds, stopReason));
+                    rounds.clear();
                     continue;
                 }
 
@@ -1666,10 +1681,6 @@ public final class PEATestUtils {
                         }
                         capture = Capture.NONE;
                         continue;
-                    }
-
-                    if (stopReason != null) {
-                        throw malformed(method, "PEA marker after summary");
                     }
 
                     int iteration = Integer.parseInt(marker.group(2));
@@ -1795,13 +1806,13 @@ public final class PEATestUtils {
                 }
                 rounds.add(current.finish(method));
             }
-            if (rounds.isEmpty()) {
-                throw malformed(method, "no exact PEA rounds found");
-            }
-            if (stopReason == null) {
+            if (!rounds.isEmpty()) {
                 throw malformed(method, "missing PEA summary");
             }
-            return new PEAReport(method, rounds, stopReason);
+            if (invocations.isEmpty()) {
+                throw malformed(method, "no exact PEA rounds found");
+            }
+            return List.copyOf(invocations);
         }
     }
 

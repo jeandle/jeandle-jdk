@@ -203,9 +203,11 @@ public class TestCharacterEncodingProfile {
             }
             if (prefixMode(mode)) {
                 if (encodingEnabled) {
-                    var report = PEATestUtils.PEAReport.parse(output.getStderr(), local).report(local);
-                    if (report.round0Before().allocationBCIs().size() != 2
-                            || !report.finalAfter().allocationBCIs().isEmpty()) {
+                    // Early and late PEA each emit a complete report. Check the
+                    // allocation lifetime across all invocations of the pass.
+                    var reports = PEATestUtils.PEAReport.parseInvocations(output.getStderr(), local);
+                    if (reports.getFirst().round0Before().allocationBCIs().size() != 2
+                            || !reports.getLast().finalAfter().allocationBCIs().isEmpty()) {
                         throw new AssertionError("Constant-offset local arrays lost scalar replacement after "
                                 + mode + "; " + dumps);
                     }
