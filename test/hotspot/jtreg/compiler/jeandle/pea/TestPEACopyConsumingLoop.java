@@ -19,7 +19,7 @@
 
 /*
  * @test
- * @summary Copy consumers with throwing safepoint backedges unroll before PEA
+ * @summary Inlined copy consumers keep nonthrowing polls and unroll before PEA
  * @library /test/lib /
  * @modules java.base/jdk.internal.misc
  * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
@@ -30,6 +30,7 @@
 package compiler.jeandle.pea;
 
 import java.lang.reflect.Method;
+import java.util.stream.IntStream;
 import jdk.test.lib.Asserts;
 
 public class TestPEACopyConsumingLoop {
@@ -44,14 +45,19 @@ public class TestPEACopyConsumingLoop {
                 .runPEAOnOffEquivalent();
         try (PEATestUtils.RunResult run = PEATestUtils.shapeRun(
                 wrapper, copy16, copy64, caughtCopy64).inline(sum).inline(copy64)
-                .extraLLVMOptions("--print-before=safepoint-poll-normalization")
                 .extraFlags("-Dpea.copy.consuming.shape=true").run()) {
-            run.output().stderrShouldContain("SafepointPollNormalization");
-            run.output().stderrShouldContain("@jeandle.safepoint_poll");
             for (Method target : new Method[] {copy16, copy64, caughtCopy64}) {
                 if (!target.equals(caughtCopy64)) {
                     run.frontendIR(target).assertPresent("@jeandle.copy");
                 }
+                PEATestUtils.IRBody before = run.report(target).round0Before();
+                before.assertAbsent("invoke hotspotcc void @jeandle.safepoint_poll");
+                // Only the loop in sum has a poll at this inline depth.
+                int depth = target.equals(caughtCopy64) ? 2 : 1;
+                int calls = before.occurrenceCount("call hotspotcc void @jeandle.safepoint_poll");
+                Asserts.assertTrue(IntStream.range(0, calls).anyMatch(i ->
+                        before.deoptBundleAtCall("jeandle.safepoint_poll", i).inlineScopes().size() == depth),
+                        target + ": missing inlined loop poll");
                 Asserts.assertEquals(run.report(target).round(0).copyFolds(), 1,
                         target + ": copy reached PEA and folded");
                 Asserts.assertEquals(run.report(target).round(0).neverEscapes(), 1,
