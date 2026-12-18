@@ -111,6 +111,9 @@ public class TestStringIntrinsics {
             validReference.shouldHaveExitValue(0).shouldContain(PASSED);
             verify("valid", transcript(validReference), true);
             verify("enabled", expected, false);
+            if (Platform.isAArch64()) {
+                verify("no-neon", expected, false);
+            }
             verifyProbes();
         }
     }
@@ -130,6 +133,7 @@ public class TestStringIntrinsics {
             // Keep malformed-input fallback in checked Java array accesses.
             // The standalone trusted char-access intrinsics omit bounds checks.
             String controls = "-_getCharStringU,-_putCharStringU";
+            if (mode.equals("no-neon")) options.add("-XX:-UseNeon");
             if (mode.equals("disabled")) {
                 String ids = String.join(",", Arrays.stream(TARGETS)
                         .map(target -> "-_" + target[0]).toList());

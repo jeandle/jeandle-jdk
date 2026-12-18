@@ -21,23 +21,26 @@
  * @test
  * @summary Invariant array-store subtype checks leave the main loop and preserve failure state
  * @library /test/lib /
- * @build jdk.test.whitebox.WhiteBox jdk.test.whitebox.code.NMethod
+ * @build compiler.jeandle.fileCheck.FileCheck jdk.test.whitebox.WhiteBox jdk.test.whitebox.code.NMethod
  * @run driver jdk.test.lib.helpers.ClassFileInstaller jdk.test.whitebox.WhiteBox
  * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+JeandleDumpIR
  *      -XX:+UseSerialGC -XX:JeandleLoopStripMiningIter=0
  *      -XX:-UseOnStackReplacement -XX:CompileThreshold=100000000
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestInvariantArrayStoreChecks::test*
+ *      -XX:CompileCommand=dontinline,compiler.jeandle.checks.TestInvariantArrayStoreChecks::record
  *      compiler.jeandle.checks.TestInvariantArrayStoreChecks
  * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:+JeandleDumpIR
  *      -XX:+UseSerialGC -XX:JeandleLoopStripMiningIter=0
  *      -XX:-UseOnStackReplacement -XX:CompileThreshold=100000000 -XX:-JeandleDoPEA
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestInvariantArrayStoreChecks::test*
+ *      -XX:CompileCommand=dontinline,compiler.jeandle.checks.TestInvariantArrayStoreChecks::record
  *      compiler.jeandle.checks.TestInvariantArrayStoreChecks
  */
 package compiler.jeandle.checks;
 
+import compiler.jeandle.fileCheck.FileCheck;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -64,6 +67,19 @@ public class TestInvariantArrayStoreChecks {
 
     public static void testStore(Object[] array, Object value, int count) {
         for (int i = 0; i < count; i++) array[i] = value;
+    }
+
+    public static void testExact(String[] array, String value, int index) {
+        array[index] = value;
+    }
+
+    private static void record(int i) {
+        effects += i + 1;
+    }
+
+    public static void testSiblings(Object[] array, Object value, int count) {
+        for (int i = 0; i < count; i++) array[i] = value;
+        for (int i = 0; i < count; i++) record(i);
     }
 
     public static void testEffects(Object[] array, Object value, int count) {
@@ -113,8 +129,8 @@ public class TestInvariantArrayStoreChecks {
 
     private record InstalledStore(Method method, int compileId, long entry, Path dump) { }
 
-    private static Set<Path> storeDumps() throws Exception {
-        String prefix = TestInvariantArrayStoreChecks.class.getName().replace('.', '_') + "_testStore_";
+    private static Set<Path> storeDumps(Method method) throws Exception {
+        String prefix = TestInvariantArrayStoreChecks.class.getName().replace('.', '_') + "_" + method.getName() + "_";
         try (var paths = Files.list(Path.of(System.getProperty("user.dir")))) {
             return new HashSet<>(paths.filter(p -> p.getFileName().toString().startsWith(prefix)
                     && p.getFileName().toString().endsWith("_optimized.ll")).toList());
@@ -135,12 +151,12 @@ public class TestInvariantArrayStoreChecks {
             }
         }
         Asserts.assertFalse(WB.isMethodCompiled(method), "training remains interpreted");
-        Set<Path> before = storeDumps();
+        Set<Path> before = storeDumps(method);
         Asserts.assertTrue(WB.enqueueMethodForCompilation(method, 4), "fresh enqueue " + label);
         Asserts.assertTrue(WB.isMethodCompiled(method), "fresh ordinary target " + label);
         NMethod code = NMethod.get(method, false);
         Asserts.assertNotNull(code, "ordinary nmethod " + label);
-        Set<Path> created = storeDumps();
+        Set<Path> created = storeDumps(method);
         created.removeAll(before);
         Asserts.assertEquals(created.size(), 1, "one new testStore IR dump for " + label);
         Path dump = created.iterator().next();
@@ -257,10 +273,80 @@ public class TestInvariantArrayStoreChecks {
         Asserts.assertTrue(mainLoops > 0, "reachable reference-store main loop containing only its latch and polling test");
     }
 
+    private static void checkExactStore() throws Exception {
+        Method method = TestInvariantArrayStoreChecks.class.getMethod(
+                "testExact", String[].class, String.class, int.class);
+        String[] array = {"before"};
+        Asserts.assertTrue(WB.enqueueMethodForCompilation(method, 4));
+        NMethod code = NMethod.get(method, false);
+        Asserts.assertNotNull(code);
+        Asserts.assertTrue("jeandle".equalsIgnoreCase(code.compiler));
+        FileCheck ir = new FileCheck(System.getProperty("user.dir"), method, true);
+        ir.selectFunction("define .*TestInvariantArrayStoreChecks_testExact\\(");
+        ir.checkPatternAnywhere("store atomic ptr addrspace");
+        ir.checkNot("element_klass");
+        ir.checkNot("check_subtype");
+        ir.checkNot("array_store_check_fail");
+        testExact(array, "after", 0);
+        Asserts.assertEquals(array[0], "after");
+        testExact(array, null, 0);
+        Asserts.assertNull(array[0]);
+        Asserts.assertEquals(NMethod.get(method, false).compile_id, code.compile_id);
+        try {
+            testExact(array, "invalid", 1);
+            throw new AssertionError("missing bounds exception");
+        } catch (ArrayIndexOutOfBoundsException expected) {
+            Asserts.assertNull(array[0]);
+        }
+        try {
+            testExact(null, null, 1);
+            throw new AssertionError("missing null exception");
+        } catch (NullPointerException expected) {
+            // Receiver null check precedes the index check.
+        }
+    }
+
+    private static void checkSiblings(Object[][] arrays, Object sub) throws Exception {
+        Method method = TestInvariantArrayStoreChecks.class.getMethod(
+                "testSiblings", Object[].class, Object.class, int.class);
+        WB.markMethodProfiled(method);
+        WB.clearMethodState(method);
+        for (int r = 0; r < 2000; r++) {
+            for (int k = 0; k < arrays.length; k++) {
+                testSiblings(arrays[k], k == 3 ? "train" : sub, 64);
+            }
+        }
+        WB.deoptimizeMethod(method);
+        Set<Path> before = storeDumps(method);
+        install("testSiblings");
+        Set<Path> created = storeDumps(method);
+        created.removeAll(before);
+        Asserts.assertEquals(created.size(), 1);
+        assertUncheckedStoreLoop(created.iterator().next());
+        NMethod code = NMethod.get(method, false);
+        Asserts.assertTrue("jeandle".equalsIgnoreCase(code.compiler));
+        effects = 0;
+        Value[] dst = new Value[65];
+        testSiblings(null, null, 0);
+        testSiblings(dst, sub, 64);
+        assertContents(dst, sub, 64, "testSiblings");
+        Asserts.assertEquals(effects, 65 * 64 / 2);
+        Asserts.assertEquals(NMethod.get(method, false).compile_id, code.compile_id);
+        effects = 0;
+        try {
+            testSiblings(new String[1], sub, 2);
+            throw new AssertionError("missing array store exception");
+        } catch (ArrayStoreException expected) {
+            Asserts.assertEquals(effects, 0);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Value value = new Value();
         Value sub = new SubValue();
         Object[][] arrays = {new Object[4096], new Value[4096], new Marker[4096], new String[4096]};
+        checkExactStore();
+        checkSiblings(arrays, sub);
         for (String name : new String[] {"testStore", "testEffects"}) {
             WB.markMethodProfiled(TestInvariantArrayStoreChecks.class.getMethod(
                     name, Object[].class, Object.class, int.class));

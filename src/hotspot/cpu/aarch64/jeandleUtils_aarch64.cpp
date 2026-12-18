@@ -29,6 +29,13 @@
 #include "jeandle/__hotspotHeadersBegin__.hpp"
 #include "runtime/arguments.hpp"
 #include "runtime/globals_extension.hpp"
+#include "runtime/vm_version.hpp"
+
+bool jeandle_use_neon() {
+  // UseNeon defaults to false for CRC32. Only an explicit -UseNeon
+  // overrides the target's Advanced SIMD feature for Jeandle.
+  return VM_Version::supports_asimd() && (!FLAG_IS_CMDLINE(UseNeon) || UseNeon);
+}
 
 void apply_vm_flag_feature_overrides(llvm::SubtargetFeatures& features) {
   if (!UseAES) {
@@ -38,7 +45,7 @@ void apply_vm_flag_feature_overrides(llvm::SubtargetFeatures& features) {
     features.AddFeature("sha2", false);
     features.AddFeature("sha3", false);
   }
-  if (FLAG_IS_CMDLINE(UseNeon) && !UseNeon) {
+  if (!jeandle_use_neon()) {
     features.AddFeature("neon", false);
   }
   if (!UseCRC32) {
