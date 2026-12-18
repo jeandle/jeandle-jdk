@@ -236,52 +236,65 @@ void JeandleRuntimeRoutine::generate_zero_heap_words_stub() {
   // the count in 64-bit address arithmetic and loop control.
   __ zero_extend(cnt, cnt, 32);
 
-  Label done;
-
-  if (UseBlockZeroing) {
-    // Ensure count >= 2*CacheLineSize so that it still deserves a cbo.zero
-    // after alignment.
-    Label small;
-    int low_limit = MAX2(2 * CacheLineSize, BlockZeroingLowLimit) / wordSize;
-    __ mv(tmp1, low_limit);
-    __ blt(cnt, tmp1, small);
-    __ zero_dcache_blocks(base, cnt, tmp1, tmp2);
-    __ bind(small);
-  }
-
-  {
-    // Clear the remaining blocks.
+  if (UseRVV && !UseBlockZeroing) {
+    // Keep RVV registers local to the leaf stub, as in C2's clear_array_v.
     Label loop;
-    __ mv(tmp1, MacroAssembler::zero_words_block_size);
-    __ blt(cnt, tmp1, done);
+    __ vsetvli(tmp1, cnt, Assembler::e64, Assembler::m4);
+    __ vxor_vv(v4, v4, v4);
     __ bind(loop);
-    for (int i = 0; i < MacroAssembler::zero_words_block_size; i++) {
-      __ sd(zr, Address(base, i * wordSize));
-    }
-    __ add(base, base, MacroAssembler::zero_words_block_size * wordSize);
-    __ sub(cnt, cnt, MacroAssembler::zero_words_block_size);
-    __ bge(cnt, tmp1, loop);
-    __ bind(done);
-  }
+    __ vsetvli(tmp1, cnt, Assembler::e64, Assembler::m4);
+    __ vse64_v(v4, base);
+    __ sub(cnt, cnt, tmp1);
+    __ shadd(base, tmp1, base, tmp2, LogBytesPerWord);
+    __ bnez(cnt, loop);
+  } else {
+    Label done;
 
-  // Unlike C2's zero_blocks stub, clear the tail here as well because the C
-  // ABI call cannot return the adjusted base and count in its arguments.
-  for (int i = MacroAssembler::zero_words_block_size >> 1; i > 1; i >>= 1) {
-    Label l;
-    __ test_bit(tmp1, cnt, exact_log2(i));
-    __ beqz(tmp1, l);
-    for (int j = 0; j < i; j++) {
-      __ sd(zr, Address(base, j * wordSize));
+    if (UseBlockZeroing) {
+      // Ensure count >= 2*CacheLineSize so that it still deserves a cbo.zero
+      // after alignment.
+      Label small;
+      int low_limit = MAX2(2 * CacheLineSize, BlockZeroingLowLimit) / wordSize;
+      __ mv(tmp1, low_limit);
+      __ blt(cnt, tmp1, small);
+      __ zero_dcache_blocks(base, cnt, tmp1, tmp2);
+      __ bind(small);
     }
-    __ addi(base, base, i * wordSize);
-    __ bind(l);
-  }
-  {
-    Label l;
-    __ test_bit(tmp1, cnt, 0);
-    __ beqz(tmp1, l);
-    __ sd(zr, Address(base, 0));
-    __ bind(l);
+
+    {
+      // Clear the remaining blocks.
+      Label loop;
+      __ mv(tmp1, MacroAssembler::zero_words_block_size);
+      __ blt(cnt, tmp1, done);
+      __ bind(loop);
+      for (int i = 0; i < MacroAssembler::zero_words_block_size; i++) {
+        __ sd(zr, Address(base, i * wordSize));
+      }
+      __ add(base, base, MacroAssembler::zero_words_block_size * wordSize);
+      __ sub(cnt, cnt, MacroAssembler::zero_words_block_size);
+      __ bge(cnt, tmp1, loop);
+      __ bind(done);
+    }
+
+    // Unlike C2's zero_blocks stub, clear the tail here as well because the C
+    // ABI call cannot return the adjusted base and count in its arguments.
+    for (int i = MacroAssembler::zero_words_block_size >> 1; i > 1; i >>= 1) {
+      Label l;
+      __ test_bit(tmp1, cnt, exact_log2(i));
+      __ beqz(tmp1, l);
+      for (int j = 0; j < i; j++) {
+        __ sd(zr, Address(base, j * wordSize));
+      }
+      __ addi(base, base, i * wordSize);
+      __ bind(l);
+    }
+    {
+      Label l;
+      __ test_bit(tmp1, cnt, 0);
+      __ beqz(tmp1, l);
+      __ sd(zr, Address(base, 0));
+      __ bind(l);
+    }
   }
 
   __ ret();
