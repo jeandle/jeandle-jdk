@@ -26,9 +26,6 @@
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
-#if defined(RISCV64)
-#include "llvm/IR/IntrinsicsRISCV.h"
-#endif
 
 #include "jeandle/templatemodule/jeandleRuntimeDefinedJavaOps.hpp"
 #include "jeandle/jeandleRuntimeRoutine.hpp"
@@ -309,9 +306,8 @@ static void emit_variable_zero_heap_words(llvm::IRBuilder<>& builder,
                                           llvm::Value* word_count,
                                           llvm::BasicBlock* stub_block,
                                           llvm::BasicBlock* return_block) {
-  llvm::LLVMContext& context = function->getContext();
-
 #if defined(AARCH64)
+  llvm::LLVMContext& context = function->getContext();
   // AArch64 keeps the 0..7 HeapWord tail inline and delegates larger clears
   // to the block-zeroing stub, matching MacroAssembler::zero_words.
   llvm::BasicBlock* tail_4_block =
@@ -378,53 +374,9 @@ static void emit_variable_zero_heap_words(llvm::IRBuilder<>& builder,
   llvm::StoreInst* clear_1_word = builder.CreateStore(builder.getInt64(0), tail_1_base, true);
   clear_1_word->setAlignment(llvm::Align(HeapWordSize));
   builder.CreateBr(return_block);
-#elif defined(RISCV64)
-  if (UseRVV && !UseBlockZeroing) {
-    // Match C2's clear_array_v with an e64,m4 strip-mined RVV loop.
-    llvm::BasicBlock* variable_block = builder.GetInsertBlock();
-    llvm::BasicBlock* loop_block =
-        llvm::BasicBlock::Create(context, "rvv_loop", function);
-    llvm::Value* initial_remaining = builder.CreateZExt(
-        word_count, builder.getInt64Ty(), "rvv_remaining");
-    llvm::CallInst* initial_vl = builder.CreateIntrinsic(
-        llvm::Intrinsic::riscv_vsetvli, {builder.getInt64Ty()},
-        {initial_remaining, builder.getInt64(3), builder.getInt64(2)});
-    llvm::VectorType* vector_type = llvm::VectorType::get(
-        builder.getInt64Ty(), llvm::ElementCount::getScalable(4));
-    llvm::Value* zero_vector = builder.CreateIntrinsic(
-        llvm::Intrinsic::riscv_vmv_v_x,
-        {vector_type, builder.getInt64Ty()},
-        {llvm::PoisonValue::get(vector_type), builder.getInt64(0), initial_vl},
-        {}, "rvv_zero");
-    builder.CreateBr(loop_block);
-
-    builder.SetInsertPoint(loop_block);
-    llvm::PHINode* current_base = builder.CreatePHI(base->getType(), 2, "rvv_base");
-    llvm::PHINode* remaining = builder.CreatePHI(builder.getInt64Ty(), 2, "rvv_remaining");
-    current_base->addIncoming(base, variable_block);
-    remaining->addIncoming(initial_remaining, variable_block);
-
-    llvm::CallInst* vl = builder.CreateIntrinsic(
-        llvm::Intrinsic::riscv_vsetvli, {builder.getInt64Ty()},
-        {remaining, builder.getInt64(3), builder.getInt64(2)}, {}, "rvv_vl");
-    builder.CreateIntrinsic(
-        llvm::Intrinsic::riscv_vse,
-        {vector_type, current_base->getType(), builder.getInt64Ty()},
-        {zero_vector, current_base, vl});
-
-    llvm::Value* next_remaining = builder.CreateSub(remaining, vl, "rvv_next_remaining");
-    llvm::Value* next_base = builder.CreateInBoundsGEP(
-        builder.getInt64Ty(), current_base, vl, "rvv_next_base");
-    llvm::Value* has_remaining = builder.CreateICmpNE(
-        next_remaining, builder.getInt64(0));
-    builder.CreateCondBr(has_remaining, loop_block, return_block);
-    current_base->addIncoming(next_base, loop_block);
-    remaining->addIncoming(next_remaining, loop_block);
-  } else {
-    builder.CreateBr(stub_block);
-  }
 #else
-  // The x86 stub owns the complete variable-count strategy.
+  // The platform stub owns the complete variable-count strategy, including
+  // RVV on RISC-V where LLVM-generated frames must remain fixed size.
   builder.CreateBr(stub_block);
 #endif
 }

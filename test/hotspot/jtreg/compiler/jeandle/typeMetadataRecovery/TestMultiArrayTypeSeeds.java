@@ -71,7 +71,8 @@ public class TestMultiArrayTypeSeeds {
         OutputAnalyzer output = ProcessTools.executeProcess(
                 ProcessTools.createLimitedTestJavaProcessBuilder(
                         "-Xcomp", "-Xbatch", "-XX:-TieredCompilation",
-                        "-XX:+UseJeandleCompiler", "-XX:+CIPrintCompilerName",
+                        "-XX:+UseJeandleCompiler", "-XX:+UnlockDiagnosticVMOptions",
+                        "-XX:+CIPrintCompilerName",
                         "-XX:+PrintCompilation", "-XX:+JeandleDumpIR",
                         "-XX:JeandleDumpDirectory=" + dump,
                         "-XX:CompileCommand=compileonly,TestMultiArrayTypeSeeds::allocate*",
