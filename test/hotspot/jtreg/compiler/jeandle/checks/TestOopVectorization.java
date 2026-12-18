@@ -39,7 +39,6 @@
 package compiler.jeandle.checks;
 
 import java.lang.reflect.Method;
-import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
 
 public class TestOopVectorization {
@@ -97,14 +96,13 @@ public class TestOopVectorization {
         for (int n : new int[] {0, 1, 2, 7, 16, 17, 999, 1000, 1001, 4099}) {
             check(n);
         }
-        Pattern vectorOop = Pattern.compile("<(?:vscale x )?[0-9]+ x ptr addrspace\\([13]\\)>");
         for (int i = 0; i < methods.length; i++) {
             Method method = methods[i];
             Asserts.assertEquals(CheckLoopShape.jeandleCompileId(method), ids[i], method.toString());
             String ir = CheckLoopShape.ordinaryRoot(method);
             Asserts.assertTrue(ir.contains("load atomic ptr addrspace(" + args[0] +
                     "), ptr addrspace(1) %array_element_address"), method.toString());
-            Asserts.assertFalse(vectorOop.matcher(ir).find(), method.toString());
+            CheckLoopShape.assertNoVectorOops(ir, method.toString());
         }
     }
 }
