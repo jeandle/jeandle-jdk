@@ -1812,7 +1812,8 @@ void JeandleAbstractInterpreter::attach_switch_weights(llvm::SwitchInst* switch_
 // meaningful sample count, a trap history that hasn't already de-speculated this
 // bci, an available interpreter to deopt into, and -- unlike C2 -- skip OSR.
 bool JeandleAbstractInterpreter::path_is_suitable_for_unstable_if_prune(
-    int bci, JeandleProfile::BranchCounts counts) {
+    int bci, JeandleProfile::BranchCounts counts,
+    JeandleBasicBlock* taken, JeandleBasicBlock* fallthrough) {
   // The prune deopts the cold side and reinterprets; with no interpreter to
   // re-enter there is nowhere safe to land, so don't prune (matches C2).
   if (!UseInterpreter) {
@@ -1828,12 +1829,55 @@ bool JeandleAbstractInterpreter::path_is_suitable_for_unstable_if_prune(
     return false;
   }
 
-  // Backedges can trigger a normal compilation during the first invocation.
-  // The exit may be tested in the header or on a separate conditional
-  // backedge. Neither has seen a normal exit until the first traversal ends.
-  if ((_block->is_set(JeandleBasicBlock::is_loop_header) || _bytecodes.get_dest() <= bci) &&
-      _method->interpreter_invocation_count() <= 1) {
-    return false;
+  // A strict-zero profile on the first invocation is not enough evidence to
+  // prune a loop exit. Check the actual CFG successor that would be pruned,
+  // rather than treating every branch in a loop header (or every backward
+  // bytecode target) as an exit. This keeps the protection for a forward
+  // loop exit while allowing branches whose two successors remain in the
+  // loop to be optimized.
+  if (_method->interpreter_invocation_count() <= 1 &&
+      (counts.taken == 0 || counts.not_taken == 0)) {
+    constexpr int MaxCfgSearchBlocks = 256;
+    bool search_complete = true;
+    auto reaches_current = [&](JeandleBasicBlock* start) {
+      if (start == nullptr)
+        return false;
+      GrowableArray<JeandleBasicBlock*> work;
+      GrowableArray<JeandleBasicBlock*> seen;
+      work.append(start);
+      while (work.length() > 0) {
+        JeandleBasicBlock* block = work.pop();
+        if (block == _block)
+          return true;
+        if (seen.contains(block))
+          continue;
+        if (seen.length() >= MaxCfgSearchBlocks) {
+          search_complete = false;
+          return false;
+        }
+        seen.append(block);
+        for (JeandleBasicBlock* successor : block->successors()) {
+          work.append(successor);
+          if (work.length() > MaxCfgSearchBlocks) {
+            search_complete = false;
+            return false;
+          }
+        }
+      }
+      return false;
+    };
+    JeandleBasicBlock* pruned = counts.taken == 0 ? taken : fallthrough;
+    JeandleBasicBlock* retained = counts.taken == 0 ? fallthrough : taken;
+    // Exactly one successor returning to this block identifies a loop
+    // backedge paired with a real exit.  Protect either edge direction on a
+    // first invocation.  If both successors stay in the loop, this is an
+    // internal branch and unstable-if pruning remains eligible.
+    bool retained_reaches = reaches_current(retained);
+    if (!search_complete)
+      return false;
+    bool pruned_reaches = reaches_current(pruned);
+    if (!search_complete || retained_reaches != pruned_reaches)
+      return false;
   }
 
   return !too_many_traps(_method, bci, Deoptimization::Reason_unstable_if);
@@ -1872,7 +1916,8 @@ void JeandleAbstractInterpreter::do_if_branch(llvm::Value* cond, unsigned operan
   // Operands are still on the stack here so the trap deopt bundle sees the
   // pre-if state, same effect as C2's repush_if_args() without re-pushing.
   JeandleProfile::BranchCounts counts = _profile.branch_at(bci);
-  if (path_is_suitable_for_unstable_if_prune(bci, counts)) {
+  if (path_is_suitable_for_unstable_if_prune(bci, counts, taken_jbb,
+                                             fallthrough_jbb)) {
     auto emit_pruned_branch = [&](JeandleBasicBlock* hot_jbb,
                                   llvm::BasicBlock* hot_block,
                                   bool cond_true_is_hot,
@@ -3470,7 +3515,8 @@ void JeandleAbstractInterpreter::array_store_check(llvm::Value* value, llvm::Val
   // values. The incoming argument is only a profitability hint: loop PHIs
   // can still acquire other inputs, so guard the actual destination.
   bool speculate = false;
-  if (MonomorphicArrayCheck && UseTypeSpeculation && ProfileTraps && UseInterpreter &&
+  if (_parse_context.is_root() && MonomorphicArrayCheck && UseTypeSpeculation &&
+      ProfileTraps && UseInterpreter &&
       _profile.is_mature() && _loop_check_entry_for_block.contains(_block) &&
       !llvm::isa<llvm::Constant, llvm::Argument, llvm::PHINode>(value)) {
     llvm::Value* input = array_ref;

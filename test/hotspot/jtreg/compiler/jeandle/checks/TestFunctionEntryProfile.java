@@ -105,6 +105,15 @@ public class TestFunctionEntryProfile {
         return sum;
     }
 
+    // Both conditions are forward exits from the loop header.  During a long
+    // first invocation compilation can happen before either exit is observed,
+    // but the exit must not be pruned as an unstable-if path.
+    public static int testForwardExits(int[] a, int end) {
+        int sum = 0;
+        for (int i = 0; i < a.length && i < end; i++) sum += a[i];
+        return sum;
+    }
+
     public static int testLatch(int[] a, int end) {
         int sum = 0;
         int i = 0;
@@ -143,6 +152,19 @@ public class TestFunctionEntryProfile {
         Asserts.assertEquals(testFirstTrip(null, 0), 0);
         Asserts.assertEquals(WB.getMethodTrapCount(method, "unstable_if"), 0);
         Asserts.assertEQ((int) WB.getNMethod(method, false)[3], id);
+
+        Method exits = TestFunctionEntryProfile.class.getDeclaredMethod(
+                "testForwardExits", int[].class, int.class);
+        Asserts.assertEquals(testForwardExits(a, a.length), a.length);
+        Asserts.assertTrue(WB.isMethodCompiled(exits, true),
+                "OSR during first invocation with two forward exits");
+        Asserts.assertTrue(WB.isMethodCompiled(exits),
+                "ordinary entry compiled with two forward exits");
+        int exitsId = (int) WB.getNMethod(exits, false)[3];
+        Asserts.assertEquals(testForwardExits(a, 4096), 4096);
+        Asserts.assertEquals(WB.getMethodTrapCount(exits, "unstable_if"), 0,
+                "forward loop exits are not unstable-if pruned");
+        Asserts.assertEQ((int) WB.getNMethod(exits, false)[3], exitsId);
     }
 
     public static int testOsr(int[] a, int end) {

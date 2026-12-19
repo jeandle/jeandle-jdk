@@ -27,11 +27,13 @@
  *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:CompileThreshold=1000
  *      -XX:-UseOnStackReplacement -XX:+JeandleUseProfile
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestObjectArrayStoreLoop::copy*
+ *      -XX:CompileCommand=inline,compiler.jeandle.checks.TestObjectArrayStoreLoop::inlineHelper
  *      compiler.jeandle.checks.TestObjectArrayStoreLoop
  * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:CompileThreshold=1000
  *      -XX:+UseOnStackReplacement -XX:+JeandleUseProfile -XX:-UseCompressedOops
  *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestObjectArrayStoreLoop::copy*
+ *      -XX:CompileCommand=inline,compiler.jeandle.checks.TestObjectArrayStoreLoop::inlineHelper
  *      compiler.jeandle.checks.TestObjectArrayStoreLoop osr
  */
 package compiler.jeandle.checks;
@@ -44,6 +46,7 @@ import jdk.test.whitebox.WhiteBox;
 public class TestObjectArrayStoreLoop {
     private static final WhiteBox WB = WhiteBox.getWhiteBox();
     private static int effects;
+    private static volatile int inlineSink;
     private Object[] destination;
 
     public static void copy(Object[] dst, Object[] src, int n) {
@@ -51,6 +54,15 @@ public class TestObjectArrayStoreLoop {
             effects++;
             dst[i] = src[i];
         }
+    }
+
+    static void inlineHelper(Object[] dst, Object[] src, int n) {
+        for (int i = 0; i < n; i++) dst[i] = src[i];
+        inlineSink++;
+    }
+
+    static void copyInline(String[] dst, String[] src, int n) {
+        inlineHelper(dst, src, n);
     }
 
     public void copyField(Object[] src, int n) {
@@ -170,6 +182,25 @@ public class TestObjectArrayStoreLoop {
             copy(dst, src, 4);
         }
         Asserts.assertEquals(WB.getMethodTrapCount(copy, "array_check"), traps);
+
+        String[] inlineSrc = {"one", null, "three", "four"};
+        String[] inlineDst = {null, null, null, null};
+        for (int i = 0; i < 10000; i++) {
+            copyInline(inlineDst, inlineSrc, inlineSrc.length);
+        }
+        Method inline = TestObjectArrayStoreLoop.class.getDeclaredMethod(
+                "copyInline", String[].class, String[].class, int.class);
+        Asserts.assertTrue(WB.isMethodCompiled(inline));
+        int inlineTraps = WB.getMethodTrapCount(inline, "array_check");
+        Method inlineHelper = TestObjectArrayStoreLoop.class.getDeclaredMethod(
+                "inlineHelper", Object[].class, Object[].class, int.class);
+        Asserts.assertEquals(WB.getMethodTrapCount(inlineHelper, "array_check"), 0,
+                "inlined Object[] helper must not speculate before covariant caller substitution");
+        Asserts.assertEquals(inlineTraps, 0,
+                "covariant inline must not deopt on a legal array store");
+        copyInline(inlineDst, inlineSrc, inlineSrc.length);
+        Asserts.assertEquals(WB.getMethodTrapCount(inline, "array_check"), inlineTraps);
+        Asserts.assertTrue(Arrays.equals(inlineDst, inlineSrc));
         effects = 0;
         try {
             copy(new String[3], src, 4);
