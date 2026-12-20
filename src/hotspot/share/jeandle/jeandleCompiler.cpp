@@ -32,12 +32,16 @@
 #include "jeandle/jeandleRuntimeRoutine.hpp"
 #include "jeandle/jeandleType.hpp"
 #include "jeandle/jeandleUtils.hpp"
+#include "jeandle/jeandle_globals.hpp"
 #include "jeandle/jeandleVMCallback.hpp"
 #include "jeandle/templatemodule/jeandleRuntimeDefinedJavaOps.hpp"
 
 #include "jeandle/__hotspotHeadersBegin__.hpp"
+#include "ci/ciMethod.hpp"
+#include "ci/ciUtilities.inline.hpp"
 #include "runtime/arguments.hpp"
 #include "runtime/globals_extension.hpp"
+#include "runtime/handles.inline.hpp"
 
 void compiler_stubs_init(bool in_compiler_thread);
 
@@ -114,6 +118,7 @@ void JeandleCompiler::initialize() {
     }
     _data_layout = llvm::DataLayout(data_layout_string);
 
+    initialize_dump_ir_filter();
     install_jeandle_llvm_fatal_error_handler();
 
     if (!initialize_commandline_options()) {
@@ -153,6 +158,29 @@ void JeandleCompiler::compile_method(ciEnv* env, ciMethod* target, int entry_bci
 
 void JeandleCompiler::print_timers() {
   JeandleCompilation::print_timers();
+}
+
+void JeandleCompiler::initialize_dump_ir_filter() {
+  if (JeandleDumpIRFilter == nullptr || *JeandleDumpIRFilter == '\0') {
+    return;
+  }
+  // BasicMatcher canonicalizes the pattern in place. Keep the JVM flag intact.
+  std::string pattern(JeandleDumpIRFilter);
+  const char* error_msg = nullptr;
+  _dump_ir_filter.reset(BasicMatcher::parse_method_pattern(pattern.data(), error_msg,
+                                                           false /* expect_trailing_chars */));
+  if (error_msg != nullptr) {
+    _invalid_dump_ir_filter = true;
+    warning("Invalid JeandleDumpIRFilter: %s; Java method IR dumps disabled", error_msg);
+  }
+}
+
+bool JeandleCompiler::matches_dump_ir_filter(ciMethod* root) const {
+  if (_dump_ir_filter == nullptr) {
+    return !_invalid_dump_ir_filter;
+  }
+  VM_ENTRY_MARK;
+  return _dump_ir_filter->match(methodHandle(THREAD, root->get_Method()));
 }
 
 bool JeandleCompiler::initialize_template_buffer() {
