@@ -3995,15 +3995,89 @@ public final class PEATestUtils {
                 body.methodId() + ": merged guard selects replay or original failure");
         body.assertOccurrenceCount("@__llvm_deoptimize", 1);
         failure.assertAbsent("store atomic");
+        failure.assertAbsent("store <");
         failure.assertAbsent("load atomic");
         failure.assertPresent("i32 -139, i32 -26");
         failure.assertPresent("\"deopt\"(i64 1, i32 26, i32 26");
-        success.assertOccurrenceCount("store atomic i32", 5);
-        for (int replay = 0; replay < 4; replay++) {
-            success.assertBefore("store atomic i32", replay, "load atomic i32", 0);
+        assertIntArrayReplay(body, consumer, true, true);
+    }
+
+    // The element base can be defined before the guard. Resolve byte offsets
+    // throughout the method, then check the replay only on the success edge.
+    public static void assertIntArrayReplay(IRBody body, String consumer,
+                                            boolean read, boolean write) {
+        record Slot(String array, long offset) {}
+        String gep = "^(" + LLVM_LOCAL_NAME + ") = getelementptr (?:inbounds |nuw |nusw )*";
+        String pointer = ", ptr addrspace\\(1\\) (" + LLVM_LOCAL_NAME + ")";
+        Pattern fixed = Pattern.compile(gep + "i8" + pointer + ", i64 (\\d+)\\b");
+        Pattern indexed = Pattern.compile(gep + "i32" + pointer + ", i64 " + LLVM_LOCAL_NAME);
+        Map<String, Slot> slots = new HashMap<>();
+        Map<String, String> bases = new HashMap<>();
+        for (String line : body.lines()) {
+            Matcher slot = fixed.matcher(line.stripLeading());
+            Matcher index = indexed.matcher(line.stripLeading());
+            if (slot.find()) {
+                slots.put(slot.group(1), new Slot(slot.group(2), Long.parseLong(slot.group(3))));
+            } else if (index.find()) {
+                bases.put(index.group(1), index.group(2));
+            }
         }
-        success.assertBefore("load atomic i32", 0, "store atomic i32", 4);
-        success.assertBefore("store atomic i32", 4, consumer, 0);
+
+        IRBlock success = body.blockContaining(consumer, 0);
+        Pattern memory = Pattern.compile("^(?:store (?:atomic i32|<(\\d+) x i32>) .+|"
+                + LLVM_LOCAL_NAME + " = (load) atomic i32)" + pointer);
+        List<Slot> replay = new ArrayList<>();
+        List<String> accesses = new ArrayList<>();
+        for (String line : success.lines()) {
+            if (line.contains(consumer)) {
+                accesses.add("consumer");
+                continue;
+            }
+            Matcher match = memory.matcher(line.stripLeading());
+            if (!match.find()) {
+                continue;
+            }
+
+            String address = match.group(3);
+            if (bases.containsKey(address)) {
+                Asserts.assertNull(match.group(1), success.method + ": scalar indexed access");
+                Asserts.assertEquals(replay.size(), 4, success.method + ": replay before indexed access");
+                Asserts.assertEquals(slots.get(bases.get(address)), replay.getFirst(),
+                        success.method + ": indexed access uses the replayed array");
+                accesses.add(match.group(2) == null ? "indexed store" : "load");
+                continue;
+            }
+
+            Slot start = slots.get(address);
+            Asserts.assertNotNull(start, success.method + ": replay address " + address);
+            if (match.group(2) != null) {
+                // With scalar replay the checksum can reload slots after the indexed write.
+                Asserts.assertTrue(!accesses.isEmpty() && accesses.getLast().equals("indexed store")
+                                && replay.contains(start),
+                        success.method + ": checksum reload of a replayed slot after indexed write");
+                continue;
+            }
+            int lanes = match.group(1) == null ? 1 : Integer.parseInt(match.group(1));
+            Asserts.assertTrue(lanes > 0 && lanes <= 4, success.method + ": replay store width");
+            for (int i = 0; i < lanes; i++) {
+                replay.add(new Slot(start.array(), start.offset() + i * Integer.BYTES));
+            }
+        }
+        Asserts.assertEquals(replay.size(), 4, success.method + ": replayed elements");
+        Slot base = replay.getFirst();
+        for (int i = 1; i < replay.size(); i++) {
+            Asserts.assertEquals(replay.get(i), new Slot(base.array(), base.offset() + i * Integer.BYTES),
+                    success.method + ": contiguous replay at element " + i);
+        }
+        List<String> expected = new ArrayList<>();
+        if (read) {
+            expected.add("load");
+        }
+        if (write) {
+            expected.add("indexed store");
+        }
+        expected.add("consumer");
+        Asserts.assertEquals(accesses, expected, success.method + ": array replay and indexed access");
     }
 
     /** One labeled LLVM basic block with occurrence-aware assertions. */

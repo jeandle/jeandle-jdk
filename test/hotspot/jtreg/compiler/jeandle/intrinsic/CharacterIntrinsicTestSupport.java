@@ -34,6 +34,8 @@ final class CharacterIntrinsicTestSupport {
         if (Boolean.getBoolean("test.disableEncodingIntrinsics")) {
             options.add(0, "-XX:-SpecialEncodeISOArray");
         }
+        // The interpreter reference also queries this diagnostic flag via MXBean.
+        options.add(0, "-XX:+UnlockDiagnosticVMOptions");
     }
 
     static boolean reportEncodingSupport() {

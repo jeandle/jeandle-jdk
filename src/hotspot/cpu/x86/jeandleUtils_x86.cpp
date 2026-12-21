@@ -50,6 +50,7 @@ void apply_vm_flag_feature_overrides(llvm::SubtargetFeatures& features) {
     features.AddFeature("sse4.2", false);
   }
 
+  // TODO: Honor MaxVectorSize in Jeandle auto-vectorization, including interleaved accesses.
   if (UseAVX < 1) {
     features.AddFeature("avx", false);
   }

@@ -90,14 +90,16 @@ public class TestClonePublication {
             raw.checkPattern("\"jeandle.copy.kind\"=\"clone-instance\"");
             raw.checkNotPattern("call.*@jeandle\\.membar_storestore");
             FileCheck optimized = new FileCheck(dump.toString(), holder.getDeclaredMethod("copy"), true);
-            // Both the small and the twelve-field class fold their payload
-            // into per-field loads: the copy fold carries field state with
-            // no instance field-count bound (Graal parity), so a large
-            // class no longer keeps the bulk copy by size.
+            // Count fields rather than instructions, since adjacent payload
+            // stores can form vector stores of target-dependent widths.
             int fields = holder == Scalar.class ? 1 : 12;
-            for (int field = 0; field < fields; field++) {
-                optimized.checkPattern("store atomic i32 %pea\\.copy\\.elem");
+            int stored = 0;
+            while (stored < fields) {
+                var store = optimized.checkPatternAndMatch("store (?:atomic i32 %pea\\.copy\\.elem[^,]*"
+                        + "|<([0-9]+) x i32> %[^,]+), ptr addrspace\\(1\\) %pea\\.matslot");
+                stored += store.group(1) == null ? 1 : Integer.parseInt(store.group(1));
             }
+            Asserts.assertEquals(stored, fields, "clone payload field count");
             // Publication ordering must cover the final payload write.
             optimized.checkPattern(Platform.isAArch64()
                     ? "call void @llvm\\.aarch64\\.dmb\\(i32 10\\)"
