@@ -49,8 +49,8 @@ public class TestClassQueryOptimizations {
         Path log = dumps.resolve("compilation.xml");
         List<String> command = new ArrayList<>(List.of("-Xbatch", "-XX:-TieredCompilation",
                 "-XX:-UseOnStackReplacement", "-XX:CompileThreshold=100",
-                "-XX:+UseJeandleCompiler", "-XX:+InlineClassNatives",
-                "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation", "-XX:LogFile=" + log,
+                "-XX:+UseJeandleCompiler", "-XX:+UnlockDiagnosticVMOptions",
+                "-XX:+InlineClassNatives", "-XX:+LogCompilation", "-XX:LogFile=" + log,
                 "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dumps));
         for (String method : TARGETS) {
             command.add("-XX:CompileCommand=compileonly," + TestClassQueryOptimizations.class.getName() + "::" + method);

@@ -35,10 +35,17 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import jdk.test.lib.Asserts;
 import jdk.test.whitebox.WhiteBox;
+import jdk.test.whitebox.code.NMethod;
 
-final class CheckLoopShape {
+public final class CheckLoopShape {
     private static final Pattern LABEL = Pattern.compile("^([a-zA-Z0-9_.$-]+):");
     private static final Pattern EDGE = Pattern.compile("label %([a-zA-Z0-9_.$-]+)");
+    private static final Pattern VECTOR_OOP = Pattern.compile(
+            "<(?:vscale x )?\\d+ x ptr addrspace\\([13]\\)>|@llvm\\.(?:masked|vp)\\.(?:gather|scatter)\\.");
+
+    public static void assertNoVectorOops(String ir, String name) {
+        Asserts.assertFalse(VECTOR_OOP.matcher(ir).find(), "Unexpected vector of heap pointers in " + name);
+    }
 
     private static Set<String> reachable(String start, String stop, Map<String, List<String>> edges) {
         Set<String> visited = new HashSet<>();
@@ -92,7 +99,14 @@ final class CheckLoopShape {
         return result;
     }
 
-    static String ordinaryRoot(Method method) throws Exception {
+    public static int jeandleCompileId(Method method) {
+        NMethod code = NMethod.get(method, false);
+        Asserts.assertNotNull(code, "Missing compilation for " + method);
+        Asserts.assertTrue("jeandle".equalsIgnoreCase(code.compiler), method.toString());
+        return code.compile_id;
+    }
+
+    public static String ordinaryRoot(Method method) throws Exception {
         return root(method, false, true);
     }
 

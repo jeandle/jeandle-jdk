@@ -41,9 +41,10 @@ void apply_vm_flag_feature_overrides(llvm::SubtargetFeatures& features) {
   features.AddFeature("zca", false);
   features.AddFeature("zcd", false);
   features.AddFeature("zcf", false);
-  if (!UseRVV) {
-    features.AddFeature("v", false);
-  }
+  // RVV spills can add a runtime-sized area that LLVM's .stack_sizes omits.
+  // HotSpot needs a fixed frame size. Disable the common dependency of V and
+  // all Zve subsets for LLVM only, leaving UseRVV intact for HotSpot stubs.
+  features.AddFeature("zvl32b", false);
   if (!UseZba) {
     features.AddFeature("zba", false);
   }

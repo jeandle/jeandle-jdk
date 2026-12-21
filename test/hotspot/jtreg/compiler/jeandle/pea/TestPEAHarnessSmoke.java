@@ -676,18 +676,44 @@ public class TestPEAHarnessSmoke {
                 call void @__llvm_deoptimize(i32 -139, i32 -26) [ "deopt"(i64 1, i32 26, i32 26) ]
                 unreachable
                 success:
-                store atomic i32 0, ptr %a unordered, align 4
-                store atomic i32 1, ptr %b unordered, align 4
-                store atomic i32 2, ptr %c unordered, align 4
-                store atomic i32 3, ptr %d unordered, align 4
-                %old = load atomic i32, ptr %p unordered, align 4
-                store atomic i32 %old, ptr %q unordered, align 4
+                %a = getelementptr inbounds nuw i8, ptr addrspace(1) %array, i64 16
+                %b = getelementptr inbounds nuw i8, ptr addrspace(1) %array, i64 20
+                %c = getelementptr inbounds nuw i8, ptr addrspace(1) %array, i64 24
+                %d = getelementptr inbounds nuw i8, ptr addrspace(1) %array, i64 28
+                %p = getelementptr inbounds nuw i32, ptr addrspace(1) %a, i64 %i
+                %q = getelementptr inbounds nuw i32, ptr addrspace(1) %a, i64 %j
+                store atomic i32 0, ptr addrspace(1) %a unordered, align 4
+                store atomic i32 1, ptr addrspace(1) %b unordered, align 4
+                store atomic i32 2, ptr addrspace(1) %c unordered, align 4
+                store atomic i32 3, ptr addrspace(1) %d unordered, align 4
+                %old = load atomic i32, ptr addrspace(1) %p unordered, align 4
+                store atomic i32 %old, ptr addrspace(1) %q unordered, align 4
                 call void @consume()
                 ret void
                 """;
         PEATestUtils.assertMergedIntArrayBounds(bodyWithInstructions(id, valid.split("\n")), "@consume");
-        for (String invalid : List.of(valid.replace("%1", "%10"), valid.replace("%pair, 4", "%pair, 40"))) {
-            expectAssertionFailure("trailing digits in merged bounds guard",
+        String packedStore = "store <4 x i32> zeroinitializer, ptr addrspace(1) %a, align 4";
+        String packed = valid.substring(0, valid.indexOf("store atomic"))
+                + packedStore + "\n" + valid.substring(valid.indexOf("%old ="));
+        PEATestUtils.assertMergedIntArrayBounds(bodyWithInstructions(id, packed.split("\n")), "@consume");
+        String firstHalf = packedStore.replace("<4 x i32>", "<2 x i32>");
+        String split = packed.replace(packedStore, firstHalf + "\n" + firstHalf.replace("%a,", "%c,"));
+        PEATestUtils.assertMergedIntArrayBounds(bodyWithInstructions(id, split.split("\n")), "@consume");
+        String indexed = "store atomic i32 %old, ptr addrspace(1) %q unordered, align 4";
+        String reload = "%checkValue = load atomic i32, ptr addrspace(1) %b unordered, align 4";
+        String scalar = valid.replace(indexed, indexed + "\n" + reload);
+        PEATestUtils.assertMergedIntArrayBounds(bodyWithInstructions(id, scalar.split("\n")), "@consume");
+        String reordered = packed.replace(indexed + "\n", "").replace(packedStore, indexed + "\n" + packedStore);
+        for (String invalid : List.of(valid.replace("%1", "%10"), valid.replace("%pair, 4", "%pair, 40"),
+                reordered, packed.replace("<4 x i32>", "<2 x i32>"),
+                packed.replace("%a, align 4", "%unrelated, align 4"),
+                valid.replace(indexed, reload + "\n" + indexed),
+                scalar.replace("%array, i64 20", "%other, i64 20"),
+                packed.replace("%a, i64 %j", "%b, i64 %j"),
+                split.replace("%c, align 4", "%a, align 4"),
+                split.replace("%array, i64 24", "%other, i64 24"),
+                packed.replace("failure:\n", "failure:\nstore <4 x i32> zeroinitializer, ptr %a\n"))) {
+            expectAssertionFailure("invalid merged bounds guard or replay",
                     () -> PEATestUtils.assertMergedIntArrayBounds(
                             bodyWithInstructions(id, invalid.split("\n")), "@consume"));
         }

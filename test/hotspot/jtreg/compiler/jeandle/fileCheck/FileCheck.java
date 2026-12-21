@@ -168,20 +168,22 @@ public class FileCheck {
         Asserts.assertFalse(found, "File check not: " + content);
     }
 
-    // Check whether the pattern is in the file.
     public void checkPattern(String content) {
+        checkPatternAndMatch(content);
+    }
+
+    // Advance past the next matching line and expose its capture groups.
+    public Matcher checkPatternAndMatch(String content) {
+        Matcher matcher = Pattern.compile(content.trim()).matcher("");
         boolean found = false;
-        content = content.trim();
-        Pattern pattern = Pattern.compile(content);
         while (this.lineIndex < lines.size()) {
-            if (pattern.matcher(lines.get(this.lineIndex)).find()) {
+            if (matcher.reset(lines.get(this.lineIndex++)).find()) {
                 found = true;
-                this.lineIndex++;
                 break;
             }
-            this.lineIndex++;
         }
         Asserts.assertTrue(found, "File check: " + content);
+        return matcher;
     }
 
     // Search the whole file without changing the ordered-check cursor.
