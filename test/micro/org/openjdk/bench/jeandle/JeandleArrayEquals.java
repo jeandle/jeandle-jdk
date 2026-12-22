@@ -177,21 +177,21 @@ public class JeandleArrayEquals {
 
     /**
      * Arrays allocated, filled and compared inside the benchmark method, so
-     * PEA (and C2's escape analysis) see the whole lifetime. Each size arm
-     * uses a constant length, which scalar replacement requires; the first
-     * element comes from a state field so the comparison is not a
-     * compile-time constant. {@code escapedByteEqual} publishes one array
-     * through the blackhole before comparing, which is the unchanged
-     * allocate-and-memcmp path.
+     * PEA (and C2's escape analysis) see the whole lifetime. Every method
+     * uses one literal length, which scalar replacement requires (a
+     * {@code @Param} length would force a merge of distinct allocations),
+     * and takes the first element from a local read of a state field once,
+     * so both arrays share that SSA value and the comparison is not a
+     * compile-time constant. {@code escapedByteEqual*} has the same shape
+     * but publishes one array through the blackhole before comparing: the
+     * unchanged allocate-and-memcmp path, and the control for the local
+     * variants.
      */
     @State(Scope.Thread)
     @Warmup(iterations = 5, time = 1)
     @Measurement(iterations = 5, time = 1)
     @Fork(value = 3)
     public static class LocalArrays {
-
-        @Param({"4", "16", "64"})
-        int size;
 
         int seed;
 
@@ -201,102 +201,122 @@ public class JeandleArrayEquals {
         }
 
         @Benchmark
-        public boolean localByteEqual() {
-            byte[] a, b;
-            switch (size) {
-                case 4:
-                    a = new byte[] {(byte) seed, 2, 3, 4};
-                    b = new byte[] {(byte) seed, 2, 3, 4};
-                    break;
-                case 16:
-                    a = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-                    b = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-                    break;
-                default:
-                    a = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
-                    b = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
-                    break;
-            }
+        public boolean localByteEqual4() {
+            byte s = (byte) seed;
+            byte[] a = new byte[] {s, 2, 3, 4};
+            byte[] b = new byte[] {s, 2, 3, 4};
             return Arrays.equals(a, b);
         }
 
         @Benchmark
-        public boolean localByteDifferLast() {
-            byte[] a, b;
-            switch (size) {
-                case 4:
-                    a = new byte[] {(byte) seed, 2, 3, 4};
-                    b = new byte[] {(byte) seed, 2, 3, (byte) (4 ^ 1)};
-                    break;
-                case 16:
-                    a = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-                    b = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, (byte) (16 ^ 1)};
-                    break;
-                default:
-                    a = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
-                    b = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, (byte) (64 ^ 1)};
-                    break;
-            }
+        public boolean localByteDifferLast4() {
+            byte s = (byte) seed;
+            byte[] a = new byte[] {s, 2, 3, 4};
+            byte[] b = new byte[] {s, 2, 3, (byte) (4 ^ 1)};
             return Arrays.equals(a, b);
         }
 
         @Benchmark
-        public boolean localCharEqual() {
-            char[] a, b;
-            switch (size) {
-                case 4:
-                    a = new char[] {(char) seed, 'a', 'b', 'z'};
-                    b = new char[] {(char) seed, 'a', 'b', 'z'};
-                    break;
-                case 16:
-                    a = new char[] {(char) seed, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'z'};
-                    b = new char[] {(char) seed, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'z'};
-                    break;
-                default:
-                    a = new char[] {(char) seed, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'z'};
-                    b = new char[] {(char) seed, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'z'};
-                    break;
-            }
+        public boolean localCharEqual4() {
+            char s = (char) seed;
+            char[] a = new char[] {s, 'a', 'b', 'z'};
+            char[] b = new char[] {s, 'a', 'b', 'z'};
             return Arrays.equals(a, b);
         }
 
         @Benchmark
-        public boolean localCharDifferLast() {
-            char[] a, b;
-            switch (size) {
-                case 4:
-                    a = new char[] {(char) seed, 'a', 'b', 'z'};
-                    b = new char[] {(char) seed, 'a', 'b', (char) ('z' ^ 1)};
-                    break;
-                case 16:
-                    a = new char[] {(char) seed, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'z'};
-                    b = new char[] {(char) seed, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', (char) ('z' ^ 1)};
-                    break;
-                default:
-                    a = new char[] {(char) seed, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'z'};
-                    b = new char[] {(char) seed, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', (char) ('z' ^ 1)};
-                    break;
-            }
+        public boolean localCharDifferLast4() {
+            char s = (char) seed;
+            char[] a = new char[] {s, 'a', 'b', 'z'};
+            char[] b = new char[] {s, 'a', 'b', (char) ('z' ^ 1)};
             return Arrays.equals(a, b);
         }
 
         @Benchmark
-        public boolean escapedByteEqual(Blackhole bh) {
-            byte[] a, b;
-            switch (size) {
-                case 4:
-                    a = new byte[] {(byte) seed, 2, 3, 4};
-                    b = new byte[] {(byte) seed, 2, 3, 4};
-                    break;
-                case 16:
-                    a = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-                    b = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-                    break;
-                default:
-                    a = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
-                    b = new byte[] {(byte) seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
-                    break;
-            }
+        public boolean escapedByteEqual4(Blackhole bh) {
+            byte s = (byte) seed;
+            byte[] a = new byte[] {s, 2, 3, 4};
+            byte[] b = new byte[] {s, 2, 3, 4};
+            bh.consume(a);
+            return Arrays.equals(a, b);
+        }
+        @Benchmark
+        public boolean localByteEqual16() {
+            byte s = (byte) seed;
+            byte[] a = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            byte[] b = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean localByteDifferLast16() {
+            byte s = (byte) seed;
+            byte[] a = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            byte[] b = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, (byte) (16 ^ 1)};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean localCharEqual16() {
+            char s = (char) seed;
+            char[] a = new char[] {s, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'z'};
+            char[] b = new char[] {s, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'z'};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean localCharDifferLast16() {
+            char s = (char) seed;
+            char[] a = new char[] {s, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'z'};
+            char[] b = new char[] {s, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', (char) ('z' ^ 1)};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean escapedByteEqual16(Blackhole bh) {
+            byte s = (byte) seed;
+            byte[] a = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            byte[] b = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            bh.consume(a);
+            return Arrays.equals(a, b);
+        }
+        @Benchmark
+        public boolean localByteEqual64() {
+            byte s = (byte) seed;
+            byte[] a = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
+            byte[] b = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean localByteDifferLast64() {
+            byte s = (byte) seed;
+            byte[] a = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
+            byte[] b = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, (byte) (64 ^ 1)};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean localCharEqual64() {
+            char s = (char) seed;
+            char[] a = new char[] {s, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'z'};
+            char[] b = new char[] {s, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'z'};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean localCharDifferLast64() {
+            char s = (char) seed;
+            char[] a = new char[] {s, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'z'};
+            char[] b = new char[] {s, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', (char) ('z' ^ 1)};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean escapedByteEqual64(Blackhole bh) {
+            byte s = (byte) seed;
+            byte[] a = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
+            byte[] b = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
             bh.consume(a);
             return Arrays.equals(a, b);
         }
