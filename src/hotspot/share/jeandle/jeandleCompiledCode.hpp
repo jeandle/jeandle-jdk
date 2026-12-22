@@ -362,7 +362,8 @@ class JeandleCompiledCode : public StackObj {
   void fill_one_scope_value(const StackMapParser& stackmaps, const DeoptValueEncoding& encode,
                             const StackMapParser::LocationAccessor& location, GrowableArray<ScopeValue*>* array);
   void fill_one_monitor_value(const StackMapParser& stackmaps, const DeoptValueEncoding& encode, const StackMapParser::LocationAccessor& object,
-                              const StackMapParser::LocationAccessor& lock, GrowableArray<MonitorValue*>* array);
+                              const StackMapParser::LocationAccessor& lock, GrowableArray<MonitorValue*>* array,
+                              bool eliminated);
 
   void build_exception_handler_table();
   bool pd_build_exception_handler_table();

@@ -96,6 +96,9 @@
   product(bool, JeandleEliminateLocks, true,                                \
           "Enable lock elimination in Jeandle PEA")                         \
                                                                             \
+  product(bool, JeandleLockCoarsening, true,                                \
+          "Coarsen adjacent balanced monitor regions in Jeandle")           \
+                                                                            \
   product(uintx, JeandleLoopStripMiningIter, 0,                             \
           "Poll interval for strip-mined loops. Zero disables fixed "       \
           "intervals but allows int counted loop poll elimination and "     \
