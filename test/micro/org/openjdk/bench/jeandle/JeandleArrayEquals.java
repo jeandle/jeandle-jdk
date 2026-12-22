@@ -187,6 +187,11 @@ public class JeandleArrayEquals {
      * unchanged allocate-and-memcmp path, and the control for the local
      * variants.
      */
+    // A nested benchmark class is a class of its own to JMH: the enclosing
+    // class's mode and time unit do not carry over, so they are restated
+    // here to keep every result in the file in ns/op.
+    @BenchmarkMode(Mode.AverageTime)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
     @State(Scope.Thread)
     @Warmup(iterations = 5, time = 1)
     @Measurement(iterations = 5, time = 1)
