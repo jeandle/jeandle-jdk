@@ -358,6 +358,7 @@ public class TestPEAStressAndConservativeFallback {
 
         public static class Node {
             int value;
+            double zero;
             Node left;
             Node right;
             Object external;
@@ -609,9 +610,14 @@ public class TestPEAStressAndConservativeFallback {
 
         public static int laterRoundConvergence(int value) {
             Node guard = new Node(0);
+            guard.zero = 0.0;
             Node candidate = new Node(value);
             candidate.right = guard;
-            if (guard.value != 0) {
+            // The guard is a floating-point comparison, which the analyzer
+            // does not constant-fold: only the cleanup after the first
+            // transform removes the escape arm, so the candidate needs a
+            // later round.
+            if (guard.zero != 0.0) {
                 deadEscape(candidate);
             }
             return candidate.value + (candidate.right == guard ? 1 : 0);
