@@ -102,10 +102,22 @@ public class TestPEAStringEquals {
         after.assertAbsent("poison");
         Asserts.assertTrue(report.maxNeverEscapes() >= 6,
                 target + ": all six objects NeverEscape in some round");
-        Asserts.assertTrue(report.effects("ReplaceCall").size() >= 3,
-                target + ": two compress results and the comparison folded by ReplaceCall effects");
+        // Bind each fold to its callee: the two compress results and the
+        // comparison are each replaced exactly once across the rounds, and no
+        // arraylength or null-check replacement counts for them.
+        Asserts.assertEquals(replaceCallCount(report, "jeandle.string_compress"), 2L,
+                target + ": both compress results fold by ReplaceCall effects");
+        Asserts.assertEquals(replaceCallCount(report, "jeandle.string_equals"), 1L,
+                target + ": the comparison folds by a ReplaceCall effect");
         report.assertFinalTransformIdle();
         assertVerifierShape(run, report, target);
+    }
+
+    /** ReplaceCall effects over the whole report whose target calls {@code callee}. */
+    private static long replaceCallCount(PEATestUtils.PEAReport report, String callee) {
+        return report.rounds().stream()
+                .mapToLong(round -> round.effectCount("ReplaceCall", callee))
+                .sum();
     }
 
     private static void assertVerifierShape(PEATestUtils.RunResult run,

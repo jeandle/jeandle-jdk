@@ -33,6 +33,9 @@
 package compiler.jeandle.pea;
 
 import java.lang.reflect.Method;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import jdk.test.lib.Asserts;
 
@@ -74,6 +77,7 @@ public class TestPEAGuardComparisonFoldsInRound {
         Asserts.assertEquals(before.peaAllocCount(), 2,
                 target + ": guard and candidate allocations before PEA");
         before.assertPresent("icmp eq i32");
+        assertDeadArmMergeReachesSafepoint(before, escape);
         Asserts.assertEquals(report.round(0).effectCount("ReplaceLoad", "icmp eq i32"),
                 1L, target + ": the guard comparison is replaced by a constant");
         Asserts.assertEquals(report.round(0).effectCount("Materialize"),
@@ -99,6 +103,66 @@ public class TestPEAGuardComparisonFoldsInRound {
             PEATestUtils.assertStructuralSoundness(round.after(),
                     target + ": round " + round.iteration() + " after");
         }
+    }
+
+    /**
+     * Pins the shape the final deopt audit is exercised on: the escape arm's
+     * continuation is where the merged values are computed (the candidate's
+     * field and the comparison of its reference against the guard), the merge
+     * block joins them with the live arm's values through two PHIs, and the
+     * surviving safepoint's deopt bundle references their sum. Once the
+     * comparison folds and the escape arm dies, the audit must skip those
+     * PHI inputs over the dead edge to accept the bundle.
+     */
+    private static void assertDeadArmMergeReachesSafepoint(
+            PEATestUtils.IRBody before, Method escape) {
+        PEATestUtils.IRBlock escapeBlock = before.blockContaining(
+                PEATestUtils.MethodId.of(escape).llvmFunctionName(), 0);
+        // The escape call's normal edge (not its unwind edge) leads to the
+        // continuation block where the merged values are computed.
+        Pattern normalEdge = Pattern.compile("to label (%\\S+) unwind label");
+        String edgeBlock = null;
+        for (String line : escapeBlock.lines()) {
+            Matcher match = normalEdge.matcher(line);
+            if (match.find()) {
+                Asserts.assertNull(edgeBlock, "one normal edge of the escape call");
+                edgeBlock = match.group(1);
+            }
+        }
+        Asserts.assertNotNull(edgeBlock, "the escape call has a normal edge");
+        String edgeLabel = edgeBlock.startsWith("%") ? edgeBlock.substring(1) : edgeBlock;
+        String solePredecessor = "preds = %" + escapeBlock.label();
+        Asserts.assertTrue(before.blockByLabel(edgeLabel).lines().get(0).endsWith(solePredecessor),
+                "the escape arm's continuation has the escape block as its only predecessor");
+        PEATestUtils.IRBlock edge = before.blockByLabel(edgeLabel);
+        edge.assertPresent("load atomic i32");
+        edge.assertPresent("load atomic ptr addrspace(1)");
+        edge.assertPresent("icmp eq ptr addrspace(1)");
+
+        PEATestUtils.IRBlock merge = before.blockByLabel(edge.unconditionalBranchTarget());
+        Pattern incoming = Pattern.compile(
+                "^\\s*(%\\S+) = phi i32 \\[ %\\S+, %" + Pattern.quote(edgeLabel) + " \\]");
+        List<String> merged = merge.lines().stream()
+                .map(incoming::matcher).filter(Matcher::find)
+                .map(match -> match.group(1)).toList();
+        Asserts.assertEquals(merged.size(), 2,
+                "the candidate's field and the reference comparison merge over the escape arm");
+        Pattern sum = Pattern.compile("^\\s*(%\\S+) = add i32 (%\\S+), (%\\S+)$");
+        String sumName = null;
+        for (String line : merge.lines()) {
+            Matcher match = sum.matcher(line);
+            if (match.matches() && merged.contains(match.group(2))
+                    && merged.contains(match.group(3))) {
+                sumName = match.group(1);
+                break;
+            }
+        }
+        Asserts.assertNotNull(sumName, "the merged values are summed in the merge block");
+        String referenced = "i32 " + sumName + ",";
+        Asserts.assertTrue(merge.lines().stream().anyMatch(line ->
+                line.contains("@jeandle.safepoint_poll() [ \"deopt\"(")
+                        && line.contains(referenced)),
+                "the surviving safepoint's deopt bundle references the merged sum");
     }
 
     public static class TestWrapper {

@@ -94,12 +94,21 @@ public class TestPEAArrayEquals {
         after.assertAbsent("poison");
         Asserts.assertTrue(report.maxNeverEscapes() >= 2,
                 target + ": both arrays NeverEscape in some round");
-        if (expectReplaceCall) {
-            Asserts.assertTrue(report.effects("ReplaceCall").size() >= 1,
-                    target + ": memcmp folded by a ReplaceCall effect");
-        }
+        // Bind the fold to its callee: the comparison is replaced exactly once
+        // by PEA (a length mismatch resolved before PEA leaves no memcmp to
+        // fold), and no arraylength or null-check replacement counts for it.
+        Asserts.assertEquals(replaceCallCount(report, "jeandle.memcmp"),
+                expectReplaceCall ? 1L : 0L,
+                target + ": jeandle.memcmp folds by a ReplaceCall effect");
         report.assertFinalTransformIdle();
         assertVerifierShape(run, report, target);
+    }
+
+    /** ReplaceCall effects over the whole report whose target calls {@code callee}. */
+    private static long replaceCallCount(PEATestUtils.PEAReport report, String callee) {
+        return report.rounds().stream()
+                .mapToLong(round -> round.effectCount("ReplaceCall", callee))
+                .sum();
     }
 
     private static void assertConservative(PEATestUtils.RunResult run, Method target)

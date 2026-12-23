@@ -72,8 +72,12 @@ public class TestPEAArrayStoreCheckGuardedValue {
         after.assertAbsent("poison");
         Asserts.assertTrue(report.maxNeverEscapes() >= 1,
                 target + ": array NeverEscape in some round");
-        Asserts.assertTrue(report.effects("ReplaceCall").size() >= 1,
-                target + ": store check folded by a ReplaceCall effect");
+        // Bind the fold to its callee: only the store check's own replacement
+        // counts, not any arraylength or null-check replacement in the plan.
+        Asserts.assertEquals(report.rounds().stream()
+                        .mapToLong(round -> round.effectCount("ReplaceCall",
+                                "jeandle.array_store_check")).sum(),
+                1L, target + ": store check folded by a ReplaceCall effect");
         report.assertFinalTransformIdle();
         assertVerifierShape(run, report, target);
     }
