@@ -53,10 +53,11 @@ public class TestPEAArrayEquals {
         Method charEqual = TestWrapper.class.getMethod("charEqual");
         Method sameCells = TestWrapper.class.getMethod("sameCells", byte.class);
         Method paramCell = TestWrapper.class.getMethod("paramCell", byte.class, byte.class);
+        Method paramCellDistinct = TestWrapper.class.getMethod("paramCellDistinct", byte.class, byte.class);
         Method lengthMismatch = TestWrapper.class.getMethod("lengthMismatch");
         Method deoptReconstruct = TestWrapper.class.getMethod("deoptReconstruct");
         Method[] allTargets = {byteEqual, byteDiffer, charEqual, sameCells,
-                paramCell, lengthMismatch, deoptReconstruct};
+                paramCell, paramCellDistinct, lengthMismatch, deoptReconstruct};
 
         PEATestUtils.behaviorRun(WRAPPER, allTargets).runPEAOnOffEquivalent();
 
@@ -72,6 +73,9 @@ public class TestPEAArrayEquals {
             // Both arrays stay virtual across the call carrying the deopt
             // state and still fold the comparison after it.
             assertFolded(run, deoptReconstruct, true);
+            // Two runtime first cells decide nothing, but the constant second
+            // cells differ, which settles the comparison as not equal.
+            assertFolded(run, paramCellDistinct, true);
             assertConservative(run, paramCell);
         }
     }
@@ -126,7 +130,7 @@ public class TestPEAArrayEquals {
     }
 
     public static class TestWrapper {
-        private static final String EXPECTED_DIGEST = "ce1a85494d3b7ce";
+        private static final String EXPECTED_DIGEST = "328a13941f7f3821";
 
         private static final Method DEOPT_TARGET = target();
 
@@ -145,6 +149,7 @@ public class TestPEAArrayEquals {
             digest = mix(digest, sameCells((byte) 5) ? 1 : 0);
             digest = mix(digest, paramCell((byte) 3, (byte) 4) ? 1 : 0);
             digest = mix(digest, paramCell((byte) 3, (byte) 3) ? 1 : 0);
+            digest = mix(digest, paramCellDistinct((byte) 3, (byte) 4) ? 1 : 0);
             digest = mix(digest, lengthMismatch() ? 1 : 0);
             digest = mix(digest, deoptReconstruct() ? 1 : 0);
 
@@ -186,6 +191,16 @@ public class TestPEAArrayEquals {
             byte[] b = new byte[4];
             a[0] = v;
             b[0] = w;
+            return Arrays.equals(a, b);
+        }
+
+        public static boolean paramCellDistinct(byte v, byte w) {
+            byte[] a = new byte[4];
+            byte[] b = new byte[4];
+            a[0] = v;
+            b[0] = w;
+            a[1] = 1;
+            b[1] = 5;
             return Arrays.equals(a, b);
         }
 
