@@ -60,6 +60,8 @@
 #include "gc/shared/gc_globals.hpp"
 #include "interpreter/interpreter.hpp"
 #include "logging/log.hpp"
+#include "memory/universe.hpp"
+#include "opto/c2_globals.hpp"
 #include "runtime/globals.hpp"
 #include "runtime/sharedRuntime.hpp"
 #include "runtime/stubRoutines.hpp"
@@ -1749,9 +1751,8 @@ void JeandleAbstractInterpreter::increment() {
   _jvm->istore(_bytecodes.get_index(), result);
 }
 
-void JeandleAbstractInterpreter::attach_branch_weights(llvm::BranchInst* br, int bci) {
-  JeandleProfile::BranchCounts counts = _profile.branch_at(bci);
-
+void JeandleAbstractInterpreter::attach_branch_weights(llvm::BranchInst* br, int bci,
+                                                       JeandleProfile::BranchCounts counts) {
   if (!_profile.is_mature() || !counts.valid) {
     return;
   }
@@ -1811,7 +1812,8 @@ void JeandleAbstractInterpreter::attach_switch_weights(llvm::SwitchInst* switch_
 // meaningful sample count, a trap history that hasn't already de-speculated this
 // bci, an available interpreter to deopt into, and -- unlike C2 -- skip OSR.
 bool JeandleAbstractInterpreter::path_is_suitable_for_unstable_if_prune(
-    int bci, JeandleProfile::BranchCounts counts) {
+    int bci, JeandleProfile::BranchCounts counts,
+    JeandleBasicBlock* taken, JeandleBasicBlock* fallthrough) {
   // The prune deopts the cold side and reinterprets; with no interpreter to
   // re-enter there is nowhere safe to land, so don't prune (matches C2).
   if (!UseInterpreter) {
@@ -1825,6 +1827,57 @@ bool JeandleAbstractInterpreter::path_is_suitable_for_unstable_if_prune(
   }
   if (!_profile.is_mature() || !counts.valid) {
     return false;
+  }
+
+  // A strict-zero profile on the first invocation is not enough evidence to
+  // prune a loop exit. Check the actual CFG successor that would be pruned,
+  // rather than treating every branch in a loop header (or every backward
+  // bytecode target) as an exit. This keeps the protection for a forward
+  // loop exit while allowing branches whose two successors remain in the
+  // loop to be optimized.
+  if (_method->interpreter_invocation_count() <= 1 &&
+      (counts.taken == 0 || counts.not_taken == 0)) {
+    constexpr int MaxCfgSearchBlocks = 256;
+    bool search_complete = true;
+    auto reaches_current = [&](JeandleBasicBlock* start) {
+      if (start == nullptr)
+        return false;
+      GrowableArray<JeandleBasicBlock*> work;
+      GrowableArray<JeandleBasicBlock*> seen;
+      work.append(start);
+      while (work.length() > 0) {
+        JeandleBasicBlock* block = work.pop();
+        if (block == _block)
+          return true;
+        if (seen.contains(block))
+          continue;
+        if (seen.length() >= MaxCfgSearchBlocks) {
+          search_complete = false;
+          return false;
+        }
+        seen.append(block);
+        for (JeandleBasicBlock* successor : block->successors()) {
+          work.append(successor);
+          if (work.length() > MaxCfgSearchBlocks) {
+            search_complete = false;
+            return false;
+          }
+        }
+      }
+      return false;
+    };
+    JeandleBasicBlock* pruned = counts.taken == 0 ? taken : fallthrough;
+    JeandleBasicBlock* retained = counts.taken == 0 ? fallthrough : taken;
+    // Exactly one successor returning to this block identifies a loop
+    // backedge paired with a real exit.  Protect either edge direction on a
+    // first invocation.  If both successors stay in the loop, this is an
+    // internal branch and unstable-if pruning remains eligible.
+    bool retained_reaches = reaches_current(retained);
+    if (!search_complete)
+      return false;
+    bool pruned_reaches = reaches_current(pruned);
+    if (!search_complete || retained_reaches != pruned_reaches)
+      return false;
   }
 
   return !too_many_traps(_method, bci, Deoptimization::Reason_unstable_if);
@@ -1863,7 +1916,8 @@ void JeandleAbstractInterpreter::do_if_branch(llvm::Value* cond, unsigned operan
   // Operands are still on the stack here so the trap deopt bundle sees the
   // pre-if state, same effect as C2's repush_if_args() without re-pushing.
   JeandleProfile::BranchCounts counts = _profile.branch_at(bci);
-  if (path_is_suitable_for_unstable_if_prune(bci, counts)) {
+  if (path_is_suitable_for_unstable_if_prune(bci, counts, taken_jbb,
+                                             fallthrough_jbb)) {
     auto emit_pruned_branch = [&](JeandleBasicBlock* hot_jbb,
                                   llvm::BasicBlock* hot_block,
                                   bool cond_true_is_hot,
@@ -1913,7 +1967,7 @@ void JeandleAbstractInterpreter::do_if_branch(llvm::Value* cond, unsigned operan
     merge_into_exception_handler(fallthrough_jbb);
   }
   llvm::BranchInst* br = _ir_builder.CreateCondBr(cond, taken_block, fallthrough_block);
-  attach_branch_weights(br, bci);
+  attach_branch_weights(br, bci, counts);
 }
 
 void JeandleAbstractInterpreter::if_zero(llvm::CmpInst::Predicate p) {
@@ -3455,9 +3509,37 @@ void JeandleAbstractInterpreter::array_store_check(llvm::Value* value, llvm::Val
   assert(value != nullptr, "value should not be null");
   assert(value->getType() == JeandleType::java2llvm(T_OBJECT, *_context), "non-object types do not require array store type checking");
 
-  llvm::CallInst* call = call_java_op("jeandle.array_store_check", {value, array_ref});
-
   int cur_bci = _bytecodes.cur_bci();
+  // As in C2's monomorphic array check, an exact Object[] accepts every
+  // reference. Prefer a single invariant class test for stores of varying
+  // values. The incoming argument is only a profitability hint: loop PHIs
+  // can still acquire other inputs, so guard the actual destination.
+  bool speculate = false;
+  if (_parse_context.is_root() && MonomorphicArrayCheck && UseTypeSpeculation &&
+      ProfileTraps && UseInterpreter &&
+      _profile.is_mature() && _loop_check_entry_for_block.contains(_block) &&
+      !llvm::isa<llvm::Constant, llvm::Argument, llvm::PHINode>(value)) {
+    llvm::Value* input = array_ref;
+    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(input); phi && phi->getNumIncomingValues() == 1) {
+      input = phi->getIncomingValue(0);
+    }
+    if (llvm::isa<llvm::Argument>(input) &&
+        llvm::jeandle::getJavaType(input, nullptr, nullptr, nullptr).Klass ==
+            reinterpret_cast<uintptr_t>(Universe::objectArrayKlassObj()) &&
+        _method->method_data()->trap_recordability_at(cur_bci) != ciMethodData::TrapRecordUnavailable &&
+        !too_many_traps(_method, cur_bci, Deoptimization::Reason_array_check)) {
+      speculate = true;
+    }
+  }
+  llvm::Value* ok;
+  if (speculate) {
+    auto* actual = call_java_op("jeandle.load_klass", {array_ref});
+    auto* klass = _ir_builder.getInt64(reinterpret_cast<uintptr_t>(Universe::objectArrayKlassObj()));
+    ok = _ir_builder.CreateICmpEQ(actual, _ir_builder.CreateIntToPtr(klass, actual->getType()));
+  } else {
+    ok = call_java_op("jeandle.array_store_check", {value, array_ref});
+  }
+
   llvm::BasicBlock* array_store_check_pass = llvm::BasicBlock::Create(*_context,
                                                                       "bci_" + std::to_string(cur_bci) + "_array_store_check_pass",
                                                                       _llvm_func);
@@ -3465,9 +3547,16 @@ void JeandleAbstractInterpreter::array_store_check(llvm::Value* value, llvm::Val
                                                                       "bci_" + std::to_string(cur_bci) + "_array_store_check_fail",
                                                                       _llvm_func);
 
-  _ir_builder.CreateCondBr(call, array_store_check_pass, array_store_check_fail);
+  _ir_builder.CreateCondBr(ok, array_store_check_pass, array_store_check_fail);
 
-  builtin_throw(Deoptimization::Reason_array_check, array_store_check_fail);
+  if (speculate) {
+    // A covariant array can accept the value. Reexecute aastore with its
+    // original stack, even when the method has a hot exception handler.
+    uncommon_trap(Deoptimization::Reason_array_check, Deoptimization::Action_maybe_recompile,
+                  array_store_check_fail);
+  } else {
+    builtin_throw(Deoptimization::Reason_array_check, array_store_check_fail);
+  }
 
   _ir_builder.SetInsertPoint(array_store_check_pass);
   _block->set_tail_llvm_block(array_store_check_pass);

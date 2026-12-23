@@ -1317,6 +1317,15 @@ void RuntimeDefinedJavaOps::define_global_variables(llvm::Module& template_modul
   define_global("AccessFlags.jvm_acc_interface",                int32_type, static_cast<uint64_t>(JVM_ACC_INTERFACE));
   define_global("AccessFlags.jvm_acc_is_hidden_class",          int32_type, static_cast<uint64_t>(JVM_ACC_IS_HIDDEN_CLASS));
 
+  // AArch64 LLVM needs NEON to preserve all 16 lanes when converting byte
+  // comparison results to a scalar mask (llvm/llvm-project#238712).
+#ifdef AARCH64
+  const bool string_vector_masks = jeandle_use_neon();
+#else
+  const bool string_vector_masks = true;
+#endif
+  define_global("VM_Version.string_vector_masks", int1_type, string_vector_masks);
+
   // Widest usable vector width for the string kernels. The kernels branch on
   // this constant so LLVM folds away the unused width at compile time.
 #ifdef X86

@@ -25,6 +25,7 @@
 #include "jeandle/jeandleAbstractInterpreter.hpp"
 #include "jeandle/jeandleIntrinsicLowering.hpp"
 #include "jeandle/jeandleRuntimeRoutine.hpp"
+#include "jeandle/jeandleUtils.hpp"
 
 #include "jeandle/__hotspotHeadersBegin__.hpp"
 #include "runtime/globals.hpp"
@@ -67,6 +68,10 @@ bool JeandleIntrinsicLowering::cpu_supports_spin_wait() {
 }
 
 uint64_t JeandleIntrinsicLowering::vectorized_mismatch_medium_path_limit() {
+  // The inline tier recovers the first mismatch from a 16-byte mask.
+  if (!jeandle_use_neon()) {
+    return 0;
+  }
   // Preserve the SVE ergonomics: ArrayOperationPartialInlineSize is
   // MaxVectorSize on SVE machines and 0 on NEON-only ones, so the medium
   // tier stays disabled there.

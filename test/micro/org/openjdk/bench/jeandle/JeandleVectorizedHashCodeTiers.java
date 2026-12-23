@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import jdk.internal.util.ArraysSupport;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.CompilerControl;
 import org.openjdk.jmh.annotations.Fork;
 import org.openjdk.jmh.annotations.Measurement;
 import org.openjdk.jmh.annotations.Mode;
@@ -115,6 +116,16 @@ public class JeandleVectorizedHashCodeTiers {
         return ArraysSupport.vectorizedHashCode(utf16, offset, length, seed, ArraysSupport.T_CHAR);
     }
     @Benchmark public int publicByte() { return Arrays.hashCode(publicBytes); }
+
+    // Model a caller that drops the hash after inlining but still needs the length.
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int discardedKernel(byte[] input) {
+        Arrays.hashCode(input);
+        return input.length;
+    }
+
+    @Benchmark public int discarded() { return discardedKernel(publicBytes); }
+
     @Benchmark public int publicInt() { return Arrays.hashCode(publicInts); }
     @Benchmark public int zeroSeedByte() {
         return ArraysSupport.vectorizedHashCode(bytes, offset, length, 0, ArraysSupport.T_BYTE);

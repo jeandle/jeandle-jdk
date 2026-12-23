@@ -70,6 +70,48 @@ public class JeandleInvariantArrayStores {
     }
 
     @State(Scope.Thread)
+    public static class ExactInput {
+        String[] array = new String[128];
+        String[] values = new String[128];
+        int sequence;
+
+        @Setup(Level.Trial)
+        public void setup() {
+            JeandleBenchmarkSupport.requireJavaBlackhole();
+            for (int i = 0; i < values.length; i++) values[i] = "s" + i;
+            JeandleBenchmarkSupport.check(exactKernel(array, 5, values[5]) == values[5]
+                    && array[5] == values[5], "exact store");
+        }
+    }
+
+    @State(Scope.Thread)
+    public static class SiblingInput {
+        @Param({"8", "4096"})
+        public int count;
+
+        int calls = 4;
+        Object[] array;
+        Integer[] source;
+        int[] numbers;
+        Object value = 42;
+
+        @Setup(Level.Trial)
+        public void setup() {
+            JeandleBenchmarkSupport.requireJavaBlackhole();
+            array = new Number[count];
+            source = new Integer[count];
+            numbers = new int[count];
+            for (int i = 0; i < count; i++) source[i] = numbers[i] = i;
+            JeandleBenchmarkSupport.check(siblingKernel(array, value, count, calls) == calls
+                    && array[count - 1] == value, "invariant store");
+            JeandleBenchmarkSupport.check(copySiblingKernel(array, source, count, calls) == calls
+                    && array[count - 1] == source[count - 1], "covariant copy");
+            JeandleBenchmarkSupport.check(rangeSiblingKernel(numbers, count, calls)
+                    == count * (count - 1) / 2 + calls, "checked sum");
+        }
+    }
+
+    @State(Scope.Thread)
     public static class RejectedInput {
         final Object[] array = new String[1];
         final Object value = new Value();
@@ -99,6 +141,63 @@ public class JeandleInvariantArrayStores {
         } catch (ArrayStoreException expected) {
             return true;
         }
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static String exactKernel(String[] array, int i, String value) {
+        array[i] = value;
+        return array[i];
+    }
+
+    // The second loop contains a real call site that must not be duplicated.
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int increment(int value) {
+        return value + 1;
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int siblingKernel(Object[] array, Object value, int count, int calls) {
+        for (int i = 0; i < count; i++) array[i] = value;
+        int result = 0;
+        for (int i = 0; i < calls; i++) result = increment(result);
+        return result;
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int copySiblingKernel(Object[] array, Integer[] source, int count, int calls) {
+        for (int i = 0; i < count; i++) array[i] = source[i];
+        int result = 0;
+        for (int i = 0; i < calls; i++) result = increment(result);
+        return result;
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int rangeSiblingKernel(int[] numbers, int count, int calls) {
+        int result = 0;
+        for (int i = 0; i < count; i++) result += numbers[i];
+        for (int i = 0; i < calls; i++) result = increment(result);
+        return result;
+    }
+
+    @Benchmark
+    public String exact(ExactInput input) {
+        int i = input.sequence++;
+        return exactKernel(input.array, i & 127, input.values[(i >>> 3) & 127]);
+    }
+
+    @Benchmark
+    public int sibling(SiblingInput input) {
+        return siblingKernel(input.array, input.value, input.count, input.calls);
+    }
+
+    @Benchmark
+    public int copySibling(SiblingInput input) {
+        return copySiblingKernel(input.array, input.source, input.count, input.calls);
+    }
+
+    @Benchmark
+    public int rangeSibling(SiblingInput input) {
+        return rangeSiblingKernel(input.numbers, input.count, input.calls);
     }
 
     @Benchmark

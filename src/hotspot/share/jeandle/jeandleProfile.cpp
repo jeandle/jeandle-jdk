@@ -53,10 +53,15 @@ uint64_t JeandleProfile::entry_count() const {
   if (!has_profile() || !is_mature()) {
     return 0;
   }
-  // CI substitutes one for missing counts. HotSpot reports count_limit
-  // when an invocation counter carries, and CI maps overflow to max_jint.
   int count = _method->interpreter_invocation_count();
-  return count > 1 && count < InvocationCounter::count_limit ? static_cast<uint64_t>(count) : 0;
+  // ciMethod substitutes one for missing counts. Require corroboration
+  // from ciMethodData, which also counts the first live invocation when
+  // backedges have triggered profiling before the first method exit.
+  if (count == 1 && _mdo->invocation_count() != 1) {
+    return 0;
+  }
+  // HotSpot reports count_limit on carry, and CI maps overflow to max_jint.
+  return count > 0 && count < InvocationCounter::count_limit ? static_cast<uint64_t>(count) : 0;
 }
 
 bool JeandleProfile::has_trap_at(int bci,

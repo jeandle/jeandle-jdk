@@ -157,6 +157,11 @@ public class TestVectorizedHashCode {
 
     // ---- wrappers (compileonly target: *::hash*) ----
 
+    static int hashDiscarded(byte[] a) {
+        Arrays.hashCode(a);
+        return a.length;
+    }
+
     static int hashArraysByte(byte[] a) { return Arrays.hashCode(a); }
     static int hashArraysShort(short[] a) { return Arrays.hashCode(a); }
     static int hashArraysChar(char[] a) { return Arrays.hashCode(a); }
@@ -538,6 +543,7 @@ public class TestVectorizedHashCode {
             h ^= hashIntDyn(intData, 3, length, i);
             dynamicType = (i & 1) == 0 ? ArraysSupport.T_BYTE : ArraysSupport.T_BOOLEAN;
             h ^= hashDynamicType(byteData, 3, length, i);
+            expect(byteData.length, hashDiscarded(byteData), "unused byte hash");
             h ^= hashArraysByte(byteData) ^ hashArraysShort(shortData);
             h ^= hashArraysChar(charData) ^ hashArraysInt(intData);
             h ^= hashFreshDynamicRange(i * 0x9e3779b9, i % 9, 8 - i % 9, i);
@@ -676,6 +682,11 @@ public class TestVectorizedHashCode {
                                      .anyMatch(TestVectorizedHashCode::dumpCallsOp);
             if (!foundOpCall) {
                 throw new AssertionError("compiled IR does not call jeandle.vectorized_hashcode");
+            }
+        }
+        for (java.nio.file.Path dump : requireDumps(dumpsA, "hashDiscarded")) {
+            if (callsHashStub(dumpText(dump), "byte")) {
+                throw new AssertionError("unused hash still calls a stub: " + dump);
             }
         }
         for (String type : new String[]{"Byte", "Boolean", "Short", "Char", "Utf16", "Int"}) {
