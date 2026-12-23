@@ -68,9 +68,9 @@ import java.util.concurrent.TimeUnit;
  * dominates. char[] doubles the byte length. Quick runs can subset with
  * {@code -p size=80} / {@code -f 1}.
  *
- * Note: with Jeandle's default flags, PEA disables compressed oops, so the
- * two configurations do not have identical heap encodings. Array payload
- * offsets are unaffected, which keeps the memcmp loop itself comparable.
+ * Both compilers run with the same compressed-oop setting: Jeandle keeps
+ * {@code UseCompressedOops} as configured and adds a narrow-oop address
+ * space to its data layout accordingly.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -324,6 +324,98 @@ public class JeandleArrayEquals {
             byte[] b = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
             bh.consume(a);
             return Arrays.equals(a, b);
+        }
+
+        // The first cells hold two different runtime bytes, so nothing is
+        // provable there; the last cells are distinct constants, which decides
+        // the comparison as "not equal" on its own.
+        @Benchmark
+        public boolean localByteDifferAfterUnknown4() {
+            byte s = (byte) seed;
+            byte t = (byte) (seed + 1);
+            byte[] a = new byte[] {s, 2, 3, 4};
+            byte[] b = new byte[] {t, 2, 3, 5};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean localByteDifferAfterUnknown16() {
+            byte s = (byte) seed;
+            byte t = (byte) (seed + 1);
+            byte[] a = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            byte[] b = new byte[] {t, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean localByteDifferAfterUnknown64() {
+            byte s = (byte) seed;
+            byte t = (byte) (seed + 1);
+            byte[] a = new byte[] {s, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
+            byte[] b = new byte[] {t, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 65};
+            return Arrays.equals(a, b);
+        }
+
+        @Benchmark
+        public boolean escapedByteDifferAfterUnknown4(Blackhole bh) {
+            byte s = (byte) seed;
+            byte t = (byte) (seed + 1);
+            byte[] a = new byte[] {s, 2, 3, 4};
+            byte[] b = new byte[] {t, 2, 3, 5};
+            bh.consume(a);
+            return Arrays.equals(a, b);
+        }
+    }
+
+    /**
+     * {@code String.equals} over two Strings built from 20-char Latin-1
+     * {@code char[]} literals inside the benchmark method. The value arrays
+     * exceed the former 16-cell scalar limit of the PEA string folds, and the
+     * comparison goes through the inlined compressing constructor and the
+     * {@code _equalsL} intrinsic rather than {@code Arrays.equals}. The
+     * {@code escaped*} twin publishes one String first and keeps the
+     * allocate-and-compare path as the control.
+     */
+    @BenchmarkMode(Mode.AverageTime)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
+    @State(Scope.Thread)
+    @Warmup(iterations = 5, time = 1)
+    @Measurement(iterations = 5, time = 1)
+    @Fork(value = 3)
+    public static class LocalStrings {
+
+        @Benchmark
+        public boolean localStringEqual20() {
+            String a = new String(new char[] {
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
+                'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't'});
+            String b = new String(new char[] {
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
+                'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't'});
+            return a.equals(b);
+        }
+
+        @Benchmark
+        public boolean localStringDifferLast20() {
+            String a = new String(new char[] {
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
+                'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't'});
+            String b = new String(new char[] {
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
+                'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 'u'});
+            return a.equals(b);
+        }
+
+        @Benchmark
+        public boolean escapedStringEqual20(Blackhole bh) {
+            String a = new String(new char[] {
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
+                'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't'});
+            String b = new String(new char[] {
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
+                'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't'});
+            bh.consume(a);
+            return a.equals(b);
         }
     }
 }
