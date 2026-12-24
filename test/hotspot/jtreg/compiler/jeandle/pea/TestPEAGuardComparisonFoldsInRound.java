@@ -136,7 +136,7 @@ public class TestPEAGuardComparisonFoldsInRound {
                 "the escape arm's continuation has the escape block as its only predecessor");
         PEATestUtils.IRBlock edge = before.blockByLabel(edgeLabel);
         edge.assertPresent("load atomic i32");
-        edge.assertPresent("load atomic ptr addrspace(1)");
+        edge.assertPresent(PEATestUtils.referenceLoad());
         edge.assertPresent("icmp eq ptr addrspace(1)");
 
         PEATestUtils.IRBlock merge = before.blockByLabel(edge.unconditionalBranchTarget());
