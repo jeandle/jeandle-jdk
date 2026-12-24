@@ -305,6 +305,7 @@ public class TestPartiallyEscapesMaterializeConvergence {
         public static class Point {
             int x;
             int y;
+            double zero;
         }
 
         private static final String EXPECTED_PAYLOAD =
@@ -370,11 +371,15 @@ public class TestPartiallyEscapesMaterializeConvergence {
 
         public static int branchDeletion(int value) {
             Point guard = new Point();
-            guard.x = 0;
+            // The guard is a floating-point comparison, which the analyzer
+            // does not constant-fold: the escape arm is folded only by the
+            // cleanup after the first transform and the candidate needs a
+            // later round.
+            guard.zero = 0.0;
             Point candidate = new Point();
             candidate.x = value;
             candidate.y = value + 1;
-            if (guard.x != 0) {
+            if (guard.zero != 0.0) {
                 sink(candidate);
             }
             return candidate.x * 100 + candidate.y;
