@@ -19,7 +19,7 @@
 
 /*
  * @test
- * @summary Copy consumers with throwing safepoint backedges unroll before PEA
+ * @summary Copy consumers with safepoint backedges unroll before PEA
  * @library /test/lib /
  * @modules java.base/jdk.internal.misc
  * @build jdk.test.lib.Asserts jdk.test.whitebox.WhiteBox compiler.jeandle.pea.PEATestUtils
@@ -44,9 +44,9 @@ public class TestPEACopyConsumingLoop {
                 .runPEAOnOffEquivalent();
         try (PEATestUtils.RunResult run = PEATestUtils.shapeRun(
                 wrapper, copy16, copy64, caughtCopy64).inline(sum).inline(copy64)
-                .extraLLVMOptions("--print-before=safepoint-poll-normalization")
+                .extraLLVMOptions("--print-before=jeandle-check-preparation")
                 .extraFlags("-Dpea.copy.consuming.shape=true").run()) {
-            run.output().stderrShouldContain("SafepointPollNormalization");
+            run.output().stderrShouldContain("CheckPreparation");
             run.output().stderrShouldContain("@jeandle.safepoint_poll");
             for (Method target : new Method[] {copy16, copy64, caughtCopy64}) {
                 if (!target.equals(caughtCopy64)) {
