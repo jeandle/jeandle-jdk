@@ -95,6 +95,7 @@ public class TestPEAHarnessSmoke {
         testNotCompilableFailsFast();
         testDumpPairing(noArgs, complex);
         testRealShapeRun(noArgs, complex, decoy);
+        testInlinePEARoundsCommands(noArgs);
         testIterationsAndExactEffects(noArgs, decoy);
         PEATestUtils.assertPEAOnOffEquivalent(WRAPPER, noArgs, complex);
 
@@ -1405,6 +1406,12 @@ public class TestPEAHarnessSmoke {
                 .extraLLVMOptions("-jeandle-pea-iterations=2"));
         expectFailure("trace assignment override", () -> PEATestUtils.shapeRun(WRAPPER, target)
                 .extraLLVMOptions("-jeandle-trace-pea=false"));
+        expectFailure("driver rounds override", () -> PEATestUtils.shapeRun(WRAPPER, target)
+                .extraLLVMOptions("-jeandle-inline-pea-rounds=2"));
+        expectFailure("negative driver rounds", () -> PEATestUtils.behaviorRun(WRAPPER, target)
+                .inlinePEARounds(-1));
+        expectFailure("driver rounds on PEA-off run", () -> PEATestUtils.behaviorRun(WRAPPER, target)
+                .peaOff().inlinePEARounds(1));
         expectFailure("PEA-off double-dash iteration override",
                 () -> PEATestUtils.behaviorRun(WRAPPER, target).peaOff()
                         .extraLLVMOptions("--jeandle-pea-iterations=2"));
@@ -1506,6 +1513,7 @@ public class TestPEAHarnessSmoke {
             List<String> expectedLLVMOptions = List.of(
                     "-jeandle-trace-pea",
                     "-jeandle-dump-pea-stats",
+                    "-jeandle-inline-pea-rounds=0",
                     "-jeandle-pea-analyze-function="
                             + PEATestUtils.MethodId.rootOf(noArgs).llvmFunctionName(),
                     "-jeandle-dump-pea-ir-function="
@@ -1537,6 +1545,24 @@ public class TestPEAHarnessSmoke {
             assertCompressionPropagation(command);
             Asserts.assertFalse(run.output().getStderr().contains(
                     PEATestUtils.MethodId.of(decoy).llvmFunctionName()));
+        }
+    }
+
+    // PEA-on commands disable the inline driver's refinement by default; the opt-in
+    // turns it on, and a PEA-off command never carries the option.
+    private static void testInlinePEARoundsCommands(Method target) throws Exception {
+        PEATestUtils.PEAOnOffResult defaults = PEATestUtils.behaviorRun(WRAPPER, target)
+                .runPEAOnOffEquivalentWithCommands();
+        Asserts.assertTrue(defaults.onCommand().stream().anyMatch(option -> option.contains(
+                "-jeandle-inline-pea-rounds=0")), "default PEA-on command disables driver rounds");
+        PEATestUtils.PEAOnOffResult optedIn = PEATestUtils.behaviorRun(WRAPPER, target)
+                .inlinePEARounds(1)
+                .runPEAOnOffEquivalentWithCommands();
+        Asserts.assertTrue(optedIn.onCommand().stream().anyMatch(option -> option.contains(
+                "-jeandle-inline-pea-rounds=1")), "opt-in PEA-on command enables driver rounds");
+        for (List<String> command : List.of(defaults.offCommand(), optedIn.offCommand())) {
+            Asserts.assertFalse(command.stream().anyMatch(option -> option.contains(
+                    "-jeandle-inline-pea-rounds")), "PEA-off command carries no driver rounds");
         }
     }
 

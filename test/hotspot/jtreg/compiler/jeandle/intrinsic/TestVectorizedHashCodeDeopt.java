@@ -60,9 +60,12 @@ public class TestVectorizedHashCodeDeopt {
                             "-XX:+UseJeandleCompiler", "-XX:+JeandleDoPEA", "-Xlog:jeandle=debug",
                             "-XX:+LogCompilation", "-XX:LogFile=" + log,
                             "-XX:+JeandleDumpIR", "-XX:JeandleDumpDirectory=" + dumps,
+                            // This test pins the final PEA's transcript; the inline driver's
+                            // refinement would consume part of the work first and change it.
                             "-XX:JeandleLLVMOptions=-jeandle-trace-pea -jeandle-dump-pea-stats"
                                     + " -jeandle-pea-analyze-function=" + root
-                                    + " -jeandle-dump-pea-ir-function=" + root,
+                                    + " -jeandle-dump-pea-ir-function=" + root
+                                    + " -jeandle-inline-pea-rounds=0",
                             "-XX:CompileCommand=compileonly," + Child.class.getName() + "::target",
                             "-XX:CompileCommand=dontinline," + Child.class.getName() + "::checkpoint",
                             Child.class.getName(), Integer.toString(value)));

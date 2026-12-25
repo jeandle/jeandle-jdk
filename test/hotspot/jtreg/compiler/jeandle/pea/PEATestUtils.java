@@ -93,7 +93,8 @@ public final class PEATestUtils {
             "jeandle-dump-pea-ir-function",
             "jeandle-dump-pea-ir",
             "jeandle-dump-pea-stats",
-            "jeandle-trace-pea");
+            "jeandle-trace-pea",
+            "jeandle-inline-pea-rounds");
 
     private static final String[] WHITEBOX_FLAGS = {
             "-Xbootclasspath/a:.", "-XX:+UnlockDiagnosticVMOptions", "-XX:+WhiteBoxAPI"};
@@ -499,6 +500,7 @@ public final class PEATestUtils {
         private final List<String> extraLLVMOptions;
         private boolean peaOn = true;
         private Integer peaIterations;
+        private Integer inlinePEARounds;
         private Integer maxArrayLength;
         private Integer lockingMode;
         private boolean tieredCompilation;
@@ -543,6 +545,7 @@ public final class PEATestUtils {
             this.extraLLVMOptions = new ArrayList<>(other.extraLLVMOptions);
             this.peaOn = other.peaOn;
             this.peaIterations = other.peaIterations;
+            this.inlinePEARounds = other.inlinePEARounds;
             this.maxArrayLength = other.maxArrayLength;
             this.lockingMode = other.lockingMode;
             this.tieredCompilation = other.tieredCompilation;
@@ -624,6 +627,22 @@ public final class PEATestUtils {
             return this;
         }
 
+        /**
+         * Let the inline driver's PEA refinement run {@code rounds} productive rounds
+         * in a PEA-on child. The runner defaults to 0 because these tests pin the exact
+         * transcript of the final post-cluster PEA, which the refinement would change.
+         */
+        public RunBuilder inlinePEARounds(int rounds) {
+            if (rounds < 0) {
+                throw new IllegalArgumentException("Inline driver PEA rounds must be non-negative");
+            }
+            if (!peaOn) {
+                throw new IllegalStateException("PEA-off runs force zero inline driver PEA rounds");
+            }
+            inlinePEARounds = rounds;
+            return this;
+        }
+
         /** Set the maximum constant array length eligible for PEA virtualization. */
         public RunBuilder maxArrayLength(int length) {
             if (length < 0) {
@@ -677,6 +696,7 @@ public final class PEATestUtils {
             }
             peaOn = false;
             peaIterations = null;
+            inlinePEARounds = null;
             return this;
         }
 
@@ -793,6 +813,11 @@ public final class PEATestUtils {
                 if (peaIterations != null) {
                     llvmOptions.add("-jeandle-pea-iterations=" + peaIterations);
                 }
+                // These runs pin the exact transcript of the final post-cluster PEA; the
+                // inline driver's refinement would consume part of the work first and
+                // change that transcript, so it is disabled unless a test opts in.
+                llvmOptions.add("-jeandle-inline-pea-rounds="
+                        + (inlinePEARounds == null ? 0 : inlinePEARounds));
                 if (maxArrayLength != null) {
                     llvmOptions.add("-jeandle-pea-max-array-length=" + maxArrayLength);
                 }
@@ -1418,7 +1443,11 @@ public final class PEATestUtils {
         }
     }
 
-    /** Exact reports for one or more requested LLVM functions. */
+    /**
+     * Exact reports for one or more requested LLVM functions. A function whose
+     * compilation ran PEA more than once (the inline driver's refinement and then
+     * the final PEA) is reported by its last complete transcript sequence.
+     */
     public static final class PEAReport {
         private final MethodId methodId;
         private final List<PEARound> rounds;
@@ -1668,11 +1697,19 @@ public final class PEATestUtils {
                         continue;
                     }
 
-                    if (stopReason != null) {
-                        throw malformed(method, "PEA marker after summary");
-                    }
-
                     int iteration = Integer.parseInt(marker.group(2));
+                    if (stopReason != null) {
+                        // One compilation can run PEA on a method more than once: with the
+                        // inline driver's refinement enabled, the driver emits its own complete
+                        // sequence (stop=iteration-cap) before the final PEA's sequence. Only
+                        // the last sequence describes the final PEA, so a fresh first round
+                        // starts the report over; any other marker after a summary is malformed.
+                        if (!marker.group(1).equals("before") || iteration != 0) {
+                            throw malformed(method, "PEA marker after summary");
+                        }
+                        rounds = new ArrayList<>();
+                        stopReason = null;
+                    }
                     if (marker.group(1).equals("before")) {
                         if (current != null) {
                             if (!current.afterSeen) {
