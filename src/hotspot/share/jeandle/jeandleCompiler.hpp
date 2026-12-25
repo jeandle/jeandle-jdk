@@ -30,6 +30,7 @@
 #include "jeandle/__hotspotHeadersBegin__.hpp"
 #include "compiler/abstractCompiler.hpp"
 #include "compiler/compilerDirectives.hpp"
+#include "compiler/methodMatcher.hpp"
 
 class JeandleCompiler : public AbstractCompiler {
  public:
@@ -56,6 +57,7 @@ class JeandleCompiler : public AbstractCompiler {
   virtual void print_timers();
 
   bool initialize_target_machine();
+  bool matches_dump_ir_filter(ciMethod* root) const;
 
   static llvm::TargetMachine* target_machine() { 
     assert(_target_machine != nullptr, "target machine must not be null");
@@ -72,6 +74,12 @@ class JeandleCompiler : public AbstractCompiler {
 
   // Read the template file into a global read-only memory buffer to ensure thread safety.
   std::unique_ptr<llvm::MemoryBuffer> _template_buffer;
+
+  // Published with the initialized compiler state; never changed by compilations.
+  std::unique_ptr<BasicMatcher> _dump_ir_filter;
+  bool _invalid_dump_ir_filter = false;
+
+  void initialize_dump_ir_filter();
 
   bool initialize_template_buffer();
 

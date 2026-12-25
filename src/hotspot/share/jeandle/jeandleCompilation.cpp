@@ -1390,6 +1390,9 @@ static std::string construct_dump_path(const std::string& method_name,
 }
 
 void JeandleCompilation::compile_java_method(llvm::MemoryBuffer* template_buffer) {
+  auto* compiler = static_cast<JeandleCompiler*>(CompilerThread::current()->compiler());
+  const bool dump_method_ir = JeandleDumpIR && compiler->matches_dump_ir_filter(_method);
+
   // Build basic blocks. Then fill basic blocks with LLVM IR.
   {
     JeandleTraceTime tt_abstract_interpreter("Jeandle Abstract Interpret", abstract_interpreter_timer);
@@ -1397,7 +1400,7 @@ void JeandleCompilation::compile_java_method(llvm::MemoryBuffer* template_buffer
     JeandleAbstractInterpreter interpret(parse_context, _entry_bci, *_llvm_module, _code, _trap_hist);
   }
 
-  if (JeandleDumpIR) {
+  if (dump_method_ir) {
     dump_ir(false);
   }
 
@@ -1449,7 +1452,7 @@ void JeandleCompilation::compile_java_method(llvm::MemoryBuffer* template_buffer
     JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(!is_failed, "module verify failed after optimization in Jeandle compilation");
   });
 
-  if (JeandleDumpIR) {
+  if (dump_method_ir) {
     dump_ir(true);
   }
 

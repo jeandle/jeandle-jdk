@@ -41,6 +41,10 @@
   product(bool, JeandleDumpIR, false,                                       \
           "Dump ir before and after optimization")                          \
                                                                             \
+  product(ccstr, JeandleDumpIRFilter, nullptr,                              \
+          "Filter IR dumps by Java root method using HotSpot method pattern "\
+          "syntax; does not itself enable IR dumping")                      \
+                                                                            \
   product(ccstr, JeandleDumpDirectory, nullptr,                             \
           "Dump destination for all Jeandle items")                         \
                                                                             \
