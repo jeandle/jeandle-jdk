@@ -5,7 +5,7 @@ These options are available in the `opt` tool when Jeandle-LLVM is built.
 | Option | Description |
 | --- | --- |
 | ```--jeandle``` | Run the Jeandle pass pipeline. |
-| ```--jeandle-vm-callback-log=<filename>``` | Load a VM callback log file and register replay callbacks. This allows Jeandle passes that depend on VM callbacks to run without the JVM. Entries are consumed sequentially during replay. |
+| ```--jeandle-vm-callback-log=<filename>``` | Load a VM callback log file and register replay callbacks. This allows Jeandle passes that depend on VM callbacks to run without the JVM. Callback results are looked up by callback kind and arguments. |
 | ```--jeandle-inline-callee-ir=<filename>``` | Supply callee LLVM IR for Jeandle VM callback replay. Used with `--jeandle-vm-callback-log` to restore callee definitions when replay executes a successful `GetInlineCalleeIR` callback. If omitted, the path is derived from the callback log as described below. |
 
 ## Usage Examples
@@ -30,6 +30,16 @@ Run the Jeandle pipeline with a VM callback log:
 opt --jeandle --jeandle-vm-callback-log=path/to/log.cblog \
     -S input.ll -o output.ll
 ```
+
+### VM Callback Replay
+
+During replay, each callback result is looked up by callback kind and
+arguments. The same entry can be queried multiple times, and queries
+can occur in any order.
+
+Replay fails if no matching entry exists in the log. When loading the
+log, duplicate entries with identical results are accepted, but conflicting
+results for the same key cause an error.
 
 ### Replaying Inlining with Callee IR
 
