@@ -5,7 +5,7 @@ These options are available in the `opt` tool when Jeandle-LLVM is built.
 | Option | Description |
 | --- | --- |
 | ```--jeandle``` | Run the Jeandle pass pipeline. |
-| ```--jeandle-vm-callback-log=<filename>``` | Load a VM callback log file and register replay callbacks. This allows Jeandle passes that depend on VM callbacks to run without the JVM. Entries are consumed sequentially during replay. |
+| ```--jeandle-vm-callback-log=<filename>``` | Load a VM callback log file and register replay callbacks. This allows Jeandle passes that depend on VM callbacks to run without the JVM. During replay, each callback result is looked up by callback kind and arguments, so entries can be queried repeatedly and in any order. |
 | ```--jeandle-inline-callee-ir=<filename>``` | Supply callee LLVM IR for Jeandle VM callback replay. Used with `--jeandle-vm-callback-log` to restore callee definitions when replay executes a successful `GetInlineCalleeIR` callback. If omitted, the path is derived from the callback log as described below. |
 | `--jeandle-vectorize-unordered=<bool>` | Allow the loop vectorizer, SLP vectorizer, VectorCombine and LoopIdiomVectorize to widen non-volatile unordered atomic loads and stores into non-atomic vector accesses. Enabled by default for all users of this LLVM build, including standalone `opt`. Set `-XX:JeandleLLVMOptions=-jeandle-vectorize-unordered=false` in the JVM or `-jeandle-vectorize-unordered=false` in `opt` to disable only this extension. Ordinary loads and stores remain eligible for vectorization. |
 
@@ -76,6 +76,30 @@ The callee IR file is loaded on demand, only when replay executes a
 is executed, the file does not need to exist. When it is needed, a missing or
 invalid file, or a missing callee definition for the recorded method ID, causes
 replay to fail.
+
+### VM Callback Replay Semantics
+
+A callback log stores one entry per recorded VM callback in the form
+`CallbackName arg1 arg2 ... = result`, for example
+`IsObjectKlass 1 = true`. Replay is a key lookup, not a script consumed from
+start to end: when a pass invokes a VM callback during replay, Jeandle builds
+a key from the callback kind and its arguments and looks up the result in the
+loaded log.
+
+- The same entry can be queried any number of times, and entries can be
+  queried in any order. The replay order does not have to match the order in
+  which the callbacks were recorded.
+- If a callback is invoked with a key that has no entry in the log, replay
+  fails with a fatal error
+  (`VMCallbackLog missing entry for <callback>(<arguments>)`). No fallback
+  value is substituted.
+- When the log is loaded, a duplicate entry with the same key and the same
+  result is accepted and deduplicated. If the same key appears with different
+  results, loading fails with an error
+  (`line <n>: conflicting result for <callback>`).
+- `GetNewStatepointID` is an id-allocation callback rather than a pure query,
+  so it is not recorded in the log. During replay it allocates fresh synthetic
+  ids instead of looking them up.
 
 ### Null and array bounds checks
 
