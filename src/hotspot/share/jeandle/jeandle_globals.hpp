@@ -87,7 +87,9 @@
           "Use bytecode-local recovery checkpoints for loop checks")        \
                                                                             \
   product(bool, JeandleSpeculativeNullChecks, true,                          \
-          "Guard observed call argument null profiles before invocation")   \
+          "Guard observed call argument null profiles before invocation. "    \
+          "Arguments of ordinary calls are profiled only when the units "     \
+          "digit of TypeProfileLevel is 2")                                   \
                                                                             \
   product(bool, JeandleDoPEA, true,                                         \
           "Run Partial Escape Analysis (PEA) in the Jeandle optimization "  \

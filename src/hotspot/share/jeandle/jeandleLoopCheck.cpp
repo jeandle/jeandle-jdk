@@ -182,8 +182,13 @@ void JeandleAbstractInterpreter::prepare_loop_check_entries() {
   llvm::BasicBlock* entry = llvm::BasicBlock::Create(*_context, "entry", graph.get());
   llvm::DenseMap<JeandleBasicBlock*, llvm::BasicBlock*> forward;
   llvm::DenseMap<llvm::BasicBlock*, JeandleBasicBlock*> backward;
+  // Only blocks that control flow can reach from the compilation entry belong
+  // to the graph; mark_loops orders exactly those. An OSR compilation never
+  // executes the blocks before its entry, but they still target the entry
+  // loop's header and would make that loop look like it has several entries.
   for (JeandleBasicBlock* block : bci2block()) {
-    if (block != nullptr && !forward.count(block)) {
+    if (block != nullptr && block->reverse_post_order() >= 0 &&
+        !forward.count(block)) {
       auto* bb = llvm::BasicBlock::Create(*_context, "", graph.get());
       forward[block] = bb;
       backward[bb] = block;

@@ -1090,9 +1090,11 @@ class JeandleRuntimeRoutine : public AllStatic {
   // Generate all routines.
   static bool generate(llvm::TargetMachine* target_machine, llvm::DataLayout* data_layout);
 
-  static void declare_hashcode_stubs(llvm::Module& template_module);
-  static bool ensure_hashcode_stubs(llvm::Module& module, llvm::MemoryBuffer& template_buffer,
-                                    llvm::TargetMachine* target_machine, llvm::DataLayout* data_layout);
+  static void generate_hashcode_stubs(
+      llvm::Module& template_module, llvm::TargetMachine* target_machine,
+      llvm::DataLayout* data_layout);
+  // Whether the vectorized hash kernel may be used for an array of the given
+  // element type.
   static bool supports_hashcode(int kind, bool inline_length);
 
   static address get_routine_entry(llvm::StringRef name) {
@@ -1108,13 +1110,11 @@ class JeandleRuntimeRoutine : public AllStatic {
   // or if the registered address is null (e.g., StubRoutines not yet generated).
   static address find_routine_entry(llvm::StringRef name) {
     auto it = _routine_entry.find(name);
-    if (it == _routine_entry.end()) return nullptr;
-    return it->getValue() == nullptr && name.starts_with("jeandle_hashcode_")
-        ? hashcode_stub_entry(name) : it->getValue();
+    return it == _routine_entry.end() ? nullptr : it->getValue();
   }
 
   static bool is_gc_leaf(address addr) {
-    return _gc_leaf_routines.contains(addr) || is_hashcode_stub(addr);
+    return _gc_leaf_routines.contains(addr);
   }
 
 #ifdef ASSERT
@@ -1207,8 +1207,6 @@ class JeandleRuntimeRoutine : public AllStatic {
  private:
   static llvm::StringMap<address> _routine_entry;
   static llvm::DenseSet<address> _gc_leaf_routines;
-  static address hashcode_stub_entry(llvm::StringRef name);
-  static bool is_hashcode_stub(address addr);
 
   // C/C++ routine implementations:
 

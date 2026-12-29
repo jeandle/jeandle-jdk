@@ -116,6 +116,45 @@ public class JeandleChecks {
         return subrangeKernel(values, 1, size - 1);
     }
 
+    @State(Scope.Thread)
+    public static class ShortTrainingAlloc {
+        // Keep the training history out of the ordinary subrange benchmark.
+        @Setup
+        public void train(JeandleChecks input) {
+            int[] a = input.values;
+            for (int i = 0; i < 20000; i++) {
+                if (allocKernel(a, 1, 1) != 0) throw new AssertionError();
+            }
+            for (int i = 0; i < 20000; i++) {
+                if (allocKernel(a, 1, 3) != a[1] + a[2]) throw new AssertionError();
+            }
+        }
+    }
+
+    @Benchmark
+    public int shortThenLongAlloc(ShortTrainingAlloc training) {
+        return allocKernel(values, 1, size - 1);
+    }
+
+    // A loop with a short-trip profile that allocates in every iteration.
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int allocKernel(int[] a, int from, int end) {
+        int sum = 0;
+        for (int i = from; i < end; i++) {
+            Cell cell = new Cell(a[i]);
+            sum += cell.value;
+        }
+        return sum;
+    }
+
+    static final class Cell {
+        int value;
+
+        Cell(int value) {
+            this.value = value;
+        }
+    }
+
     @Benchmark
     public int shortNested() {
         return nestedKernel(values, 4);

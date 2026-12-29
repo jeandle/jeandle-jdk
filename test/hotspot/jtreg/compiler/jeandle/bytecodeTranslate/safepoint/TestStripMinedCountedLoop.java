@@ -497,27 +497,43 @@ public class TestStripMinedCountedLoop {
 
     // =========================================================================
     // countedStride3RuntimeBound: Java int addition has no nsw guarantee, so
-    // with a runtime bound SCEV cannot prove the strided IV does not wrap and
-    // both strip-mining runs reject the loop. Poll elimination falls back to
-    // a bounded-counter loop with its own outer poll and a separate return poll.
+    // with a runtime bound the last update of a stride three can wrap. The
+    // limit is versioned behind a no-wrap guard; the fast clone is
+    // strip-mined, the slow clone keeps polling and is bounded by a counter.
     // =========================================================================
 
     private static void checkCountedStride3RuntimeBoundStructural(String out) {
         String suffix = CLASS + "_countedStride3RuntimeBound";
         checkPipelineShape(out, suffix);
-        Asserts.assertNull(findStripMiningAfter(out, suffix, ".outer"),
-            suffix + ": unprovable no-wrap must leave the loop unwrapped");
-        IRDumpParser.assertOuterPolls(pollElimAfter(out, suffix, 1), suffix, true);
+        String wrapped = findStripMiningAfter(out, suffix, ".outer.latch");
+        Asserts.assertNotNull(wrapped, suffix + ": expected a strip-mined (.outer.latch) loop nest");
+        IRDumpParser.assertContains(wrapped, "loop_limit.no_wrap",
+            suffix + ": the limit must be tested before entering the strip-mined clone");
+        IRDumpParser.assertContains(wrapped, "2147483645",
+            suffix + ": the guard must accept exactly the limits whose last update cannot wrap");
+        // The min is signed or unsigned with the range the limit is known to have.
+        Asserts.assertTrue(wrapped.contains("llvm.smin") || wrapped.contains("llvm.umin"),
+            suffix + ": outer batch limit must be clamped with an SCEV-friendly min");
+        IRDumpParser.assertContains(wrapped, MARKED_POLL,
+            suffix + ": poll relocated to the outer backedge must carry the strip-mined-poll marker");
+        IRDumpParser.assertContains(wrapped, ".loop_limit.slow",
+            suffix + ": the loop that may wrap must be kept for the other limits");
+        // The relocated poll, the poll of the counter-bounded slow clone and the
+        // return poll.
+        Asserts.assertEquals(IRDumpParser.countPolls(pollElimAfter(out, suffix, 1)), 3,
+            suffix + ": slow clone and return polls must be kept");
     }
 
     private static void checkCountedStride3RuntimeBoundTrace(String out) {
         String suffix = CLASS + "_countedStride3RuntimeBound";
-        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "cannot prove exclusive no-wrap"),
-            suffix + ": strip-mining must reject the strided runtime-bound loop");
-        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "retained-poll-cut (kept 1 of 1)"),
-            suffix + ": poll elimination must keep the surviving back-edge poll");
-        Asserts.assertFalse(IRDumpParser.traceChunkContains(out, suffix, "wrapped loop"),
-            suffix + ": unprovable no-wrap must leave the loop unwrapped");
+        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "loop_limit: versioned"),
+            suffix + ": the limit must be versioned");
+        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "strip-mine: wrapped loop"),
+            suffix + ": the guarded clone must be strip-mined");
+        Asserts.assertTrue(IRDumpParser.traceChunkContains(out, suffix, "batch-stride=3000"),
+            suffix + ": a batch must span 1000 steps of three");
+        Asserts.assertFalse(IRDumpParser.traceChunkContains(out, suffix, "cannot prove exclusive no-wrap"),
+            suffix + ": the guard must make the no-wrap proof succeed");
     }
 
     // =========================================================================

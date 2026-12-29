@@ -23,6 +23,7 @@
 
 #include "jeandle/__llvmHeadersBegin__.hpp"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/IRBuilder.h"
@@ -399,9 +400,13 @@ class JeandleAbstractInterpreter : public StackObj {
 
   void initialize_VM_state();
   void initialize_VM_state_from_osr_buffer(JeandleVMState* initial_jvm, llvm::Value* osr_buffer);
+  // Compare the locals of the interpreter frame with the types type flow
+  // assumed, then release the OSR buffer on the outcome of the checks.
   void check_interpreter_type(ciTypeFlow::Block* osr_entry_block,
                               MethodLivenessResult* live_locals,
-                              const ResourceBitMap* live_oops);
+                              const ResourceBitMap* live_oops,
+                              llvm::Value* osr_buffer);
+  void release_osr_buffer(llvm::Value* osr_buffer, llvm::BasicBlock* block);
   llvm::Value* ensure_orig_pc_slot();
   void interpret();
   void interpret_block(JeandleBasicBlock* block);
@@ -421,7 +426,13 @@ class JeandleAbstractInterpreter : public StackObj {
   // merging normal Java successors.
   void do_if_branch(llvm::Value* cond, unsigned operands);
   bool path_is_suitable_for_unstable_if_prune(int bci, JeandleProfile::BranchCounts counts);
-  void attach_branch_weights(llvm::BranchInst* br, int bci);
+  void attach_branch_weights(llvm::BranchInst* br, int bci,
+                             JeandleBasicBlock* taken_block, JeandleBasicBlock* fallthrough_block);
+  // Whether the branch counts may be published as weights of the branch.
+  bool should_publish_branch_weights(int bci, JeandleProfile::BranchCounts counts,
+                                     JeandleBasicBlock* taken_block, JeandleBasicBlock* fallthrough_block);
+  // Whether a successor of the loop header being interpreted lies in that loop.
+  bool is_in_loop(JeandleBasicBlock* successor);
   void attach_switch_weights(llvm::SwitchInst* switch_inst, int bci);
   void fcmp(BasicType type, bool true_if_unordered);
   void lcmp();
@@ -471,6 +482,9 @@ class JeandleAbstractInterpreter : public StackObj {
                                    bool deoptimize_on_exception = false);
 
   llvm::OperandBundleDef create_current_deopt_bundle();
+  // The state before the first bytecode of a synchronized method, with its
+  // monitor already held.
+  llvm::OperandBundleDef create_method_entry_deopt_bundle();
 
   void add_safepoint_poll();
   void add_return_safepoint_poll();
@@ -568,7 +582,10 @@ class JeandleAbstractInterpreter : public StackObj {
   // Implementation of _new
   void do_new();
 
-  void shared_lock(LockValue lock);
+  // Take the monitor described by lock. The enter op carries the state a
+  // deopt resumes from: after the enter of a monitorenter bytecode, or at
+  // the first bytecode for the entry lock of a synchronized method.
+  void shared_lock(LockValue lock, bool method_entry);
   void shared_unlock(LockValue lock);
   void monitorenter();
   void monitorexit();
@@ -576,7 +593,8 @@ class JeandleAbstractInterpreter : public StackObj {
   // Emit the single complete monitorenter JavaOp (fast+slow path folded into
   // the JavaOp body). Shared by the common path and the
   // DiagnoseSyncOnValueBasedClasses path in shared_lock.
-  void emit_monitorenter_java_op(LockValue lock);
+  void emit_monitorenter_java_op(LockValue lock,
+                                 llvm::ArrayRef<llvm::OperandBundleDef> deopt_bundle);
 
   // Assert that an object is non-null: continue on the non-null path and
   // route the null path to the null-check failure handler.

@@ -34,7 +34,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import jdk.internal.util.ArraysSupport;
 import jdk.test.lib.Asserts;
 import jdk.test.lib.Platform;
@@ -104,16 +107,20 @@ public class TestIntrinsicLoopCoverage {
         batch.checkPatternAnywhere("call.*@safepoint_handler.*\"gc-live\"");
     }
 
-    private static long hashStubs(Path dir) throws Exception {
+    private static final List<String> HASH_STUBS = List.of("boolean", "byte", "char", "int", "short");
+
+    // The element types of the hash stubs whose optimized IR lies in the dump directory.
+    private static List<String> hashStubs(Path dir) throws Exception {
+        List<String> kinds = new ArrayList<>();
         try (var files = Files.newDirectoryStream(dir, "jeandle_hashcode_*_optimized.ll")) {
-            long count = 0;
             for (Path file : files) {
-                Asserts.assertTrue(file.getFileName().toString().startsWith("jeandle_hashcode_byte_"),
-                                   "Unexpected hash stub " + file);
-                count++;
+                Matcher kind = Pattern.compile("jeandle_hashcode_(\\w+)_\\d+_optimized\\.ll").matcher(file.getFileName().toString());
+                Asserts.assertTrue(kind.matches(), "unexpected hash stub dump " + file);
+                kinds.add(kind.group(1));
             }
-            return count;
         }
+        Collections.sort(kinds);
+        return kinds;
     }
 
     public static void main(String[] args) throws Exception {
@@ -139,7 +146,8 @@ public class TestIntrinsicLoopCoverage {
             Asserts.assertNotNull(enabled);
             if (Boolean.parseBoolean(enabled)) {
                 hash.checkPattern("call hotspotcc i32 @jeandle_hashcode_byte[(]");
-                Asserts.assertEQ(hashStubs(dir), 1L);
+                // Every stub is generated with the runtime stubs, before any use.
+                Asserts.assertEquals(hashStubs(dir), HASH_STUBS);
                 if (Platform.isX64()) {
                     FileCheck ints = new FileCheck(dir.toString(), TestIntrinsicLoopCoverage.class
                             .getDeclaredMethod("probeInts", int[].class), true);
@@ -155,7 +163,7 @@ public class TestIntrinsicLoopCoverage {
             } else {
                 hash.checkPattern("statepoint.*jdk_internal_util_ArraysSupport_vectorizedHashCode");
                 hash.checkNot("@jeandle_hashcode_");
-                Asserts.assertEQ(hashStubs(dir), 0L);
+                Asserts.assertEquals(hashStubs(dir), List.of());
             }
             hash.checkNot("hash.loop");
             hash.checkNot("mul <");
@@ -188,7 +196,12 @@ public class TestIntrinsicLoopCoverage {
         Asserts.assertTrue(probeInterface(new Large()));
         Asserts.assertFalse(probeInterface(new Other()));
         Asserts.assertFalse(probeInterface(null));
-        Asserts.assertEQ(hashStubs(Path.of(args[0])), 0L);
+        // Before the first hash call the stubs are either all five (the compiler
+        // runtime is up and generated them with the other runtime stubs) or none
+        // (no compiler thread has started yet). A hash call never builds one.
+        List<String> stubs = hashStubs(Path.of(args[0]));
+        Asserts.assertTrue(stubs.isEmpty() || stubs.equals(HASH_STUBS),
+                "hash stubs before the first hash call: " + stubs);
         byte[] data = new byte[262150];
         for (int i = 0; i < data.length; i++) {
             data[i] = (byte)(37 * i);
@@ -198,7 +211,6 @@ public class TestIntrinsicLoopCoverage {
             fixed = fixed * 31 + data[3 + i];
         }
         Asserts.assertEQ(probeFixed(data), fixed);
-        Asserts.assertEQ(hashStubs(Path.of(args[0])), 0L);
         if (Platform.isX64()) {
             for (int n : new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 262145}) {
                 int[] ints = new int[n];
