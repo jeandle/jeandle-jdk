@@ -165,10 +165,19 @@ bool JeandleVMState::update_phi_nodes(JeandleVMState* income_jvm, llvm::BasicBlo
       continue;
     }
 
-    llvm::PHINode* phi_node = llvm::cast<llvm::PHINode>(_locals[i].value());
+    llvm::PHINode* phi_node = llvm::dyn_cast<llvm::PHINode>(_locals[i].value());
+    JEANDLE_ERROR_ASSERT_AND_RET_ON_FAIL(phi_node != nullptr, "local state is not a PHI at VM merge", false);
 
     if (income_locals[i].is_null() || phi_node->getType() != income_locals[i].value()->getType()) {
-      assert(phi_node->use_empty(), "cannot use invalid local variable");
+      // A local can be dead on one incoming edge or have an incompatible
+      // representation after bytecode slot reuse. The verifier guarantees that
+      // a live local has a consistent type at a real merge, so this slot is
+      // dead at the merge. If the PHI is already referenced by compiled code
+      // or deopt metadata, replace those uses with a type-correct constant
+      // before discarding the PHI.
+      if (!phi_node->use_empty()) {
+        phi_node->replaceAllUsesWith(llvm::Constant::getNullValue(phi_node->getType()));
+      }
       phi_node->eraseFromParent();
       invalidate_local(i);
       continue;
@@ -183,7 +192,8 @@ bool JeandleVMState::update_phi_nodes(JeandleVMState* income_jvm, llvm::BasicBlo
       continue;
     }
 
-    llvm::PHINode* phi_node = llvm::cast<llvm::PHINode>(_stack[i].value());
+    llvm::PHINode* phi_node = llvm::dyn_cast<llvm::PHINode>(_stack[i].value());
+    JEANDLE_ERROR_ASSERT_AND_RET_ON_FAIL(phi_node != nullptr, "stack state is not a PHI at VM merge", false);
 
     phi_node->addIncoming(income_stack[i].value(), income_block);
   }
@@ -202,8 +212,9 @@ void JeandleVMState::invalidate_debug_only_locals(MethodLivenessResult raw_liven
       continue;
     }
 
-    llvm::PHINode* phi_node = llvm::cast<llvm::PHINode>(_locals[i].value());
-    assert(phi_node->use_empty(), "debug-only local must be unused before block parsing");
+    llvm::PHINode* phi_node = llvm::dyn_cast<llvm::PHINode>(_locals[i].value());
+    JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(phi_node != nullptr, "debug-only local is not a PHI");
+    JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(phi_node->use_empty(), "debug-only local has unexpected LLVM uses");
     phi_node->eraseFromParent();
     invalidate_local(i);
   }
@@ -447,7 +458,32 @@ JeandleBasicBlock::JeandleBasicBlock(int block_id,
                                      _header_llvm_block(header_llvm_block),
                                      _tail_llvm_block(header_llvm_block),
                                      _ci_block(ci_block),
-                                     _initial_jvm(nullptr) {}
+                                     _initial_jvm(nullptr),
+                                     _jsr_scope(nullptr) {}
+
+bool JeandleBasicBlock::ends_with_ret(ciMethod* method) const {
+  assert(method != nullptr, "method must not be null");
+  if (_ci_block == nullptr || _ci_block->control_bci() == ciBlock::fall_through_bci) {
+    return false;
+  }
+  ciBytecodeStream codes(method);
+  codes.reset_to_bci(_ci_block->control_bci());
+  return codes.next() == Bytecodes::_ret;
+}
+
+void JeandleBasicBlock::clone_metadata_from(JeandleBasicBlock* block) {
+  assert(block != nullptr, "block must not be null");
+  if (block->is_set(is_loop_header)) {
+    set(is_loop_header);
+  }
+  if (block->is_set(always_uncommon_trap)) {
+    set(always_uncommon_trap);
+  }
+  if (block->is_set(is_jsr_continuation)) {
+    set(is_jsr_continuation);
+  }
+  set_reverse_post_order(block->reverse_post_order());
+}
 
 bool JeandleBasicBlock::record_predecessor_merge(bool merged) {
   // Handler incoming states are generated per throwing bytecode rather than
@@ -467,14 +503,12 @@ bool JeandleBasicBlock::merge_VM_state_from(JeandleVMState* vm_state, llvm::Basi
       return false;
     }
 
-    if (_predecessors.size() == 1 && !is_exception_handler()) {
+    if (_predecessors.size() == 1 && !is_exception_handler() &&
+        !is_set(is_loop_header) && !is_set(is_jsr_continuation)) {
       // Just one predecessor. Copy its JeandleVMState.
-      assert(!is_set(is_loop_header), "should not be a loop header");
       _jvm = vm_state->copy();
     } else {
-      // More than one predecessors. Set up phi nodes.
-      // NOTE: Since we don't know exactly how many predecessor blocks an exception handler will have, we create
-      // phi nodes for every exception handler conservatively.
+      // Handlers and jsr continuations can acquire incoming states during parsing.
       initialize_VM_state_from(vm_state, incoming, method->liveness_at_bci(_start_bci), is_osr);
     }
 
@@ -547,6 +581,78 @@ void JeandleBasicBlock::initialize_VM_state_from(JeandleVMState* incoming_state,
   }
 }
 
+JsrScopeData::JsrScopeData(JsrScopeData* parent,
+                           int jsr_entry_bci,
+                           JeandleBasicBlock* jsr_continuation,
+                           llvm::SmallVector<JeandleBasicBlock*>& bci2block,
+                           ciMethod* method,
+                           llvm::LLVMContext* context,
+                           llvm::Function* llvm_func) :
+                           _parent(parent),
+                           _jsr_entry_bci(jsr_entry_bci),
+                           _jsr_ret_addr_local(-1),
+                           _jsr_continuation(jsr_continuation),
+                           _bci2block(bci2block),
+                           _original_to_clone(),
+                           _created_blocks(),
+                           _method(method),
+                           _context(context),
+                           _llvm_func(llvm_func) {}
+
+JeandleBasicBlock* JsrScopeData::block_at(int bci) {
+  assert(bci >= 0 && bci < (int)_bci2block.size(), "bci out of range");
+  JeandleBasicBlock* block = _bci2block[bci];
+  assert(block != nullptr, "missing block");
+
+  if (block->jsr_scope() == this) {
+    return block;
+  }
+
+  auto it = _original_to_clone.find(block);
+  if (it != _original_to_clone.end()) {
+    return it->second;
+  }
+
+  JeandleBasicBlock* clone = new JeandleBasicBlock(
+      block->block_id(), block->start_bci(), block->limit_bci(),
+      llvm::BasicBlock::Create(*_context,
+                               "bci_" + std::to_string(block->start_bci()) +
+                                   "_jsr_" + std::to_string(_jsr_entry_bci),
+                               _llvm_func),
+      block->ci_block());
+  clone->set_jsr_scope(this);
+  clone->clone_metadata_from(block);
+  _original_to_clone[block] = clone;
+  _created_blocks.push_back(clone);
+  for (int cur_bci = clone->start_bci(); cur_bci < clone->limit_bci(); cur_bci++) {
+    _bci2block[cur_bci] = clone;
+  }
+
+  if (!block->ends_with_ret(_method)) {
+    for (JeandleBasicBlock* successor : block->successors()) {
+      if (successor->is_exception_handler()) {
+        continue;
+      }
+      JeandleBasicBlock* cloned_successor = block_at(successor->start_bci());
+      BasicBlockBuilder::connect_block(cloned_successor, clone);
+    }
+  }
+  return clone;
+}
+
+bool JsrScopeData::remove_dead_blocks() {
+  for (JeandleBasicBlock* block : _created_blocks) {
+    if (!block->is_set(JeandleBasicBlock::is_compiled)) {
+      llvm::BasicBlock* llvm_block = block->header_llvm_block();
+      if (llvm_block != nullptr && llvm_block->getParent() != nullptr) {
+        JEANDLE_ERROR_ASSERT_AND_RET_ON_FAIL(llvm_block->use_empty(), "uncompiled jsr block still has LLVM uses", false);
+        llvm_block->eraseFromParent();
+      }
+    }
+  }
+  return true;
+}
+
 BasicBlockBuilder::BasicBlockBuilder(ciMethod* method,
                                      int entry_bci,
                                      llvm::LLVMContext* context,
@@ -563,8 +669,10 @@ BasicBlockBuilder::BasicBlockBuilder(ciMethod* method,
                                      _entry_bci(entry_bci) {
   generate_blocks();
   setup_exception_handlers();
+  _jsr_edges.emplace();
   setup_control_flow();
   mark_loops();
+  _jsr_edges.reset(); // The compilation arena does not run the builder's destructor.
   mark_unloaded_catch_klass();
 }
 
@@ -651,13 +759,17 @@ void BasicBlockBuilder::setup_control_flow() {
     switch (codes.cur_bc()) {
       // Track bytecodes that affect the control flow.
       case Bytecodes::_athrow:  // fall through
-      case Bytecodes::_ret:     // fall through
       case Bytecodes::_ireturn: // fall through
       case Bytecodes::_lreturn: // fall through
       case Bytecodes::_freturn: // fall through
       case Bytecodes::_dreturn: // fall through
       case Bytecodes::_areturn: // fall through
       case Bytecodes::_return:
+        current = nullptr;
+        break;
+
+      case Bytecodes::_ret:
+        _jsr_edges->rets.insert(current);
         current = nullptr;
         break;
 
@@ -694,6 +806,19 @@ void BasicBlockBuilder::setup_control_flow() {
         current = nullptr;
         break;
 
+      case Bytecodes::_jsr:
+      case Bytecodes::_jsr_w: {
+        if (codes.next_bci() < limit_bci) {
+          JeandleBasicBlock* continuation = _bci2block[codes.next_bci()];
+          continuation->set(JeandleBasicBlock::is_jsr_continuation);
+          _jsr_edges->continuations.push_back(continuation);
+        }
+        int dest = codes.cur_bc() == Bytecodes::_jsr ? codes.get_dest() : codes.get_far_dest();
+        connect_block(_bci2block[dest], current);
+        current = nullptr;
+        break;
+      }
+
       case Bytecodes::_lookupswitch: {
         // Set block for each case.
         Bytecode_lookupswitch sw(&codes);
@@ -724,24 +849,36 @@ void BasicBlockBuilder::setup_control_flow() {
   }
 }
 
-void BasicBlockBuilder::remove_dead_blocks() {
+bool BasicBlockBuilder::remove_dead_blocks() {
+  llvm::SmallPtrSet<JeandleBasicBlock*, 32> seen;
   for (size_t i = 0; i < _bci2block.size(); i++) {
     JeandleBasicBlock* block = _bci2block[i];
     if (block == nullptr) {
       continue;
     }
+    if (!seen.insert(block).second) {
+      continue;
+    }
 
-    // Remove blocks that are not compiled.
+    // Remove blocks that are not compiled only after all LLVM users have been
+    // removed. A live user means that scope routing or state construction
+    // failed; turning that block into unreachable would change Java
+    // semantics instead of declining the compilation.
     if (!block->is_set(JeandleBasicBlock::is_compiled)) {
+      assert(block->VM_state() == nullptr, "VM state should be null");
       llvm::BasicBlock* llvm_block = block->header_llvm_block();
-      if (llvm_block && llvm_block->getParent()) {
+      if (llvm_block != nullptr && llvm_block->getParent() != nullptr) {
+        JEANDLE_ERROR_ASSERT_AND_RET_ON_FAIL(llvm_block->use_empty(), "uncompiled bytecode block still has LLVM uses", false);
+        for (int cur_bci = block->start_bci(); cur_bci < block->limit_bci(); cur_bci++) {
+          if (_bci2block[cur_bci] == block) {
+            _bci2block[cur_bci] = nullptr;
+          }
+        }
         llvm_block->eraseFromParent();
       }
-
-      assert(_bci2block[i]->VM_state() == nullptr, "VM state should be null");
-      _bci2block[i] = nullptr;
     }
   }
+  return true;
 }
 
 void BasicBlockBuilder::mark_loops() {
@@ -783,6 +920,13 @@ void BasicBlockBuilder::mark_loops(JeandleBasicBlock* block) {
   for (JeandleBasicBlock* suc : block->successors()) {
     mark_loops(suc);
   }
+  if (!_jsr_edges->continuations.empty() && _jsr_edges->rets.contains(block)) {
+    for (JeandleBasicBlock* continuation : _jsr_edges->continuations) {
+      if (continuation != block) {
+        mark_loops(continuation);
+      }
+    }
+  }
 
   // Clear active-bit after all successors are processed.
   _active.clear_bit(block_id);
@@ -823,8 +967,11 @@ JeandleAbstractInterpreter::JeandleAbstractInterpreter(const JeandleParseContext
                                                        _ir_builder(_block_builder->entry_block()->header_llvm_block()),
                                                        _block(nullptr),
                                                        _jvm(nullptr),
+                                                       _jsr_scope_data(nullptr),
                                                        _pruned_successor(nullptr),
                                                        _work_list(),
+                                                       _jsr_scopes(),
+                                                       _skip_block_successors(false),
                                                        _sync_lock(LockValue()),
                                                        _trap_hist(trap_hist) {
   // Interpreter invocations count ordinary method entries, not OSR or inline
@@ -880,7 +1027,7 @@ void JeandleAbstractInterpreter::initialize_VM_state_from_osr_buffer(JeandleVMSt
   // Do type flow analysis.
   assert(_method != nullptr, "only for Java method compilations");
   ciTypeFlow* flow = _method->get_osr_flow_analysis(_entry_bci);
-  assert(!flow->failing(), "type flow analysis failed for OSR compilation");
+  assert(!flow->failing() || _method->has_jsrs(), "type flow analysis failed for OSR compilation");
   if (flow->failing()) {
     JEANDLE_REPORT_ERROR_AND_RET_VOID("type flow analysis failed for OSR compilation");
   }
@@ -1179,9 +1326,12 @@ void JeandleAbstractInterpreter::interpret() {
   while (_work_list.size() > 0) {
     current = _work_list.back();
     _work_list.pop_back();
-    current->clear(JeandleBasicBlock::is_on_work_list);
 
+    // Keep the block marked while parsing: exception dispatch can try to enqueue
+    // the current handler before it is marked compiled.
+    _jsr_scope_data = current->jsr_scope();
     interpret_block(current);
+    current->clear(JeandleBasicBlock::is_on_work_list);
     RETURN_VOID_ON_JEANDLE_ERROR();
   }
 
@@ -1215,7 +1365,12 @@ void JeandleAbstractInterpreter::interpret() {
           builder, llvm::jeandle::MemoryBarrierKind::Release);
     }
   }
-  _block_builder->remove_dead_blocks();
+  if (!_block_builder->remove_dead_blocks()) {
+    return;
+  }
+  if (!remove_dead_jsr_blocks()) {
+    return;
+  }
 }
 
 llvm::Value* JeandleAbstractInterpreter::ensure_orig_pc_slot() {
@@ -1289,11 +1444,11 @@ bool JeandleAbstractInterpreter::interpret_pure_bytecode(Bytecodes::Code code) {
       case Bytecodes::_dload_3: _jvm->dpush(_jvm->dload(3)); break;
       case Bytecodes::_dload: _jvm->dpush(_jvm->dload(_bytecodes.get_index())); break;
 
-      case Bytecodes::_aload_0: _jvm->apush(_jvm->aload(0)); break;
-      case Bytecodes::_aload_1: _jvm->apush(_jvm->aload(1)); break;
-      case Bytecodes::_aload_2: _jvm->apush(_jvm->aload(2)); break;
-      case Bytecodes::_aload_3: _jvm->apush(_jvm->aload(3)); break;
-      case Bytecodes::_aload: _jvm->apush(_jvm->aload(_bytecodes.get_index())); break;
+      case Bytecodes::_aload_0: do_aload(0); break;
+      case Bytecodes::_aload_1: do_aload(1); break;
+      case Bytecodes::_aload_2: do_aload(2); break;
+      case Bytecodes::_aload_3: do_aload(3); break;
+      case Bytecodes::_aload: do_aload(_bytecodes.get_index()); break;
 
       case Bytecodes::_istore_0: _jvm->istore(0, _jvm->ipop()); break;
       case Bytecodes::_istore_1: _jvm->istore(1, _jvm->ipop()); break;
@@ -1319,11 +1474,11 @@ bool JeandleAbstractInterpreter::interpret_pure_bytecode(Bytecodes::Code code) {
       case Bytecodes::_dstore_3: _jvm->dstore(3, _jvm->dpop()); break;
       case Bytecodes::_dstore: _jvm->dstore(_bytecodes.get_index(), _jvm->dpop()); break;
 
-      case Bytecodes::_astore_0: _jvm->astore(0, _jvm->apop()); break;
-      case Bytecodes::_astore_1: _jvm->astore(1, _jvm->apop()); break;
-      case Bytecodes::_astore_2: _jvm->astore(2, _jvm->apop()); break;
-      case Bytecodes::_astore_3: _jvm->astore(3, _jvm->apop()); break;
-      case Bytecodes::_astore: _jvm->astore(_bytecodes.get_index(), _jvm->apop()); break;
+      case Bytecodes::_astore_0: do_astore(0); break;
+      case Bytecodes::_astore_1: do_astore(1); break;
+      case Bytecodes::_astore_2: do_astore(2); break;
+      case Bytecodes::_astore_3: do_astore(3); break;
+      case Bytecodes::_astore: do_astore(_bytecodes.get_index()); break;
 
       case Bytecodes::_pop:      // fall through
       case Bytecodes::_pop2:     // fall through
@@ -1377,6 +1532,7 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
   _block = block;
   _jvm = block->VM_state();
   _pruned_successor = nullptr;
+  _skip_block_successors = false;
 
   // Skip blocks that are unreachable.
   if (_jvm == nullptr) {
@@ -1384,6 +1540,7 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
   }
 
   if (block->is_set(JeandleBasicBlock::is_loop_header) ||
+      block->is_set(JeandleBasicBlock::is_jsr_continuation) ||
       block->is_exception_handler() ||
       !block->is_ready()) {
     // A local kept alive only for debugging is never read by bytecodes from
@@ -1400,7 +1557,8 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
     // Jeandle builds a separate OSR-rooted CFG and does not model
     // irreducibility, so check readiness directly. This may preserve an extra
     // state for a dead or pruned predecessor, but does not delay parsing or
-    // affect correctness.
+    // affect correctness. For jsr continuations a ret edge might not exist yet,
+    // so even a currently ready block needs this snapshot.
     block->set_initial_jvm(_jvm->copy());
   }
 
@@ -1417,7 +1575,7 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
   // Iterate all bytecodes.
   while ((code = _bytecodes.next()) != ciBytecodeStream::EOBC() &&
           !JeandleCompilation::jeandle_error_occurred() &&
-          bci2block()[_bytecodes.cur_bci()] == _block &&
+          current_bci2block()[_bytecodes.cur_bci()] == _block &&
           !_block->is_set(JeandleBasicBlock::always_uncommon_trap)) {
     // Handle by opcode, see: https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-7.html
     if (interpret_pure_bytecode(code)) {
@@ -1518,8 +1676,8 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
       // Control:
 
       case Bytecodes::_goto: goto_bci(_bytecodes.get_dest()); break;
-      case Bytecodes::_jsr: Unimplemented(); break;
-      case Bytecodes::_ret: Unimplemented(); break;
+      case Bytecodes::_jsr: jsr(_bytecodes.get_dest()); break;
+      case Bytecodes::_ret: ret(_bytecodes.get_index()); break;
 
       case Bytecodes::_tableswitch: table_switch(); break;
       case Bytecodes::_lookupswitch: lookup_switch(); break;
@@ -1571,7 +1729,7 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
       case Bytecodes::_ifnonnull: if_null(llvm::CmpInst::ICMP_NE); break;
 
       case Bytecodes::_goto_w: goto_bci(_bytecodes.get_far_dest()); break;
-      case Bytecodes::_jsr_w: Unimplemented(); break;
+      case Bytecodes::_jsr_w: jsr(_bytecodes.get_far_dest()); break;
 
       // Reserved:
 
@@ -1588,7 +1746,12 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
 
   // All blocks should have their terminator.
   if (block->tail_llvm_block()->getTerminator() == nullptr) {
-    _ir_builder.CreateBr(bci2block()[_bytecodes.cur_bci()]->header_llvm_block());
+    JeandleBasicBlock* fallthrough = block_at(_bytecodes.cur_bci());
+    if (fallthrough->is_exception_handler()) {
+      merge_into_exception_handler(fallthrough);
+      RETURN_VOID_ON_JEANDLE_ERROR();
+    }
+    _ir_builder.CreateBr(fallthrough->header_llvm_block());
   }
 
   block->set(JeandleBasicBlock::is_compiled);
@@ -1602,6 +1765,11 @@ void JeandleAbstractInterpreter::interpret_block(JeandleBasicBlock* block) {
         add_to_work_list(suc);
       }
     }
+    return;
+  }
+
+  if (_skip_block_successors) {
+    _skip_block_successors = false;
     return;
   }
 
@@ -1700,7 +1868,46 @@ void JeandleAbstractInterpreter::uncommon_trap(int trap_request, llvm::BasicBloc
   }
 }
 
+llvm::SmallVector<JeandleBasicBlock*>& JeandleAbstractInterpreter::current_bci2block() {
+  return _jsr_scope_data == nullptr ? bci2block() : _jsr_scope_data->bci2block();
+}
+
+JeandleBasicBlock* JeandleAbstractInterpreter::block_at(int bci) {
+  if (_jsr_scope_data == nullptr) {
+    assert(bci >= 0 && bci < (int)bci2block().size(), "bci out of range");
+    return bci2block()[bci];
+  }
+  return _jsr_scope_data->block_at(bci);
+}
+
+JsrScopeData* JeandleAbstractInterpreter::push_scope_for_jsr(JeandleBasicBlock* jsr_continuation, int jsr_dest_bci) {
+  JsrScopeData* jsr_scope = new JsrScopeData(_jsr_scope_data,
+                                             jsr_dest_bci,
+                                             jsr_continuation,
+                                             current_bci2block(),
+                                             _method,
+                                             _context,
+                                             _llvm_func);
+  _jsr_scopes.push_back(jsr_scope);
+  _jsr_scope_data = jsr_scope;
+  return jsr_scope;
+}
+
+bool JeandleAbstractInterpreter::remove_dead_jsr_blocks() {
+  for (JsrScopeData* scope : _jsr_scopes) {
+    if (!scope->remove_dead_blocks()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void JeandleAbstractInterpreter::add_to_work_list(JeandleBasicBlock* block) {
+  add_to_work_list(block, _jsr_scope_data);
+}
+
+void JeandleAbstractInterpreter::add_to_work_list(JeandleBasicBlock* block, JsrScopeData* jsr_scope) {
+  assert(block->jsr_scope() == jsr_scope, "scheduled block must belong to the requested JSR scope");
   if (!block->is_set(JeandleBasicBlock::is_on_work_list)) {
     block->set(JeandleBasicBlock::is_on_work_list);
     _work_list.push_back(block);
@@ -1741,6 +1948,45 @@ void JeandleAbstractInterpreter::load_constant() {
 
   TypedValue value = constant_to_value(con);
   _jvm->push(value.actual_type(), value.value());
+}
+
+void JeandleAbstractInterpreter::do_aload(int index) {
+  BasicType type = _jvm->locals_type_at(index);
+  if (type == T_ADDRESS) {
+    _jvm->addrpush(_jvm->addrload(index));
+  } else {
+    _jvm->apush(_jvm->aload(index));
+  }
+}
+
+void JeandleAbstractInterpreter::do_astore(int index) {
+  TypedValue value = _jvm->raw_peek();
+  if (parsing_jsr()) {
+    if (value.actual_type() == T_ADDRESS) {
+      _jsr_scope_data->set_jsr_return_address_local(index);
+
+      for (JsrScopeData* scope = _jsr_scope_data->parent(); scope != nullptr; scope = scope->parent()) {
+        if (scope->jsr_return_address_local() == index) {
+          JEANDLE_REPORT_ERROR_AND_RET_VOID("subroutine overwrites return address from previous subroutine");
+        }
+      }
+    } else if (index == _jsr_scope_data->jsr_return_address_local()) {
+      _jsr_scope_data->set_jsr_return_address_local(-1);
+    }
+  }
+
+  value = _jvm->raw_pop();
+  switch (value.actual_type()) {
+    case T_ADDRESS:
+      _jvm->addrstore(index, value.value());
+      break;
+    case T_OBJECT:
+    case T_ARRAY:
+      _jvm->store(value.actual_type(), index, value.value());
+      break;
+    default:
+      JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(false, "astore encountered non-reference value");
+  }
 }
 
 void JeandleAbstractInterpreter::increment() {
@@ -1832,8 +2078,8 @@ bool JeandleAbstractInterpreter::path_is_suitable_for_unstable_if_prune(
 
 void JeandleAbstractInterpreter::do_if_branch(llvm::Value* cond, unsigned operands) {
   int bci = _bytecodes.cur_bci();
-  JeandleBasicBlock* taken_jbb = bci2block()[_bytecodes.get_dest()];
-  JeandleBasicBlock* fallthrough_jbb = bci2block()[_bytecodes.next_bci()];
+  JeandleBasicBlock* taken_jbb = block_at(_bytecodes.get_dest());
+  JeandleBasicBlock* fallthrough_jbb = block_at(_bytecodes.next_bci());
   llvm::BasicBlock* taken_block = taken_jbb->header_llvm_block();
   llvm::BasicBlock* fallthrough_block = fallthrough_jbb->header_llvm_block();
   auto consume_operands = [&]() {
@@ -1895,12 +2141,12 @@ void JeandleAbstractInterpreter::do_if_branch(llvm::Value* cond, unsigned operan
 
     if (counts.taken == 0 && counts.not_taken > 0) {
       emit_pruned_branch(fallthrough_jbb, fallthrough_block, /*cond_true_is_hot=*/false,
-                         bci2block()[_bytecodes.get_dest()]);
+                         taken_jbb);
       return;
     }
     if (counts.not_taken == 0 && counts.taken > 0) {
       emit_pruned_branch(taken_jbb, taken_block, /*cond_true_is_hot=*/true,
-                         bci2block()[_bytecodes.next_bci()]);
+                         fallthrough_jbb);
       return;
     }
   }
@@ -2003,17 +2249,87 @@ void JeandleAbstractInterpreter::merge_into_exception_handler(JeandleBasicBlock*
   if (!handler_block->merge_VM_state_from(adjusted_state, _ir_builder.GetInsertBlock(), _method, is_osr())) {
     JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(false, "failed to merge VM state into exception handler block from normal flow");
   }
+  if (!handler_block->is_set(JeandleBasicBlock::is_compiled)) {
+    add_to_work_list(handler_block);
+  }
 }
 
 void JeandleAbstractInterpreter::goto_bci(int bci) {
   if (bci <= _bytecodes.cur_bci()) {
     add_safepoint_poll();
   }
-  JeandleBasicBlock* succ = bci2block()[bci];
+  JeandleBasicBlock* succ = block_at(bci);
   if (succ->is_exception_handler()) {
     merge_into_exception_handler(succ);
   }
   _ir_builder.CreateBr(succ->header_llvm_block());
+}
+
+void JeandleAbstractInterpreter::jsr(int dest) {
+  int next = _bytecodes.next_bci();
+  if (next >= _method->code_size()) {
+    JEANDLE_REPORT_ERROR_AND_RET_VOID("too-complicated jsr/ret structure");
+  }
+
+  for (JsrScopeData* scope = _jsr_scope_data; scope != nullptr; scope = scope->parent()) {
+    if (scope->jsr_entry_bci() == dest) {
+      JEANDLE_REPORT_ERROR_AND_RET_VOID("recursive jsr is not supported");
+    }
+  }
+
+  JeandleBasicBlock* continuation = block_at(next);
+  JsrScopeData* jsr_scope = push_scope_for_jsr(continuation, dest);
+  JeandleBasicBlock* jsr_start = block_at(dest);
+
+  llvm::Value* return_address =
+      _ir_builder.CreateIntToPtr(_ir_builder.getInt64(next), JeandleType::java2llvm(T_ADDRESS, *_context));
+  _jvm->addrpush(return_address);
+
+  if (!llvm::is_contained(jsr_start->predecessors(), _block)) {
+    BasicBlockBuilder::connect_block(jsr_start, _block);
+  }
+  _ir_builder.CreateBr(jsr_start->header_llvm_block());
+  _block->set_tail_llvm_block(_ir_builder.GetInsertBlock());
+
+  bool merged = jsr_start->merge_VM_state_from(_jvm, _block->tail_llvm_block(), _method, is_osr());
+  JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(merged, "failed to merge VM state into jsr subroutine");
+  add_to_work_list(jsr_start, jsr_scope);
+
+  _jsr_scope_data = jsr_scope->parent();
+  _skip_block_successors = true;
+  _bytecodes.force_bci(_block->limit_bci());
+}
+
+void JeandleAbstractInterpreter::ret(int index) {
+  if (!parsing_jsr()) {
+    JEANDLE_REPORT_ERROR_AND_RET_VOID("ret encountered while not parsing subroutine");
+  }
+
+  if (index != _jsr_scope_data->jsr_return_address_local()) {
+    JEANDLE_REPORT_ERROR_AND_RET_VOID("can not handle complicated jsr/ret constructs");
+  }
+
+  _jvm->invalidate_local(index);
+
+  JsrScopeData* parent_scope = _jsr_scope_data->parent();
+  JeandleBasicBlock* continuation = _jsr_scope_data->jsr_continuation();
+  assert(continuation->jsr_scope() == parent_scope,
+         "jsr continuation must belong to the parent scope");
+
+  if (!llvm::is_contained(continuation->predecessors(), _block)) {
+    BasicBlockBuilder::connect_block(continuation, _block);
+  }
+  _ir_builder.CreateBr(continuation->header_llvm_block());
+  _block->set_tail_llvm_block(_ir_builder.GetInsertBlock());
+
+  bool merged = continuation->merge_VM_state_from(_jvm, _block->tail_llvm_block(), _method, is_osr());
+  JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(merged, "failed to merge VM state into jsr continuation");
+  if (!continuation->is_set(JeandleBasicBlock::is_compiled)) {
+    add_to_work_list(continuation, parent_scope);
+  }
+
+  _skip_block_successors = true;
+  _bytecodes.force_bci(_block->limit_bci());
 }
 
 void JeandleAbstractInterpreter::lookup_switch() {
@@ -2035,7 +2351,7 @@ void JeandleAbstractInterpreter::lookup_switch() {
   }
 
   llvm::Value* key = _jvm->ipop();
-  JeandleBasicBlock* default_block = bci2block()[cur_bci + sw.default_offset()];
+  JeandleBasicBlock* default_block = block_at(cur_bci + sw.default_offset());
   if (default_block->is_exception_handler()) {
     merge_into_exception_handler(default_block);
   }
@@ -2043,7 +2359,7 @@ void JeandleAbstractInterpreter::lookup_switch() {
 
   for (int i = 0; i < length; i++) {
     LookupswitchPair pair = sw.pair_at(i);
-    JeandleBasicBlock* case_block = bci2block()[cur_bci + pair.offset()];
+    JeandleBasicBlock* case_block = block_at(cur_bci + pair.offset());
     if (case_block->is_exception_handler()) {
       merge_into_exception_handler(case_block);
     }
@@ -2071,14 +2387,14 @@ void JeandleAbstractInterpreter::table_switch() {
   }
 
   llvm::Value* idx = _jvm->ipop();
-  JeandleBasicBlock* default_block = bci2block()[cur_bci + sw.default_offset()];
+  JeandleBasicBlock* default_block = block_at(cur_bci + sw.default_offset());
   if (default_block->is_exception_handler()) {
     merge_into_exception_handler(default_block);
   }
   llvm::SwitchInst* switch_inst = _ir_builder.CreateSwitch(idx, default_block->header_llvm_block(), length);
 
   for (int i = 0; i < length; i++) {
-    JeandleBasicBlock* case_block = bci2block()[cur_bci + sw.dest_offset_at(i)];
+    JeandleBasicBlock* case_block = block_at(cur_bci + sw.dest_offset_at(i));
     if (case_block->is_exception_handler()) {
       merge_into_exception_handler(case_block);
     }
@@ -3618,7 +3934,7 @@ void JeandleAbstractInterpreter::dispatch_exception_to_handler(llvm::Value* exce
       return;
     }
     int handler_bci = handler->handler_bci();
-    JeandleBasicBlock* handler_block = bci2block()[handler_bci];
+    JeandleBasicBlock* handler_block = block_at(handler_bci);
     assert(handler_block != nullptr, "invalid handler block");
 
     // catch_all
@@ -3630,6 +3946,9 @@ void JeandleAbstractInterpreter::dispatch_exception_to_handler(llvm::Value* exce
                                                        _ir_builder.GetInsertBlock(),
                                                        _method, is_osr());
       JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(merged, "failed to update handler's VM state");
+      if (!handler_block->is_set(JeandleBasicBlock::is_compiled)) {
+        add_to_work_list(handler_block);
+      }
       _ir_builder.CreateBr(handler_block->header_llvm_block());
       return;
     }
@@ -3681,12 +4000,18 @@ void JeandleAbstractInterpreter::dispatch_exception_to_handler(llvm::Value* exce
                                                      _ir_builder.GetInsertBlock(),
                                                      _method, is_osr());
       JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(merged, "failed to update handler's VM state");
+      if (!handler_block->is_set(JeandleBasicBlock::is_compiled)) {
+        add_to_work_list(handler_block);
+      }
       _ir_builder.CreateBr(match_dest);
     } else {
       bool merged = handler_block->merge_VM_state_from(_jvm->copy_for_exception_handler(exception_oop),
                                                      _ir_builder.GetInsertBlock(),
                                                      _method, is_osr());
       JEANDLE_ERROR_ASSERT_AND_RET_VOID_ON_FAIL(merged, "failed to update handler's VM state");
+      if (!handler_block->is_set(JeandleBasicBlock::is_compiled)) {
+        add_to_work_list(handler_block);
+      }
       _ir_builder.CreateCondBr(cond, match_dest, next_dest);
     }
     _ir_builder.SetInsertPoint(next_dest);
