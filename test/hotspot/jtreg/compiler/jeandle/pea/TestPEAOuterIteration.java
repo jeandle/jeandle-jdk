@@ -389,6 +389,7 @@ public class TestPEAOuterIteration {
         public static class Box {
             int value;
             int other;
+            double zero;
         }
 
         private static final String EXPECTED = "18:24:1:3013:3014:26";
@@ -450,11 +451,15 @@ public class TestPEAOuterIteration {
 
         public static int replayEnablesFolding(int value) {
             Box guard = new Box();
-            guard.value = 0;
+            // The guard is a floating-point comparison, which the analyzer
+            // does not constant-fold: the escape arm is folded only by the
+            // cleanup after the first transform and the candidate needs a
+            // later round.
+            guard.zero = 0.0;
             Box candidate = new Box();
             candidate.value = value;
             candidate.other = 1;
-            if (guard.value != 0) {
+            if (guard.zero != 0.0) {
                 escape(candidate);
             }
             return candidate.value + candidate.other;

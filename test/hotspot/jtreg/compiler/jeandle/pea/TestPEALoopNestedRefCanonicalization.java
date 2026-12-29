@@ -310,7 +310,7 @@ public class TestPEALoopNestedRefCanonicalization {
 
     public static class TestWrapper {
         public static class Guard {
-            int zero;
+            double zero;
         }
 
         public static class Source {
@@ -365,15 +365,17 @@ public class TestPEALoopNestedRefCanonicalization {
 
         public static int loopNestedRefCanonicalization(Source source, int trips) {
             Guard guard = new Guard();
-            guard.zero = 0;
+            guard.zero = 0.0;
 
             Outer outer = new Outer();
             Inner inner = new Inner();
             int state = 7;
-            // Folding the virtual guard removes the opaque escape arm before
+            // The guard is a floating-point comparison, which the analyzer
+            // does not constant-fold, so folding the virtual guard removes
+            // the opaque escape arm only after the first transform, before
             // the next PEA round. Both nested objects can then stay virtual
             // through the loop and replay their exact references at the sink.
-            if (guard.zero != 0) {
+            if (guard.zero != 0.0) {
                 escapeInner(inner);
                 state = -19;
             } else {
