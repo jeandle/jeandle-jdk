@@ -330,7 +330,7 @@ public class TestPEACyclicObjectGraph {
     private static String publishedSinkStore(PEATestUtils.IRBody body) {
         List<String> lines = body.lines().stream()
                 .filter(line -> line.contains(PEATestUtils.referenceStore()))
-                .filter(line -> line.contains(" seq_cst,"))
+                .filter(line -> line.contains(" release,"))
                 .toList();
         Asserts.assertEquals(lines.size(), 1,
                 body.methodId() + ": one publication to sink");
