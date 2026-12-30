@@ -286,13 +286,11 @@ public class TestUnsafeVolatileGetPut {
     }
 
     private static void assertVolatileStore(String dumps, String type, int align, String what) {
-        String ordering = type.startsWith("ptr addrspace") ? "seq_cst" : "release";
+        String ordering = "release";
         assertFound(dumps, "store atomic " + type + " .*unsafe_addr.*" + ordering + ", align " + align,
                 what + " volatile store");
-        if (!type.startsWith("ptr addrspace")) {
-            assertFound(dumps, "fence seq_cst",
-                    what + " volatile store fence");
-        }
+        assertFound(dumps, "fence seq_cst",
+                what + " volatile store fence");
     }
 
     private static String dumpAllIR() throws Exception {

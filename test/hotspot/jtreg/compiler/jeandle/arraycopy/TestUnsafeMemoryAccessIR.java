@@ -126,8 +126,7 @@ public class TestUnsafeMemoryAccessIR {
             FileCheck check = new FileCheck(dumpDir.toString(),
                     access.method(), false);
             check.checkPattern(expectedAccessPattern(access));
-            if (!access.load() && !access.type().name().equals("Reference") &&
-                    access.ordering().equals("seq_cst")) {
+            if (!access.load() && access.ordering().equals("seq_cst")) {
                 check.checkPatternAnywhere("fence seq_cst");
             }
             if (isMultiBytePrimitive(access) &&
@@ -174,8 +173,7 @@ public class TestUnsafeMemoryAccessIR {
                     ordering + ", align " + access.type().align();
         }
 
-        String storeOrdering = ordering.equals("seq_cst") &&
-                !access.type().name().equals("Reference") ? "release" : ordering;
+        String storeOrdering = ordering.equals("seq_cst") ? "release" : ordering;
         return "store atomic " + type + " .*ptr addrspace\\(1\\) %unsafe_addr.*" +
                 storeOrdering +
                 ", align " + access.type().align();

@@ -286,14 +286,14 @@ public class TestUnsafeReferenceGetPut {
         String align = compressed ? "4" : "8";
 
         checkRoundTripIR(dumpDir, "plainReferenceRoundTrip", oopType, "unordered", align);
-        checkRoundTripIR(dumpDir, "volatileReferenceRoundTrip", oopType, "seq_cst", align);
+        checkRoundTripIR(dumpDir, "volatileReferenceRoundTrip", oopType, "release", "seq_cst", align);
         checkRoundTripIR(dumpDir, "releaseAcquireReferenceRoundTrip", oopType, "release", "acquire", align);
         checkRoundTripIR(dumpDir, "opaqueReferenceRoundTrip", oopType, "monotonic", align);
 
         checkNullableGuard(dumpDir, "getReferenceNullableBase", false, "unordered");
         checkNullableGuard(dumpDir, "putReferenceNullableBase", true, "unordered");
         checkNullableGuard(dumpDir, "getReferenceVolatileNullableBase", false, "seq_cst");
-        checkNullableGuard(dumpDir, "putReferenceVolatileNullableBase", true, "seq_cst");
+        checkNullableGuard(dumpDir, "putReferenceVolatileNullableBase", true, "release");
         checkNullableGuard(dumpDir, "getReferenceAcquireNullableBase", false, "acquire");
         checkNullableGuard(dumpDir, "putReferenceReleaseNullableBase", true, "release");
         checkNullableGuard(dumpDir, "getReferenceOpaqueNullableBase", false, "monotonic");
