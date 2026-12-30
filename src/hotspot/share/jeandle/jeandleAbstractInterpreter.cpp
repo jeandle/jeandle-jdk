@@ -3302,7 +3302,17 @@ void JeandleAbstractInterpreter::store_to_address(
 
   llvm::StoreInst* store_inst = _ir_builder.CreateStore(value, addr);
 
-  store_inst->setAtomic(ordering);
+  // A seq_cst store lowers to a locked read-modify-write (xchg) on x86,
+  // contending with loads of the same cache line. C2 uses a release store
+  // plus a StoreLoad fence; emit the equivalent release-store + seq_cst-fence
+  // form so the backend uses the cheaper barrier shape (plain mov + locked
+  // stack op). This matches the Unsafe volatile-store lowering.
+  if (ordering == llvm::AtomicOrdering::SequentiallyConsistent) {
+    store_inst->setAtomic(llvm::AtomicOrdering::Release);
+    _ir_builder.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+  } else {
+    store_inst->setAtomic(ordering);
+  }
 }
 
 void JeandleAbstractInterpreter::add_safepoint_poll() {
