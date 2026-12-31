@@ -33,6 +33,7 @@
 
 package compiler.jeandle.checks;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.regex.Pattern;
 
@@ -54,9 +55,23 @@ public class TestNegativeNullDisplacement {
         return UNSAFE.getByte(obj, Unsafe.ARRAY_BYTE_BASE_OFFSET);
     }
 
-    private static void checkNull(JMXExecutor commands, boolean positive) throws Exception {
-        String name = positive ? "checkedReadPositive" : "checkedReadNegative";
-        Method target = TestNegativeNullDisplacement.class.getDeclaredMethod(name, Object.class);
+    static class Holder {
+        Object ref;
+    }
+
+    // The reference is loaded from a field: the read addresses through the
+    // decode of a narrow value.
+    static int checkedReadNegativeDecoded(Holder holder) {
+        Object obj = holder.ref;
+        obj.getClass();
+        return UNSAFE.getByte(obj, -8L);
+    }
+
+    // NullArgument carries the null reference: the argument itself, or a
+    // holder with a null field.
+    private static void checkNull(JMXExecutor commands, Method target, boolean positive, Object nullArgument)
+            throws Exception {
+        String name = target.getName();
         WhiteBox wb = WhiteBox.getWhiteBox();
         Asserts.assertTrue(wb.enqueueMethodForCompilation(target, 4));
         Asserts.assertEQ(wb.getMethodCompilationLevel(target), 4);
@@ -70,15 +85,12 @@ public class TestNegativeNullDisplacement {
         int traps = wb.getMethodTrapCount(target, "null_check");
         String before = commands.execute("VM.events log=exc").getOutput();
         try {
-            if (positive) {
-                checkedReadPositive(null);
-            } else {
-                // Only pass null here so getClass throws before the invalid read.
-                checkedReadNegative(null);
-            }
+            // Only pass null here so getClass throws before the invalid read.
+            target.invoke(null, nullArgument);
             throw new AssertionError("missing NullPointerException");
-        } catch (NullPointerException expected) {
-            Asserts.assertEquals(expected.getStackTrace()[0].getMethodName(), name);
+        } catch (InvocationTargetException e) {
+            Asserts.assertTrue(e.getCause() instanceof NullPointerException, e.getCause().toString());
+            Asserts.assertEquals(e.getCause().getStackTrace()[0].getMethodName(), name);
         }
         String after = commands.execute("VM.events log=exc").getOutput();
         Asserts.assertGT(wb.getMethodTrapCount(target, "null_check"), traps, name);
@@ -94,7 +106,9 @@ public class TestNegativeNullDisplacement {
 
     public static void main(String[] args) throws Exception {
         JMXExecutor commands = new JMXExecutor();
-        checkNull(commands, false);
-        checkNull(commands, true);
+        Class<?> clazz = TestNegativeNullDisplacement.class;
+        checkNull(commands, clazz.getDeclaredMethod("checkedReadNegative", Object.class), false, null);
+        checkNull(commands, clazz.getDeclaredMethod("checkedReadPositive", Object.class), true, null);
+        checkNull(commands, clazz.getDeclaredMethod("checkedReadNegativeDecoded", Holder.class), false, new Holder());
     }
 }

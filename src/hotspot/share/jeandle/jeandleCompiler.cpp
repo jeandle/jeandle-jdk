@@ -182,7 +182,9 @@ bool JeandleCompiler::initialize_template_buffer() {
   }
 
   if (UseVectorizedHashCodeIntrinsic) {
-    JeandleRuntimeRoutine::declare_hashcode_stubs(*template_module);
+    JeandleRuntimeRoutine::generate_hashcode_stubs(*template_module,
+                                                   target_machine(),
+                                                   data_layout());
   }
 
   llvm::SmallVector<char, 0> bitcode_buffer;

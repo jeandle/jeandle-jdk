@@ -1453,14 +1453,6 @@ void JeandleCompilation::compile_java_method(llvm::MemoryBuffer* template_buffer
     dump_ir(true);
   }
 
-  // Resolve only calls left by lowering and optimization, including calls
-  // from inlinees. Stub compilation runs outside the method's callback log.
-  if (UseVectorizedHashCodeIntrinsic &&
-      !JeandleRuntimeRoutine::ensure_hashcode_stubs(*_llvm_module, *template_buffer, _target_machine, _data_layout)) {
-    _env->record_failure("hashcode stub unavailable");
-    return;
-  }
-
   // Compile the module to an object file.
   {
     JeandleTraceTime tt_codegen("Jeandle LLVM CodeGen", llvm_codegen_timer);

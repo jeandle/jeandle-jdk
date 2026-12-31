@@ -37,6 +37,13 @@
  *      -XX:CompileCommand=inline,compiler.jeandle.checks.TestProfileNullChecks::helper*
  *      -XX:CompileCommand=dontinline,compiler.jeandle.checks.TestProfileNullChecks::opaque
  *      compiler.jeandle.checks.TestProfileNullChecks
+ * @run main/othervm -Xbootclasspath/a:. -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
+ *      -Xbatch -XX:-TieredCompilation -XX:+UseJeandleCompiler -XX:CompileThreshold=10000
+ *      -XX:-UseOnStackReplacement -XX:+JeandleDumpIR
+ *      -XX:CompileCommand=compileonly,compiler.jeandle.checks.TestProfileNullChecks::test*
+ *      -XX:CompileCommand=inline,compiler.jeandle.checks.TestProfileNullChecks::helper*
+ *      -XX:CompileCommand=dontinline,compiler.jeandle.checks.TestProfileNullChecks::opaque
+ *      compiler.jeandle.checks.TestProfileNullChecks
  */
 package compiler.jeandle.checks;
 import compiler.jeandle.fileCheck.FileCheck;
@@ -116,6 +123,34 @@ public class TestProfileNullChecks {
         output.selectFunction("define .*TestProfileNullChecks_" + method.getName() + "\\(");
         output.checkPattern("ret i32 " + value);
     }
+    // Ordinary call sites carry argument profiles only when the units digit of
+    // TypeProfileLevel is 2. Without them the flag has nothing to guard.
+    private static void checkUnprofiled(Method never, Method always, Method wide) throws Exception {
+        Object object = new Object();
+        compile(never); compile(always); compile(wide);
+        for (Method method : new Method[] {never, always, wide}) {
+            FileCheck output = new FileCheck(System.getProperty("user.dir"), method, true);
+            output.selectFunction("define .*TestProfileNullChecks_" + method.getName() + "\\(");
+            output.checkNotPattern("argument_null_profile");
+        }
+        int checks = WB.getMethodTrapCount(never, "speculate_null_check");
+        int assertions = WB.getMethodTrapCount(always, "speculate_null_assert");
+        int wideAssertions = WB.getMethodTrapCount(wide, "speculate_null_assert");
+        effects = 0;
+        Asserts.assertEquals(testNever(null), 19);
+        Asserts.assertEquals(testNever(object), 23);
+        Asserts.assertEquals(testAlways(null), 19);
+        Asserts.assertEquals(testAlways(object), 23);
+        Asserts.assertEquals(testWide(null), 34);
+        Asserts.assertEquals(testWide(object), 38);
+        Asserts.assertEquals(effects, 6);
+        Asserts.assertEquals(WB.getMethodTrapCount(never, "speculate_null_check"), checks);
+        Asserts.assertEquals(WB.getMethodTrapCount(always, "speculate_null_assert"), assertions);
+        Asserts.assertEquals(WB.getMethodTrapCount(wide, "speculate_null_assert"), wideAssertions);
+        Asserts.assertTrue(WB.isMethodCompiled(never) && WB.isMethodCompiled(always) && WB.isMethodCompiled(wide),
+                "unprofiled inputs are handled by compiled code");
+    }
+
     public static void main(String[] args) throws Exception {
         Object object = new Object();
         // A mixed inlinee branch cannot be replaced by unstable-if pruning.
@@ -131,6 +166,11 @@ public class TestProfileNullChecks {
         Method always = TestProfileNullChecks.class.getDeclaredMethod("testAlways", Object.class);
         Method wide = TestProfileNullChecks.class.getDeclaredMethod("testWide", Object.class);
         Method forward = TestProfileNullChecks.class.getDeclaredMethod("testForward", Object.class);
+        if (WB.getUintVMFlag("TypeProfileLevel") % 10 != 2) {
+            checkUnprofiled(never, always, wide);
+            System.out.println("PROFILE_NULL_UNPROFILED_EXECUTED");
+            return;
+        }
         compile(forward);
         FileCheck output = new FileCheck(System.getProperty("user.dir"), forward, true);
         output.selectFunction("define .*TestProfileNullChecks_testForward\\(");

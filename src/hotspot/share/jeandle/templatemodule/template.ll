@@ -1555,13 +1555,18 @@ release_path:
 ; PEA cannot recognize, so no lock would ever be elided. (Same lever already
 ; used by register_finalizer_if_needed and the allocation intrinsics.)
 ;
+; The slow path of a monitorenter can block inside the VM, where a deopt can
+; patch this frame. The call site supplies the state to resume from in a deopt
+; bundle, and the inliner transfers it to the slow call. The fast path makes
+; no call, so the op is neither a leaf function nor a guaranteed safepoint.
+;
 ; Implementation of monitorenter when LockingMode == 0. A complete JavaOp:
 ; the fast path attempts the lock; every failure path falls through to the
 ; slow path, which delegates to the SharedRuntime slow routine. The fast path
 ; increments held_monitor_count on success; the slow path does NOT (the runtime
 ; routine manages its own counter), preserving the pre-refactor semantics.
 ; Fast path implementation of monitorenter when LockingMode == 0
-define private hotspotcc void @jeandle.monitorenter_with_monitor_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorenter_with_monitor_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" nounwind "jeandle.not-guaranteed-safepoint" {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1579,14 +1584,14 @@ increment_lock_count_and_return:
 
 slow_path:
   %current_thread = call hotspotcc ptr @jeandle.current_thread()
-  call hotspotcc void @SharedRuntime_complete_monitor_locking_C(ptr addrspace(1) %obj, ptr addrspace(0) %lock, ptr %current_thread)
+  call hotspotcc void @SharedRuntime_complete_monitor_locking_C(ptr addrspace(1) %obj, ptr addrspace(0) %lock, ptr %current_thread) [ "deopt"() ]
   ret void
 }
 
 ; Implementation of monitorenter when LockingMode == 1. Complete JavaOp:
 ; thin-lock fast path (with recursive-owner check); all failures go to slow_path.
 ; Fast path implementation of monitorenter when LockingMode == 1
-define private hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" nounwind "jeandle.not-guaranteed-safepoint" {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1623,7 +1628,7 @@ increment_lock_count_and_return:
 
 slow_path:
   %current_thread = call hotspotcc ptr @jeandle.current_thread()
-  call hotspotcc void @SharedRuntime_complete_monitor_locking_C(ptr addrspace(1) %obj, ptr addrspace(0) %lock, ptr %current_thread)
+  call hotspotcc void @SharedRuntime_complete_monitor_locking_C(ptr addrspace(1) %obj, ptr addrspace(0) %lock, ptr %current_thread) [ "deopt"() ]
   ret void
 }
 
@@ -1631,7 +1636,7 @@ slow_path:
 ; lightweight-lock fast path (CAS + lock-stack push); all failures (stack full,
 ; CAS lost, inflated-monitor acquire fail) go to slow_path.
 ; Fast path implementation of monitorenter when LockingMode == 2
-define private hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" #0 {
+define private hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) noundef nonnull nocapture %obj, ptr addrspace(0) noundef nonnull nocapture %lock) "lower-phase"="1" nounwind "jeandle.not-guaranteed-safepoint" {
 entry:
   %mark_offset = load i32, ptr @oopDesc.mark_offset_in_bytes
   %mark_word_addr = getelementptr inbounds i8, ptr addrspace(1) %obj, i32 %mark_offset
@@ -1676,7 +1681,7 @@ increment_lock_count_and_return:
 
 slow_path:
   %current_thread = call hotspotcc ptr @jeandle.current_thread()
-  call hotspotcc void @SharedRuntime_complete_monitor_locking_C(ptr addrspace(1) %obj, ptr addrspace(0) %lock, ptr %current_thread)
+  call hotspotcc void @SharedRuntime_complete_monitor_locking_C(ptr addrspace(1) %obj, ptr addrspace(0) %lock, ptr %current_thread) [ "deopt"() ]
   ret void
 }
 

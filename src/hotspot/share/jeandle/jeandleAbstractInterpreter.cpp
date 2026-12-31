@@ -995,27 +995,46 @@ void JeandleAbstractInterpreter::initialize_VM_state_from_osr_buffer(JeandleVMSt
     // Only live, typed interpreter slots contain initialized Java values.
     llvm::Value* local = load_from_address(
         local_addr, local_type, llvm::AtomicOrdering::Unordered, true /* is_java_value */);
+    if (is_reference_type(local_type)) {
+      // The class of this local is a compile-time assumption until the entry
+      // checks compare it with the interpreter frame.
+      ciType* type = osr_entry_block->local_type_at(index);
+      if (type->is_klass()) {
+        attach_instance_layout_load_metadata(llvm::cast<llvm::LoadInst>(local), type->as_klass());
+      }
+    }
     initial_jvm->set_locals_at(index, TypedValue(local_type, local));
   }
 
   assert(!skip_next_slot, "broken double word");
 
-  // Release osr buffer
-  llvm::FunctionCallee OSR_migration_end_callee = JeandleRuntimeRoutine::SharedRuntime_OSR_migration_end_callee(_module);
-  llvm::CallInst* call_OSR_migration_end = _ir_builder.CreateCall(OSR_migration_end_callee, {osr_buffer});
-  call_OSR_migration_end->setCallingConv(llvm::CallingConv::C);
-
   // Initialize vm_state for incoming uncommon_trap.
   _jvm = initial_jvm;
 
   // Now that the interpreter state is loaded, make sure it will match
-  // at execution time what the compiler is expecting now:
-  check_interpreter_type(osr_entry_block, &live_locals, &live_oops);
+  // at execution time what the compiler is expecting now. The buffer holds
+  // raw oops that GC does not know about, so neither outcome of the checks
+  // may continue into anything that can reach a safepoint, a deopt included,
+  // before it releases the buffer. An access that relies on the class of a
+  // loaded local cannot move ahead of the release, which is opaque to the
+  // optimizer.
+  check_interpreter_type(osr_entry_block, &live_locals, &live_oops, osr_buffer);
+}
+
+void JeandleAbstractInterpreter::release_osr_buffer(llvm::Value* osr_buffer, llvm::BasicBlock* block) {
+  auto saved_insert_block = _ir_builder.GetInsertBlock();
+  auto saved_insert_point = _ir_builder.GetInsertPoint();
+  _ir_builder.SetInsertPoint(block);
+  llvm::FunctionCallee callee = JeandleRuntimeRoutine::SharedRuntime_OSR_migration_end_callee(_module);
+  llvm::CallInst* release = _ir_builder.CreateCall(callee, {osr_buffer});
+  release->setCallingConv(llvm::CallingConv::C);
+  _ir_builder.SetInsertPoint(saved_insert_block, saved_insert_point);
 }
 
 void JeandleAbstractInterpreter::check_interpreter_type(ciTypeFlow::Block* osr_entry_block,
                                                         MethodLivenessResult* live_locals,
-                                                        const ResourceBitMap* live_oops) {
+                                                        const ResourceBitMap* live_oops,
+                                                        llvm::Value* osr_buffer) {
   // Initialize the active block pointer.
   // Create an anonymous block as the starting point for OSR type checks.
   llvm::BasicBlock* current_block = llvm::BasicBlock::Create(*_context, "", _llvm_func);
@@ -1044,6 +1063,7 @@ void JeandleAbstractInterpreter::check_interpreter_type(ciTypeFlow::Block* osr_e
 
     if (osr_entry_trap_block == nullptr) {
       osr_entry_trap_block = llvm::BasicBlock::Create(*_context, "osr_entry_trap_block", _llvm_func);
+      release_osr_buffer(osr_buffer, osr_entry_trap_block);
       _bytecodes.force_bci(_entry_bci);
       uncommon_trap(Deoptimization::Reason_constraint, Deoptimization::Action_reinterpret, osr_entry_trap_block);
     }
@@ -1079,6 +1099,7 @@ void JeandleAbstractInterpreter::check_interpreter_type(ciTypeFlow::Block* osr_e
   }
 
   current_block->setName("osr_entry_check_locals_done");
+  release_osr_buffer(osr_buffer, current_block);
 }
 
 void JeandleAbstractInterpreter::interpret() {
@@ -1134,7 +1155,7 @@ void JeandleAbstractInterpreter::interpret() {
       _sync_lock.set_object(obj);
       _sync_lock.set_lock(lock);
 
-      shared_lock(LockValue(obj, lock));
+      shared_lock(LockValue(obj, lock), true /* method_entry */);
     }
 
     if (_compiled_code.needs_clinit_barrier_on_entry()) {
@@ -1749,18 +1770,76 @@ void JeandleAbstractInterpreter::increment() {
   _jvm->istore(_bytecodes.get_index(), result);
 }
 
-void JeandleAbstractInterpreter::attach_branch_weights(llvm::BranchInst* br, int bci) {
+// The exit branch of a loop header counts zero-trip entries together with the
+// iterations of the entries that run the body. Rotation derives the residual
+// backedge weight as backedge count minus exit count, which is zero unless
+// the loop repeats more often than it is entered. After an unstable-if trap
+// at this branch, publish the counts only in that case.
+bool JeandleAbstractInterpreter::should_publish_branch_weights(
+    int bci, JeandleProfile::BranchCounts counts,
+    JeandleBasicBlock* taken_block, JeandleBasicBlock* fallthrough_block) {
+  if (!_block->is_set(JeandleBasicBlock::is_loop_header) ||
+      _method->method_data()->has_trap_at(bci, nullptr, Deoptimization::Reason_unstable_if) == 0) {
+    return true;
+  }
+  bool taken_in_loop = is_in_loop(taken_block);
+  bool fallthrough_in_loop = is_in_loop(fallthrough_block);
+  // A branch whose successors both lie in the loop or both lie outside it does
+  // not decide between another iteration and leaving the loop.
+  if (taken_in_loop == fallthrough_in_loop) {
+    return true;
+  }
+  uint backedge_count = taken_in_loop ? counts.taken : counts.not_taken;
+  uint exit_count = taken_in_loop ? counts.not_taken : counts.taken;
+  return backedge_count > exit_count;
+}
+
+// Whether a successor of the loop header being interpreted lies in that loop:
+// it is the header itself, or it reaches a back edge of the header without
+// passing through the header. A path back to the header is not enough: the
+// exit of an inner loop reaches the inner header again through the enclosing
+// loop. A loop that bytecode enters at more than one block, which Java
+// compilers do not form, can hold a block that lies outside the loop LLVM sees.
+bool JeandleAbstractInterpreter::is_in_loop(JeandleBasicBlock* successor) {
+  if (successor == _block) {
+    return true;
+  }
+  llvm::SmallPtrSet<JeandleBasicBlock*, 32> visited{_block};
+  llvm::SmallVector<JeandleBasicBlock*, 32> work_list;
+  // The depth-first search that numbers the blocks reaches the source of a
+  // back edge only through the header and finishes it first. Numbers are
+  // handed out as blocks finish, highest first, so the source has the
+  // greater reverse post order.
+  int header_order = _block->reverse_post_order();
+  for (JeandleBasicBlock* predecessor : _block->predecessors()) {
+    if (predecessor->reverse_post_order() > header_order) {
+      work_list.push_back(predecessor);
+    }
+  }
+  while (!work_list.empty()) {
+    JeandleBasicBlock* block = work_list.pop_back_val();
+    if (block == successor) {
+      return true;
+    }
+    if (visited.insert(block).second) {
+      for (JeandleBasicBlock* previous : block->predecessors()) {
+        work_list.push_back(previous);
+      }
+    }
+  }
+  return false;
+}
+
+void JeandleAbstractInterpreter::attach_branch_weights(
+    llvm::BranchInst* br, int bci,
+    JeandleBasicBlock* taken_block, JeandleBasicBlock* fallthrough_block) {
   JeandleProfile::BranchCounts counts = _profile.branch_at(bci);
 
   if (!_profile.is_mature() || !counts.valid) {
     return;
   }
 
-  // After an uncommon loop entry the counts combine zero-trip calls with
-  // the new distribution. Rotation would use that mixed average to peel
-  // the loop and can give the residual backedge zero weight.
-  if (_block->is_set(JeandleBasicBlock::is_loop_header) &&
-      _method->method_data()->has_trap_at(bci, nullptr, Deoptimization::Reason_unstable_if) > 0) {
+  if (!should_publish_branch_weights(bci, counts, taken_block, fallthrough_block)) {
     return;
   }
 
@@ -1913,7 +1992,7 @@ void JeandleAbstractInterpreter::do_if_branch(llvm::Value* cond, unsigned operan
     merge_into_exception_handler(fallthrough_jbb);
   }
   llvm::BranchInst* br = _ir_builder.CreateCondBr(cond, taken_block, fallthrough_block);
-  attach_branch_weights(br, bci);
+  attach_branch_weights(br, bci, taken_jbb, fallthrough_jbb);
 }
 
 void JeandleAbstractInterpreter::if_zero(llvm::CmpInst::Predicate p) {
@@ -2931,6 +3010,18 @@ llvm::OperandBundleDef JeandleAbstractInterpreter::create_current_deopt_bundle()
   return llvm::OperandBundleDef("deopt", _jvm->deopt_args(_ir_builder, liveness, _parse_context, bci, _should_reexecute));
 }
 
+// The state before the first bytecode of a synchronized method, with its
+// monitor already held. The entry lock precedes the parsing of the bytecode,
+// so the stream is placed at the first bytecode here. A deopt restarts the
+// method with the monitor installed in the interpreter frame.
+llvm::OperandBundleDef JeandleAbstractInterpreter::create_method_entry_deopt_bundle() {
+  assert(_method != nullptr && _method->is_synchronized(), "only for the entry lock of a synchronized method");
+  _bytecodes.force_bci(0);
+  JeandlePreserveReexecuteState reexecute_scope(this);
+  _should_reexecute = true;
+  return create_current_deopt_bundle();
+}
+
 llvm::Value* JeandleAbstractInterpreter::load_oop_constant(ciObject* object) {
   assert(object != nullptr && !object->is_null_object(), "must be a non-null constant");
   llvm::Value* handle = JeandleCompilation::current()->find_or_insert_oop(object);
@@ -3211,7 +3302,17 @@ void JeandleAbstractInterpreter::store_to_address(
 
   llvm::StoreInst* store_inst = _ir_builder.CreateStore(value, addr);
 
-  store_inst->setAtomic(ordering);
+  // A seq_cst store lowers to a locked read-modify-write (xchg) on x86,
+  // contending with loads of the same cache line. C2 uses a release store
+  // plus a StoreLoad fence; emit the equivalent release-store + seq_cst-fence
+  // form so the backend uses the cheaper barrier shape (plain mov + locked
+  // stack op). This matches the Unsafe volatile-store lowering.
+  if (ordering == llvm::AtomicOrdering::SequentiallyConsistent) {
+    store_inst->setAtomic(llvm::AtomicOrdering::Release);
+    _ir_builder.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+  } else {
+    store_inst->setAtomic(ordering);
+  }
 }
 
 void JeandleAbstractInterpreter::add_safepoint_poll() {
@@ -4238,7 +4339,7 @@ void JeandleAbstractInterpreter::multianewarray() {
   _jvm->apush(result);
 }
 
-void JeandleAbstractInterpreter::shared_lock(LockValue lock) {
+void JeandleAbstractInterpreter::shared_lock(LockValue lock, bool method_entry) {
   assert(lock.object().value() != nullptr, "sanity");
   assert(_block != nullptr, "sanity");
 
@@ -4262,6 +4363,15 @@ void JeandleAbstractInterpreter::shared_lock(LockValue lock) {
 
   _jvm->push_lock(lock);
 
+  // The monitor is held from here on. The slow path of the enter can block
+  // inside the VM, where a deopt patches this frame, so the op carries the
+  // state to resume from. A monitorenter bytecode continues after the enter
+  // with the monitor held. The entry lock of a synchronized method is taken
+  // before any bytecode runs, and a deopt restarts the method.
+  llvm::OperandBundleDef deopt_bundle = method_entry
+                                            ? create_method_entry_deopt_bundle()
+                                            : create_current_deopt_bundle();
+
   int cur_bci = _bytecodes.cur_bcp() == nullptr ? -1 : _bytecodes.cur_bci();
 
   // The monitor op is a single complete JavaOp whose body contains both the
@@ -4282,13 +4392,15 @@ void JeandleAbstractInterpreter::shared_lock(LockValue lock) {
     _ir_builder.CreateCondBr(check, monitorenter_slow_path, not_value_based);
 
     _ir_builder.SetInsertPoint(not_value_based);
-    emit_monitorenter_java_op(lock);
+    emit_monitorenter_java_op(lock, {deopt_bundle});
     _ir_builder.CreateBr(monitor_entered);
 
     _ir_builder.SetInsertPoint(monitorenter_slow_path);
     llvm::FunctionCallee monitorenter_callee = JeandleRuntimeRoutine::SharedRuntime_complete_monitor_locking_C_callee(_module);
     llvm::CallInst* current_thread = call_java_op("jeandle.current_thread", {});
-    llvm::CallInst* call_monitorenter = _ir_builder.CreateCall(monitorenter_callee, {lock.object().value(), lock.lock(), current_thread});
+    llvm::CallInst* call_monitorenter = _ir_builder.CreateCall(monitorenter_callee,
+                                                               {lock.object().value(), lock.lock(), current_thread},
+                                                               {deopt_bundle});
     call_monitorenter->setCallingConv(llvm::CallingConv::Hotspot_JIT);
     _ir_builder.CreateBr(monitor_entered);
 
@@ -4297,18 +4409,19 @@ void JeandleAbstractInterpreter::shared_lock(LockValue lock) {
   } else {
     // Common case: just the JavaOp. No cond_br, no slow-path block, no
     // current_thread fetch — all of that now lives inside the JavaOp body.
-    emit_monitorenter_java_op(lock);
+    emit_monitorenter_java_op(lock, {deopt_bundle});
   }
 }
 
-void JeandleAbstractInterpreter::emit_monitorenter_java_op(LockValue lock) {
+void JeandleAbstractInterpreter::emit_monitorenter_java_op(
+    LockValue lock, llvm::ArrayRef<llvm::OperandBundleDef> deopt_bundle) {
   if (LockingMode == LM_MONITOR) {
-    call_java_op("jeandle.monitorenter_with_monitor_lock", {lock.object().value(), lock.lock()});
+    call_java_op("jeandle.monitorenter_with_monitor_lock", {lock.object().value(), lock.lock()}, deopt_bundle);
   } else if (LockingMode == LM_LEGACY) {
-    call_java_op("jeandle.monitorenter_with_thin_lock", {lock.object().value(), lock.lock()});
+    call_java_op("jeandle.monitorenter_with_thin_lock", {lock.object().value(), lock.lock()}, deopt_bundle);
   } else {
     assert(LockingMode == LM_LIGHTWEIGHT, "");
-    call_java_op("jeandle.monitorenter_with_lightweight_lock", {lock.object().value(), lock.lock()});
+    call_java_op("jeandle.monitorenter_with_lightweight_lock", {lock.object().value(), lock.lock()}, deopt_bundle);
   }
 }
 
@@ -4334,7 +4447,7 @@ void JeandleAbstractInterpreter::monitorenter() {
   null_check(_jvm->raw_peek().value());
 
   llvm::Value* obj = _jvm->apop();
-  shared_lock(LockValue(BasicType::T_OBJECT, obj, nullptr));
+  shared_lock(LockValue(BasicType::T_OBJECT, obj, nullptr), false /* method_entry */);
 }
 
 void JeandleAbstractInterpreter::monitorexit() {
@@ -4440,6 +4553,11 @@ void JeandleAbstractInterpreter::array_access_check(llvm::Value* array_oop, llvm
 void JeandleAbstractInterpreter::call_register_finalizer() {
   llvm::Value* receiver = _jvm->locals_at(0);
   assert(receiver != nullptr, "must have a receiver");
+  // TODO: The slow path of this call has no frame state. The call sits at
+  // the return bytecode of Object.<init>, which a deopt would re-execute and
+  // register the finalizer a second time. Describing it needs a state for a
+  // return that is already in progress: this frame is dropped and the
+  // caller resumes.
   call_java_op("jeandle.register_finalizer_if_needed", {receiver});
 }
 

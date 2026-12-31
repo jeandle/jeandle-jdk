@@ -57,6 +57,34 @@ void attach_non_null_load_metadata(llvm::LoadInst* load) {
   load->setMetadata(llvm::LLVMContext::MD_noundef, empty);
 }
 
+// The bytes a reference of this klass lets its users address, or 0 when the
+// layout is not fixed. The verifier does not enforce interface types. Object
+// also admits arrays. Mirrors and stack chunks have variable layouts.
+int dereferenceable_instance_bytes(ciKlass* klass) {
+  if (klass == nullptr || !klass->is_loaded() || is_unverified_interface(klass) ||
+      !klass->is_instance_klass() || klass->is_java_lang_Object() ||
+      klass->name() == ciSymbols::java_lang_Class() ||
+      klass->name() == ciSymbols::jdk_internal_vm_StackChunk() ||
+      !Klass::layout_helper_is_instance(klass->layout_helper()))
+    return 0;
+  return klass->as_instance_klass()->layout_helper_size_in_bytes();
+}
+
+// A loaded reference lets the optimizer dereference it: every non-null value
+// of the klass has the size and alignment of the class.
+void attach_instance_layout_load_metadata(llvm::LoadInst* load, ciKlass* klass) {
+  int size = dereferenceable_instance_bytes(klass);
+  if (size == 0)
+    return;
+  llvm::LLVMContext& ctx = load->getContext();
+  llvm::MDNode* bytes = llvm::MDNode::get(ctx, llvm::ConstantAsMetadata::get(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), size)));
+  llvm::MDNode* align = llvm::MDNode::get(ctx, llvm::ConstantAsMetadata::get(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), MinObjAlignmentInBytes)));
+  load->setMetadata(llvm::LLVMContext::MD_dereferenceable_or_null, bytes);
+  load->setMetadata(llvm::LLVMContext::MD_align, align);
+}
+
 // Check if a klass is an interface type that the bytecode verifier does not enforce.
 // This includes interface instance klasses and arrays whose base element is an
 // interface (e.g., MyInterface[], MyInterface[][]). These types should not get
@@ -225,14 +253,10 @@ llvm::Function* JeandleFuncSig::create_llvm_func(ciMethod* method, llvm::Module&
         if (klass->is_loaded() && !is_unverified_interface(klass)) {
           Klass* klass_enc = (Klass*)(klass->constant_encoding());
           // A non-null argument includes the declared instance's fields, even
-          // after inlining a method that uses it as its receiver. Object also
-          // admits arrays. Mirrors and stack chunks have variable layouts.
-          if (klass->is_instance_klass() && !klass->is_java_lang_Object() &&
-              klass->name() != ciSymbols::java_lang_Class() &&
-              klass->name() != ciSymbols::jdk_internal_vm_StackChunk() &&
-              Klass::layout_helper_is_instance(klass->layout_helper())) {
+          // after inlining a method that uses it as its receiver.
+          if (int size = dereferenceable_instance_bytes(klass)) {
             func->addParamAttr(arg_idx, llvm::Attribute::getWithDereferenceableOrNullBytes(
-                context, klass->as_instance_klass()->layout_helper_size_in_bytes()));
+                context, size));
             func->addParamAttr(arg_idx, llvm::Attribute::getWithAlignment(
                 context, llvm::Align(MinObjAlignmentInBytes)));
           }

@@ -153,7 +153,7 @@ public class TestPEAGCBarriersAndLiveness {
         body.assertLineCount("store atomic i8 0", 1);
         long sequentialPublications = body.lines().stream()
                 .filter(line -> line.contains(PEATestUtils.referenceStore()))
-                .filter(line -> line.contains("seq_cst"))
+                .filter(line -> line.contains(" release,"))
                 .count();
         Asserts.assertEquals(sequentialPublications, 1L,
                 "one exact real sibling publication");

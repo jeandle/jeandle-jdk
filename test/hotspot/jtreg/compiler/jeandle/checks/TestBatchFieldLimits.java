@@ -85,9 +85,19 @@ public class TestBatchFieldLimits {
             ids[i] = installed(method);
             FileCheck ir = new FileCheck(System.getProperty("user.dir"), method, true);
             ir.selectFunction("^define .*\\.root");
-            ir.checkPatternAnywhere("@llvm.umin.i(32|64)\\(.* 1000\\)");
-            ir.checkPatternAnywhere("affine.range");
+            // Batches of at most 1000 elements, polled once per batch from the
+            // outer loop. The fast loop loads each element straight from an
+            // inbounds address and no range check is left in the method: the
+            // bounds check has become a single compare of the field limit with
+            // the array length ahead of the loop. The long-index method keeps a
+            // versioned slow path in addition.
+            ir.checkPatternAnywhere("@llvm.umin.i(32|64|128)\\(.* 1000\\)");
             ir.checkPatternAnywhere("@safepoint_handler,");
+            ir.checkPatternAnywhere("outer\\.poll:");
+            ir.checkPattern("= getelementptr inbounds nuw i(8|32), ptr addrspace\\(1\\) %[\\w.$-]+, i64 %[\\w.$-]+");
+            ir.checkNextPattern("= load atomic i32,");
+            ir.checkPatternAnywhere("icmp (samesign )?u(l|g)t i(32|64) %[\\w.$-]+, %(affine\\.)?length[\\w.$-]*");
+            ir.checkNotPattern("jeandle.range.check");
         }
         for (int length : new int[] {-1, 0, 1, 7, 999, 1000, 1001, 1999, 2000, 2001, 3001}) {
             check(length);

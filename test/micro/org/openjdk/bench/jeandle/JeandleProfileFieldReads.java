@@ -75,6 +75,10 @@ public class JeandleProfileFieldReads {
         return cell.x + cell.y;
     }
 
+    private static void write(Cell cell) {
+        cell.x = 1;
+    }
+
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
     public static int ordinaryKernel(Cell cell) {
         return field(cell);
@@ -88,6 +92,12 @@ public class JeandleProfileFieldReads {
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
     public static int multiFieldKernel(Cell cell) {
         return fields(cell);
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    public static int writeKernel(Cell cell) {
+        write(cell);
+        return cell.x;
     }
 
     @Benchmark
@@ -116,6 +126,16 @@ public class JeandleProfileFieldReads {
         int sum = 0;
         for (Cell cell : cells) {
             sum += multiFieldKernel(cell);
+        }
+        return sum;
+    }
+
+    @Benchmark
+    @Fork(value = 2, jvmArgsPrepend = "-XX:TypeProfileLevel=222")
+    public int writeField() {
+        int sum = 0;
+        for (Cell cell : cells) {
+            sum += writeKernel(cell);
         }
         return sum;
     }

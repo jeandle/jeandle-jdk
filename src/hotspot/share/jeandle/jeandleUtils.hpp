@@ -82,6 +82,13 @@ void attach_allocation_result_attrs(llvm::CallBase* call);
 // this load. A later null check alone is not sufficient to establish this.
 void attach_non_null_load_metadata(llvm::LoadInst* load);
 
+// The bytes a reference of this klass lets its users address, or 0 when the
+// layout is not fixed.
+int dereferenceable_instance_bytes(ciKlass* klass);
+
+// Describe the size and alignment of the class on a load of a reference.
+void attach_instance_layout_load_metadata(llvm::LoadInst* load, ciKlass* klass);
+
 void apply_vm_flag_feature_overrides(llvm::SubtargetFeatures& features);
 
 bool is_jeandle_compiler_thread(Thread* t);
